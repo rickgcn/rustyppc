@@ -146,6 +146,28 @@ impl GuestMemory {
         out
     }
 
+    /// Restores RAM contents through a shared `&self` reference so boards holding `Arc<GuestMemory>`
+    /// across `AddressSpace` and DMA devices can load snapshots without unique ownership.
+    pub fn load_state_shared(
+        &self,
+        version: u32,
+        reader: &mut dyn SnapshotReader,
+    ) -> SnapshotResult<()> {
+        if version != self.snapshot_version() {
+            return Err(SnapshotError::VersionMismatch {
+                id: self.snapshot_id(),
+                expected: self.snapshot_version(),
+                found: version,
+            });
+        }
+        let raw = reader.read_bytes()?;
+        if raw.len() != self.bytes.len() {
+            return Err(SnapshotError::CorruptData("guest memory size mismatch"));
+        }
+        let _ = self.write_slice(0, &raw);
+        Ok(())
+    }
+
     fn checked_subslice(&self, offset: usize, len: usize) -> BusResult<&[AtomicU8]> {
         let end = offset.checked_add(len).ok_or(BusFault::Unmapped)?;
         self.bytes.get(offset..end).ok_or(BusFault::Unmapped)
@@ -184,19 +206,7 @@ impl Snapshotable for GuestMemory {
     }
 
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
-        if version != self.snapshot_version() {
-            return Err(SnapshotError::VersionMismatch {
-                id: self.snapshot_id(),
-                expected: self.snapshot_version(),
-                found: version,
-            });
-        }
-        let raw = reader.read_bytes()?;
-        if raw.len() != self.bytes.len() {
-            return Err(SnapshotError::CorruptData("guest memory size mismatch"));
-        }
-        let _ = self.write_slice(0, &raw);
-        Ok(())
+        self.load_state_shared(version, reader)
     }
 }
 
