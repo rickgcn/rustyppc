@@ -28,3 +28,13 @@ dependencies = [
  "rustyppc-core",
  "rustyppc-cpu",
 ]
+
+[[package]]
+name = "rustyppc-vmm"
+version = "0.1.0"
+dependencies = [
+ "rustyppc-core",
+ "rustyppc-cpu",
+ "rustyppc-debug",
+ "rustyppc-machine",
+]

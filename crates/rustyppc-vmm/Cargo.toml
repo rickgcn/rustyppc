@@ -1,0 +1,16 @@
+[package]
+name = "rustyppc-vmm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+rustyppc-core = { path = "../rustyppc-core" }
+rustyppc-cpu = { path = "../rustyppc-cpu" }
+rustyppc-debug = { path = "../rustyppc-debug" }
+rustyppc-machine = { path = "../rustyppc-machine" }
+
+[lints]
+workspace = true
