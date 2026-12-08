@@ -1,5 +1,7 @@
 //! 32-bit `PowerPC` instruction execution dispatch and shared register/memory helpers.
 
+mod branch;
+
 use rustyppc_core::bus::{BusFault, MemoryBus};
 
 use crate::ppc::exception::{Exception, mcheck_srr1, program_srr1};
@@ -40,6 +42,9 @@ pub fn execute<B: MemoryBus>(
     _bus: &mut B,
 ) -> ExecOutcome {
     match insn.opcd() {
+        16 => branch::exec_bc(state, pc, insn),
+        18 => branch::exec_b(state, pc, insn),
+        19 => branch::exec_opcode_19(state, pc, insn),
         // ori rA, rS, UIMM (nop is ori 0, 0, 0 = 0x6000_0000)
         24 => {
             state.gpr[insn.ra()] = state.gpr[insn.rs()] | u32::from(insn.uimm());
@@ -55,6 +60,13 @@ pub fn execute<B: MemoryBus>(
             resume_pc: pc,
         },
     }
+}
+
+/// Reads CR field `field` (`0..=7`, MSB-0) as a 4-bit value (`LT|GT|EQ|SO`).
+#[inline]
+pub const fn cr_field(cr: u32, field: u8) -> u32 {
+    let shift = 28 - ((field as u32) * 4);
+    (cr >> shift) & 0xF
 }
 
 /// Updates CR field `field` (`0..=7`, MSB-0) with a 4-bit value (`LT|GT|EQ|SO`).
