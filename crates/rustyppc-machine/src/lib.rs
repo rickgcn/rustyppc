@@ -1,4 +1,5 @@
 //! Emulation runtime primitives, hardware metadata catalogs, configuration validation,
 //! and board wiring contracts for `RustyPPC`.
 
+pub mod catalog;
 pub mod runtime;
