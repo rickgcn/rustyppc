@@ -1,7 +1,19 @@
-//! Top-level processor wrapper shared across `PowerPC` word sizes.
+//! Top-level processor wrapper and execution step status shared across `PowerPC` word sizes.
 
+use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::{SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable};
+
+/// Result of executing a single architectural step on a [`Cpu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepStatus {
+    /// Completed one instruction (or delivered an exception), consuming `cycles` core cycles.
+    Retired { cycles: u32 },
+    /// Core is in a low-power mode (`MSR[POW] == 1`) with no wake-up condition pending.
+    Idle,
+    /// Core entered hardware checkstop (`MSR[ME] == 0` on Machine Check).
+    Checkstop,
+}
 
 /// Closed top-level CPU wrapper isolating 32-bit and future 64-bit `PowerPC` cores.
 ///
@@ -23,9 +35,39 @@ impl Cpu {
         }
     }
 
+    pub fn is_checkstop(&self) -> bool {
+        match self {
+            Self::Ppc32(core) => core.is_checkstop(),
+        }
+    }
+
+    pub fn set_mcp(&mut self, asserted: bool) {
+        match self {
+            Self::Ppc32(core) => core.set_mcp(asserted),
+        }
+    }
+
+    pub fn set_smi(&mut self, asserted: bool) {
+        match self {
+            Self::Ppc32(core) => core.set_smi(asserted),
+        }
+    }
+
+    pub fn invalidate_reservation(&mut self, addr: PhysAddr) {
+        match self {
+            Self::Ppc32(core) => core.invalidate_reservation(addr),
+        }
+    }
+
     pub fn hard_reset(&mut self) {
         match self {
             Self::Ppc32(core) => core.hard_reset(),
+        }
+    }
+
+    pub fn soft_reset(&mut self) {
+        match self {
+            Self::Ppc32(core) => core.soft_reset(),
         }
     }
 }

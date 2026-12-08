@@ -73,6 +73,9 @@ pub struct Ppc32State {
     pub pmc: [u32; 6],
     pub sia: u32,
     pub thrm: [u32; 3],
+
+    /// Active `lwarx`/`stwcx.` physical granule reservation (`MPC750UM Table 2-19`, `§3.3.5.3`).
+    pub reservation: Option<u32>,
     // TODO: add optional cold AltiVec state here when implementing MPC7400+ models.
 }
 
@@ -113,6 +116,7 @@ impl Ppc32State {
             pmc: [0; 6],
             sia: 0,
             thrm: [0; 3],
+            reservation: None,
         };
         state.hard_reset(profile, hid1_pll);
         state
@@ -160,6 +164,7 @@ impl Ppc32State {
         self.pmc = [0; 6];
         self.sia = 0;
         self.thrm = [0; 3];
+        self.reservation = None;
     }
 }
 
@@ -224,6 +229,13 @@ impl Snapshotable for Ppc32State {
         writer.write_u32(self.sia)?;
         for &t in &self.thrm {
             writer.write_u32(t)?;
+        }
+        match self.reservation {
+            Some(addr) => {
+                writer.write_bool(true)?;
+                writer.write_u32(addr)?;
+            }
+            None => writer.write_bool(false)?,
         }
         Ok(())
     }
@@ -292,6 +304,11 @@ impl Snapshotable for Ppc32State {
         for t in &mut self.thrm {
             *t = reader.read_u32()?;
         }
+        self.reservation = if reader.read_bool()? {
+            Some(reader.read_u32()?)
+        } else {
+            None
+        };
         Ok(())
     }
 }
@@ -411,6 +428,7 @@ mod tests {
         assert_eq!(state.dec, DEC_RESET_VALUE);
         assert_eq!(state.pvr, mpc750::PVR_REV_2_2);
         assert_eq!(state.hid1, 0x5000_0000);
+        assert_eq!(state.reservation, None);
     }
 
     #[test]
@@ -420,6 +438,7 @@ mod tests {
         src.fpr[1] = 0x7FF8_0000_0000_0042; // quiet NaN with payload preserved verbatim
         src.pc = 0xFFF0_0104;
         src.tb = 0x0123_4567_89AB_CDEF;
+        src.reservation = Some(0x0010_0020);
 
         let mut codec = VecCodec::new();
         src.save_state(&mut codec).unwrap();
