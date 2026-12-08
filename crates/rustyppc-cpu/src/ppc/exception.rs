@@ -35,6 +35,10 @@ pub mod msr {
     ///
     /// Preserves `POW` (bit 13) and `ILE` (bit 15) while clearing reserved bit 24.
     pub const RFI_RESTORE_MASK: u32 = 0x87C0_FF7F;
+
+    /// Implemented writable `MSR` bits on `MPC750` for `mtmsr` (`MPC750UM Table 4-4`).
+    pub const WRITABLE_MASK: u32 =
+        POW | ILE | EE | PR | FP | ME | FE0 | SE | BE | FE1 | IP | IR | DR | PM | RI | LE;
 }
 
 /// `SRR1` cause flags for Machine Check exceptions (`MPC750UM Table 2-2`).
@@ -210,6 +214,7 @@ mod tests {
         assert_eq!(msr::IR, 0x0000_0020);
         assert_eq!(msr::DR, 0x0000_0010);
         assert_eq!(msr::LE, 0x0000_0001);
+        assert_eq!(msr::WRITABLE_MASK, 0x0005_FF77);
     }
 
     #[test]

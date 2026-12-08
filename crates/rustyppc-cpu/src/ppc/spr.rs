@@ -196,7 +196,13 @@ pub fn write(
         id::CTR => state.ctr = value,
         id::DSISR => state.dsisr = value,
         id::DAR => state.dar = value,
-        id::DEC => state.dec = value,
+        id::DEC => {
+            let old = state.dec;
+            state.dec = value;
+            if (old & 0x8000_0000) == 0 && (value & 0x8000_0000) != 0 {
+                state.dec_pending = true;
+            }
+        }
         id::SDR1 => state.sdr1 = value,
         id::SRR0 => state.srr0 = value,
         id::SRR1 => state.srr1 = value,
@@ -411,6 +417,16 @@ mod tests {
         assert_eq!(read_tbr(&state, id::TBU_RO), Ok(0x0123_4567));
         assert_eq!(read_tbr(&state, id::TBL_RO), Ok(0x89AB_CDEF));
         assert_eq!(read(&state, &mpc750::PROFILE, id::TBL_RO), Ok(0x89AB_CDEF));
+
+        // Writing DEC latches dec_pending only on a 0 -> 1 MSB transition.
+        state.dec = 0xFFFF_FFFF;
+        state.dec_pending = false;
+        write(&mut state, &mpc750::PROFILE, id::DEC, 0x8000_0001).unwrap();
+        assert!(!state.dec_pending);
+        write(&mut state, &mpc750::PROFILE, id::DEC, 0x0000_0010).unwrap();
+        assert!(!state.dec_pending);
+        write(&mut state, &mpc750::PROFILE, id::DEC, 0x8000_0000).unwrap();
+        assert!(state.dec_pending);
     }
 
     #[test]

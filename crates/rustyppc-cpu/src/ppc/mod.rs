@@ -34,7 +34,6 @@ pub struct Ppc32Cpu {
     state: crate::ppc::state::Ppc32State,
     mcp_pending: bool,
     smi_pending: bool,
-    dec_pending: bool,
     checkstop: bool,
 }
 
@@ -55,7 +54,6 @@ impl Ppc32Cpu {
             state,
             mcp_pending: false,
             smi_pending: false,
-            dec_pending: false,
             checkstop: false,
         }
     }
@@ -81,7 +79,7 @@ impl Ppc32Cpu {
     }
 
     pub fn is_dec_pending(&self) -> bool {
-        self.dec_pending
+        self.state.dec_pending
     }
 
     /// Drives the asynchronous `MCP#` (machine check) input pin (`MPC750UM §4.5.2`).
@@ -104,7 +102,7 @@ impl Ppc32Cpu {
         self.state.tb = self.state.tb.wrapping_add(ticks);
         self.state.dec = old_dec.wrapping_sub(ticks as u32);
         if ticks > u64::from(old_dec) {
-            self.dec_pending = true;
+            self.state.dec_pending = true;
         }
     }
 
@@ -123,7 +121,6 @@ impl Ppc32Cpu {
         self.state.hard_reset(self.profile, self.hid1_pll);
         self.mcp_pending = false;
         self.smi_pending = false;
-        self.dec_pending = false;
         self.checkstop = false;
     }
 
@@ -161,8 +158,8 @@ impl Ppc32Cpu {
             if irq.is_pending_for(self.id) {
                 return self.deliver_and_retire(Exception::ExternalInterrupt, self.state.pc);
             }
-            if self.dec_pending {
-                self.dec_pending = false;
+            if self.state.dec_pending {
+                self.state.dec_pending = false;
                 return self.deliver_and_retire(Exception::Decrementer, self.state.pc);
             }
         }
@@ -269,7 +266,6 @@ impl Snapshotable for Ppc32Cpu {
         self.state.save_state(writer)?;
         writer.write_bool(self.mcp_pending)?;
         writer.write_bool(self.smi_pending)?;
-        writer.write_bool(self.dec_pending)?;
         writer.write_bool(self.checkstop)
     }
 
@@ -277,7 +273,6 @@ impl Snapshotable for Ppc32Cpu {
         self.state.load_state(version, reader)?;
         self.mcp_pending = reader.read_bool()?;
         self.smi_pending = reader.read_bool()?;
-        self.dec_pending = reader.read_bool()?;
         self.checkstop = reader.read_bool()?;
         Ok(())
     }

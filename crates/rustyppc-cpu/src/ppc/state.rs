@@ -76,6 +76,8 @@ pub struct Ppc32State {
 
     /// Active `lwarx`/`stwcx.` physical granule reservation (`MPC750UM Table 2-19`, `§3.3.5.3`).
     pub reservation: Option<u32>,
+    /// Latched Decrementer exception pending on `DEC` MSB `0 -> 1` transition (`MPCFPE32B §2.3.13.1`, `§6.4.9`).
+    pub dec_pending: bool,
     // TODO: add optional cold AltiVec state here when implementing MPC7400+ models.
 }
 
@@ -117,6 +119,7 @@ impl Ppc32State {
             sia: 0,
             thrm: [0; 3],
             reservation: None,
+            dec_pending: false,
         };
         state.hard_reset(profile, hid1_pll);
         state
@@ -165,6 +168,7 @@ impl Ppc32State {
         self.sia = 0;
         self.thrm = [0; 3];
         self.reservation = None;
+        self.dec_pending = false;
     }
 }
 
@@ -237,7 +241,7 @@ impl Snapshotable for Ppc32State {
             }
             None => writer.write_bool(false)?,
         }
-        Ok(())
+        writer.write_bool(self.dec_pending)
     }
 
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
@@ -309,6 +313,7 @@ impl Snapshotable for Ppc32State {
         } else {
             None
         };
+        self.dec_pending = reader.read_bool()?;
         Ok(())
     }
 }
@@ -429,6 +434,7 @@ mod tests {
         assert_eq!(state.pvr, mpc750::PVR_REV_2_2);
         assert_eq!(state.hid1, 0x5000_0000);
         assert_eq!(state.reservation, None);
+        assert!(!state.dec_pending);
     }
 
     #[test]
@@ -439,6 +445,7 @@ mod tests {
         src.pc = 0xFFF0_0104;
         src.tb = 0x0123_4567_89AB_CDEF;
         src.reservation = Some(0x0010_0020);
+        src.dec_pending = true;
 
         let mut codec = VecCodec::new();
         src.save_state(&mut codec).unwrap();
