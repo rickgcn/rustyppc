@@ -1,6 +1,7 @@
 //! System-management microcontrollers and VIA peripheral interfaces (`W65C22`, `APPLE-VIA`,
 //! `G3DEVNOTE §2`).
 
+pub mod cuda;
 pub mod via6522;
 
 /// Power or reset signal asserted by a system-management controller (such as Cuda or PMU).
