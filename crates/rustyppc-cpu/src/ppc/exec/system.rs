@@ -272,7 +272,7 @@ fn exec_cache_checked<B: MemoryBus>(
         state.gpr[insn.ra()]
     };
     let ea = base.wrapping_add(state.gpr[insn.rb()]);
-    match mmu::translate(state, profile, ea, kind, bus) {
+    match mmu::translate_no_dabr(state, profile, ea, kind, bus) {
         Ok(_) => next_one(),
         Err(TranslateError::Exception(Exception::Dsi { dsisr, .. }))
             if (dsisr & mmu::dsisr::DIRECT_STORE) != 0 =>

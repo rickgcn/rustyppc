@@ -77,7 +77,12 @@ pub enum TranslateError {
     Bus(BusFault),
 }
 
-/// Translates effective address `ea` for `kind`, updating page-table `R`/`C` bits on hit.
+const DABR_BT: u32 = 1 << 2;
+const DABR_DW: u32 = 1 << 1;
+const DABR_DR: u32 = 1 << 0;
+
+/// Translates effective address `ea` for `kind`, enforcing `DABR` breakpoints and updating
+/// page-table `R`/`C` bits on hit.
 pub fn translate<B: MemoryBus>(
     state: &Ppc32State,
     profile: &Ppc32Profile,
@@ -85,10 +90,22 @@ pub fn translate<B: MemoryBus>(
     kind: AccessKind,
     bus: &mut B,
 ) -> Result<Translation, TranslateError> {
-    translate_inner(state, profile, ea, kind, bus, true)
+    translate_inner(state, profile, ea, kind, bus, true, true)
 }
 
-/// Side-effect-free translation for debuggers: never modifies page-table `R`/`C` bits.
+/// Translates `ea` with `R`/`C` updates while bypassing `DABR` matching, for cache management
+/// instructions other than `dcbz` (`MPCFPE32B §2.3.14`).
+pub(crate) fn translate_no_dabr<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    kind: AccessKind,
+    bus: &mut B,
+) -> Result<Translation, TranslateError> {
+    translate_inner(state, profile, ea, kind, bus, true, false)
+}
+
+/// Side-effect-free translation for debuggers: never modifies page-table `R`/`C` bits or fires `DABR`.
 pub fn translate_readonly<B: MemoryBus>(
     state: &Ppc32State,
     profile: &Ppc32Profile,
@@ -96,7 +113,7 @@ pub fn translate_readonly<B: MemoryBus>(
     kind: AccessKind,
     bus: &mut B,
 ) -> Result<Translation, TranslateError> {
-    translate_inner(state, profile, ea, kind, bus, false)
+    translate_inner(state, profile, ea, kind, bus, false, false)
 }
 
 fn translate_inner<B: MemoryBus>(
@@ -106,12 +123,16 @@ fn translate_inner<B: MemoryBus>(
     kind: AccessKind,
     bus: &mut B,
     update_rc: bool,
+    check_dabr: bool,
 ) -> Result<Translation, TranslateError> {
     let translation_enabled = match kind {
         AccessKind::Fetch => (state.msr & msr::IR) != 0,
         AccessKind::Load | AccessKind::Store => (state.msr & msr::DR) != 0,
     };
     if !translation_enabled {
+        if check_dabr && dabr_matches(state, ea, kind) {
+            return Err(TranslateError::Exception(dabr_fault(ea, kind)));
+        }
         return Ok(Translation {
             phys: PhysAddr::from_u32(ea),
             wimg: Wimg::REAL_MODE,
@@ -126,9 +147,13 @@ fn translate_inner<B: MemoryBus>(
                 AccessKind::Load | AccessKind::Store => &state.dbat[..pairs],
             };
             if let Some(res) = lookup_standard_bat(bats, state.msr, ea, kind) {
-                return res;
+                let tr = res?;
+                if check_dabr && dabr_matches(state, ea, kind) {
+                    return Err(TranslateError::Exception(dabr_fault(ea, kind)));
+                }
+                return Ok(tr);
             }
-            walk_htab(state, ea, kind, bus, update_rc)
+            walk_htab(state, ea, kind, bus, update_rc, check_dabr)
         }
         MmuModel::Mpc603 => todo!("MPC603 software TLB miss MMU is not yet implemented"),
         MmuModel::Mpc601 => todo!("MPC601 unified BAT and direct-store MMU is not yet implemented"),
@@ -185,6 +210,7 @@ fn walk_htab<B: MemoryBus>(
     kind: AccessKind,
     bus: &mut B,
     update_rc: bool,
+    check_dabr: bool,
 ) -> Result<Translation, TranslateError> {
     let sr = state.sr[(ea >> 28) as usize];
 
@@ -242,6 +268,9 @@ fn walk_htab<B: MemoryBus>(
     let pp = pte1 & 0x3;
     if !page_permitted(key, pp, kind) {
         return Err(TranslateError::Exception(protection_fault(ea, kind)));
+    }
+    if check_dabr && dabr_matches(state, ea, kind) {
+        return Err(TranslateError::Exception(dabr_fault(ea, kind)));
     }
 
     if update_rc {
@@ -316,6 +345,31 @@ const fn not_found_fault(ea: u32, kind: AccessKind) -> Exception {
             dar: ea,
             dsisr: dsisr::NOT_FOUND | dsisr::STORE,
         },
+    }
+}
+
+const fn dabr_matches(state: &Ppc32State, ea: u32, kind: AccessKind) -> bool {
+    let access_enabled = match kind {
+        AccessKind::Fetch => return false,
+        AccessKind::Load => (state.dabr & DABR_DR) != 0,
+        AccessKind::Store => (state.dabr & DABR_DW) != 0,
+    };
+    if !access_enabled {
+        return false;
+    }
+    let bt_matches = ((state.dabr & DABR_BT) != 0) == ((state.msr & msr::DR) != 0);
+    bt_matches && (ea & !7) == (state.dabr & !7)
+}
+
+const fn dabr_fault(ea: u32, kind: AccessKind) -> Exception {
+    let store_bit = if matches!(kind, AccessKind::Store) {
+        dsisr::STORE
+    } else {
+        0
+    };
+    Exception::Dsi {
+        dar: ea,
+        dsisr: dsisr::DABR_MATCH | store_bit,
     }
 }
 
@@ -727,5 +781,152 @@ mod tests {
             translate(&state, &mpc750::PROFILE, ea, AccessKind::Load, &mut bus),
             Err(TranslateError::Bus(BusFault::TransferError))
         );
+    }
+
+    #[test]
+    fn dabr_matches_real_bat_htab_priorities_and_skips_readonly_and_cache() {
+        let mut state = Ppc32State::new(&mpc750::PROFILE, 0);
+        let mut bus = FlatBus::new(0x0003_0000);
+
+        // 1. Real mode (MSR[DR]=0): DABR[BT=0, DR=1] matches doubleword 0x0000_1230..=0x0000_1237 on load.
+        state.msr = 0;
+        state.dabr = 0x0000_1230 | DABR_DR;
+        assert_eq!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                0x0000_1234,
+                AccessKind::Load,
+                &mut bus
+            ),
+            Err(TranslateError::Exception(Exception::Dsi {
+                dar: 0x0000_1234,
+                dsisr: dsisr::DABR_MATCH,
+            }))
+        );
+        // Store does not match when DW=0; fetch never matches DABR; readonly and cache helpers ignore DABR.
+        assert!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                0x0000_1234,
+                AccessKind::Store,
+                &mut bus
+            )
+            .is_ok()
+        );
+        assert!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                0x0000_1234,
+                AccessKind::Fetch,
+                &mut bus
+            )
+            .is_ok()
+        );
+        assert!(
+            translate_readonly(
+                &state,
+                &mpc750::PROFILE,
+                0x0000_1234,
+                AccessKind::Load,
+                &mut bus
+            )
+            .is_ok()
+        );
+        assert!(
+            translate_no_dabr(
+                &state,
+                &mpc750::PROFILE,
+                0x0000_1234,
+                AccessKind::Load,
+                &mut bus
+            )
+            .is_ok()
+        );
+
+        // 2. Virtual mode (MSR[DR]=1) with BAT: protection fault (priority 7) beats DABR (priority 10).
+        state.msr = msr::DR;
+        state.dbat[0] = BatPair {
+            upper: 0x1000_0000 | 0b10, // 128 KiB, Vs=1
+            lower: 0x0010_0000 | 0b01, // read-only (PP=01)
+        };
+        state.dabr = 0x1000_0040 | DABR_BT | DABR_DW | DABR_DR;
+        assert_eq!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                0x1000_0044,
+                AccessKind::Store,
+                &mut bus
+            ),
+            Err(TranslateError::Exception(Exception::Dsi {
+                dar: 0x1000_0044,
+                dsisr: dsisr::PROTECTION | dsisr::STORE,
+            }))
+        );
+        // Load is permitted by BAT -> DABR fires.
+        assert_eq!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                0x1000_0044,
+                AccessKind::Load,
+                &mut bus
+            ),
+            Err(TranslateError::Exception(Exception::Dsi {
+                dar: 0x1000_0044,
+                dsisr: dsisr::DABR_MATCH,
+            }))
+        );
+
+        // 3. HTAB hit with DABR match on store sets DABR_MATCH | STORE and does not mark C=1.
+        state.sdr1 = 0x0001_0000;
+        let vsid = 0x0000_0099;
+        state.sr[5] = vsid;
+        let ea = 0x5000_2008;
+        let pte1_pa = write_pte(
+            &mut bus,
+            state.sdr1,
+            PteSpec {
+                vsid,
+                ea,
+                secondary: false,
+                slot: 0,
+                rpn_pa: 0x0020_0000,
+                wimg: 0b0010,
+                pp: 0b10,
+            },
+        );
+        state.dabr = (ea & !7) | DABR_BT | DABR_DW;
+        assert_eq!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                ea + 4,
+                AccessKind::Store,
+                &mut bus
+            ),
+            Err(TranslateError::Exception(Exception::Dsi {
+                dar: ea + 4,
+                dsisr: dsisr::DABR_MATCH | dsisr::STORE,
+            }))
+        );
+        assert_eq!(bus.read_u32(pte1_pa).unwrap() & 0x0180, 0);
+
+        // Mismatched BT bit suppresses DABR match and allows translation + R/C update.
+        state.dabr = (ea & !7) | DABR_DW; // BT=0 while MSR[DR]=1
+        assert!(
+            translate(
+                &state,
+                &mpc750::PROFILE,
+                ea + 4,
+                AccessKind::Store,
+                &mut bus
+            )
+            .is_ok()
+        );
+        assert_eq!(bus.read_u32(pte1_pa).unwrap() & 0x0180, 0x0180);
     }
 }
