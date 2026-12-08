@@ -1,6 +1,7 @@
 //! 32-bit `PowerPC` instruction execution dispatch and shared register/memory helpers.
 
 mod branch;
+mod integer;
 mod system;
 
 use rustyppc_core::bus::{BusFault, MemoryBus};
@@ -44,6 +45,14 @@ pub fn execute<B: MemoryBus>(
 ) -> ExecOutcome {
     match insn.opcd() {
         3 => system::exec_twi(state, pc, insn),
+        7 => integer::exec_mulli(state, insn),
+        8 => integer::exec_subfic(state, insn),
+        10 => integer::exec_cmpli(state, insn),
+        11 => integer::exec_cmpi(state, insn),
+        12 => integer::exec_addic(state, insn, false),
+        13 => integer::exec_addic(state, insn, true),
+        14 => integer::exec_addi(state, insn, false),
+        15 => integer::exec_addi(state, insn, true),
         16 => branch::exec_bc(state, pc, insn),
         17 => system::exec_sc(pc),
         18 => branch::exec_b(state, pc, insn),
@@ -52,15 +61,12 @@ pub fn execute<B: MemoryBus>(
             150 => system::exec_isync(),
             _ => branch::exec_opcode_19(state, pc, insn),
         },
-        // ori rA, rS, UIMM (nop is ori 0, 0, 0 = 0x6000_0000)
-        24 => {
-            state.gpr[insn.ra()] = state.gpr[insn.rs()] | u32::from(insn.uimm());
-            ExecOutcome::Next {
-                cycles: 1,
-                trace_suppressed: false,
-            }
-        }
+        20 => integer::exec_rlwimi(state, insn),
+        21 => integer::exec_rlwinm(state, insn),
+        23 => integer::exec_rlwnm(state, insn),
+        24..=29 => integer::exec_logical_imm(state, insn),
         31 => system::try_exec_opcode_31(state, profile, pc, insn, bus)
+            .or_else(|| integer::try_exec_opcode_31(state, insn))
             .unwrap_or_else(|| illegal_insn(pc)),
         _ => illegal_insn(pc),
     }
