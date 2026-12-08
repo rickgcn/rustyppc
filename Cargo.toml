@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/rustyppc-core",
     "crates/rustyppc-cpu",
+    "crates/rustyppc-debug",
 ]
 
 [workspace.package]
