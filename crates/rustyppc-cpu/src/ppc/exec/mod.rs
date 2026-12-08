@@ -1,6 +1,7 @@
 //! 32-bit `PowerPC` instruction execution dispatch and shared register/memory helpers.
 
 mod branch;
+mod system;
 
 use rustyppc_core::bus::{BusFault, MemoryBus};
 
@@ -36,15 +37,21 @@ pub enum ExecOutcome {
 /// Dispatches and executes one 32-bit instruction word at `pc`.
 pub fn execute<B: MemoryBus>(
     state: &mut Ppc32State,
-    _profile: &Ppc32Profile,
+    profile: &Ppc32Profile,
     pc: u32,
     insn: Insn,
-    _bus: &mut B,
+    bus: &mut B,
 ) -> ExecOutcome {
     match insn.opcd() {
+        3 => system::exec_twi(state, pc, insn),
         16 => branch::exec_bc(state, pc, insn),
+        17 => system::exec_sc(pc),
         18 => branch::exec_b(state, pc, insn),
-        19 => branch::exec_opcode_19(state, pc, insn),
+        19 => match insn.xo10() {
+            50 => system::exec_rfi(state, pc),
+            150 => system::exec_isync(),
+            _ => branch::exec_opcode_19(state, pc, insn),
+        },
         // ori rA, rS, UIMM (nop is ori 0, 0, 0 = 0x6000_0000)
         24 => {
             state.gpr[insn.ra()] = state.gpr[insn.rs()] | u32::from(insn.uimm());
@@ -53,12 +60,19 @@ pub fn execute<B: MemoryBus>(
                 trace_suppressed: false,
             }
         }
-        _ => ExecOutcome::Exception {
-            exc: Exception::Program {
-                srr1_flags: program_srr1::ILLEGAL,
-            },
-            resume_pc: pc,
+        31 => system::try_exec_opcode_31(state, profile, pc, insn, bus)
+            .unwrap_or_else(|| illegal_insn(pc)),
+        _ => illegal_insn(pc),
+    }
+}
+
+#[inline]
+const fn illegal_insn(pc: u32) -> ExecOutcome {
+    ExecOutcome::Exception {
+        exc: Exception::Program {
+            srr1_flags: program_srr1::ILLEGAL,
         },
+        resume_pc: pc,
     }
 }
 

@@ -59,8 +59,8 @@ pub(crate) fn exec_bc(state: &mut Ppc32State, pc: u32, insn: Insn) -> ExecOutcom
 
 /// Executes branch and CR-logical XL-form instructions under Opcode 19.
 ///
-/// System XL-form instructions (`rfi`, `isync`) are not handled here and fall through to illegal
-/// instruction until routed to the system execution module.
+/// System XL-form instructions (`rfi`, `isync`) are routed to [`crate::ppc::exec::system`] by the
+/// top-level dispatcher before reaching this function.
 pub(crate) fn exec_opcode_19(state: &mut Ppc32State, pc: u32, insn: Insn) -> ExecOutcome {
     match insn.xo10() {
         // mcrf crfD, crfS
