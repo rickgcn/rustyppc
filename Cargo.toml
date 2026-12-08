@@ -6,6 +6,7 @@ members = [
     "crates/rustyppc-debug",
     "crates/rustyppc-machine",
     "crates/rustyppc-vmm",
+    "crates/rustyppc-devices",
 ]
 
 [workspace.package]
