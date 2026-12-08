@@ -10,6 +10,7 @@ use rustyppc_core::endian::AccessSize;
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
+use rustyppc_core::time::VirtTime;
 
 /// PCI Command register bit 0: I/O Space decode enable.
 pub const CMD_IO_ENABLE: u16 = 1 << 0;
@@ -531,6 +532,14 @@ pub trait PciDevice: Snapshotable + Send {
 
     fn reset(&mut self, _hard: bool) {
         self.config_mut().reset();
+    }
+
+    /// Advances device timers and polls external host I/O up to virtual timestamp `now`.
+    fn tick(&mut self, _now: VirtTime) {}
+
+    /// Returns the earliest `VirtTime` at which this device expects to fire a timer or event.
+    fn next_deadline(&self, _now: VirtTime) -> Option<VirtTime> {
+        None
     }
 }
 

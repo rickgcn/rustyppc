@@ -14,6 +14,7 @@ use rustyppc_core::endian::{self, AccessSize};
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
+use rustyppc_core::time::VirtTime;
 
 use crate::pci::bus::PciBus;
 use crate::pci::{PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
@@ -298,6 +299,16 @@ impl Grackle {
     /// Attaches a PCI device at `addr` (slot `00:00.0` is reserved for the host bridge itself).
     pub fn attach_device(&self, addr: PciAddress, device: Box<dyn PciDevice>) -> bool {
         self.state.lock().unwrap().pci_bus.attach(addr, device)
+    }
+
+    /// Advances all devices attached to Grackle's PCI bus up to virtual timestamp `now`.
+    pub fn tick(&self, now: VirtTime) {
+        self.state.lock().unwrap().pci_bus.tick(now);
+    }
+
+    /// Returns the earliest event deadline across all devices on Grackle's PCI bus.
+    pub fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        self.state.lock().unwrap().pci_bus.next_deadline(now)
     }
 
     pub fn picr1(&self) -> u32 {

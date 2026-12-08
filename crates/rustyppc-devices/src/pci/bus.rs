@@ -8,6 +8,7 @@ use rustyppc_core::endian::AccessSize;
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
+use rustyppc_core::time::VirtTime;
 
 use crate::pci::{BarKind, PciAddress, PciDevice};
 
@@ -146,6 +147,21 @@ impl PciBus {
         for dev in self.devices.values_mut() {
             dev.reset(hard);
         }
+    }
+
+    /// Advances all attached PCI devices up to virtual timestamp `now`.
+    pub fn tick(&mut self, now: VirtTime) {
+        for dev in self.devices.values_mut() {
+            dev.tick(now);
+        }
+    }
+
+    /// Returns the earliest scheduled event deadline across all attached PCI devices.
+    pub fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        self.devices
+            .values()
+            .filter_map(|dev| dev.next_deadline(now))
+            .min()
     }
 }
 
