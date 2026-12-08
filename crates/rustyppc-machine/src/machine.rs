@@ -1,0 +1,291 @@
+//! Executable board contract ([`Machine`]) and metadata-coupled [`MachineFactory`].
+//!
+//! `rustyppc-vmm` interacts exclusively through these traits so adding new boards or CPU
+//! families never requires machine-specific branches in the control plane.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::sync::Arc;
+
+use rustyppc_core::irq::CpuId;
+use rustyppc_core::snapshot::Snapshotable;
+use rustyppc_core::time::VirtTime;
+use rustyppc_cpu::cpu::{Cpu, StepStatus};
+
+use crate::catalog::device::DeviceCatalog;
+use crate::catalog::machine::{MachineCatalog, MachineDescriptor, MachineId};
+use crate::runtime::address_space::AddressSpace;
+use crate::runtime::power::PowerRequest;
+use crate::spec::MachineSpec;
+use crate::validate::{ValidationError, validate_spec};
+
+/// Outcome of executing one architectural step on a [`Machine`].
+///
+/// Reuses [`StepStatus`] directly while surfacing any board-level [`PowerRequest`] triggered
+/// during the same step without losing retired cycle accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepOutcome {
+    pub cpu: CpuId,
+    pub status: StepStatus,
+    pub power: Option<PowerRequest>,
+}
+
+/// External host-supplied resources passed into [`MachineBuilder::build`] alongside [`MachineSpec`].
+#[derive(Debug, Default, Clone)]
+pub struct BuildResources {
+    pub rom: Option<Arc<[u8]>>,
+}
+
+/// Failure returned when validating a [`MachineSpec`] or assembling a [`Machine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    Validation(Vec<ValidationError>),
+    UnsupportedMachine(String),
+    MissingResource(&'static str),
+    InvalidResource(String),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validation(errs) => {
+                write!(
+                    f,
+                    "machine specification failed validation ({} error(s))",
+                    errs.len()
+                )
+            }
+            Self::UnsupportedMachine(id) => write!(f, "no builder registered for machine '{id}'"),
+            Self::MissingResource(name) => write!(f, "missing required host resource '{name}'"),
+            Self::InvalidResource(reason) => write!(f, "invalid host resource: {reason}"),
+        }
+    }
+}
+
+impl Error for BuildError {}
+
+/// Uniform execution interface implemented by every concrete machine board.
+pub trait Machine: Snapshotable + Send {
+    fn machine_id(&self) -> MachineId;
+
+    /// Current virtual simulation clock of the board.
+    fn now(&self) -> VirtTime;
+
+    /// Earliest upcoming virtual timestamp at which a timer or decrementer can wake an idle core.
+    fn next_wakeup(&self) -> Option<VirtTime>;
+
+    fn cpu_ids(&self) -> Vec<CpuId>;
+
+    fn cpu(&self, id: CpuId) -> Option<&Cpu>;
+
+    fn cpu_mut(&mut self, id: CpuId) -> Option<&mut Cpu>;
+
+    /// Returns a disjoint borrow of one CPU core and the physical bus for side-effect-free inspection.
+    fn cpu_and_bus_mut(&mut self, id: CpuId) -> Option<(&Cpu, &mut AddressSpace)>;
+
+    /// Executes one architectural step, advances clocks and due timers, and polls power requests.
+    fn step_one(&mut self) -> StepOutcome;
+
+    /// Fast-forwards virtual time during low-power idle, ticking timebases and firing due timers.
+    fn advance_idle(&mut self, target: VirtTime);
+
+    /// Resets the board (`hard == true` performs full power-on reset; `false` asserts `SRESET`).
+    fn reset(&mut self, hard: bool);
+}
+
+/// Board constructor paired with its static [`MachineDescriptor`].
+pub trait MachineBuilder: Send + Sync {
+    fn descriptor(&self) -> &'static MachineDescriptor;
+
+    fn build(
+        &self,
+        spec: &MachineSpec,
+        resources: BuildResources,
+    ) -> Result<Box<dyn Machine>, BuildError>;
+}
+
+/// Instance-owned registry keeping [`MachineCatalog`] metadata and [`MachineBuilder`] entries in lockstep.
+#[derive(Default)]
+pub struct MachineFactory {
+    catalog: MachineCatalog,
+    builders: BTreeMap<&'static str, Box<dyn MachineBuilder>>,
+}
+
+impl MachineFactory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `builder` and its [`MachineDescriptor`], returning `false` on duplicate [`MachineId`].
+    pub fn register(&mut self, builder: Box<dyn MachineBuilder>) -> bool {
+        let desc = builder.descriptor();
+        if !self.catalog.register(desc) {
+            return false;
+        }
+        self.builders.insert(desc.id.0, builder);
+        true
+    }
+
+    pub fn catalog(&self) -> &MachineCatalog {
+        &self.catalog
+    }
+
+    pub fn len(&self) -> usize {
+        self.builders.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.builders.is_empty()
+    }
+
+    /// Validates `spec` against registered catalogs and constructs the matching [`Machine`].
+    pub fn build(
+        &self,
+        spec: &MachineSpec,
+        devices: &DeviceCatalog,
+        resources: BuildResources,
+    ) -> Result<Box<dyn Machine>, BuildError> {
+        let desc = validate_spec(spec, &self.catalog, devices).map_err(BuildError::Validation)?;
+        let builder = self
+            .builders
+            .get(desc.id.0)
+            .ok_or_else(|| BuildError::UnsupportedMachine(spec.machine_id.clone()))?;
+        builder.build(spec, resources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustyppc_core::snapshot::{SnapshotReader, SnapshotResult, SnapshotWriter};
+    use rustyppc_core::time::ClockDomain;
+    use rustyppc_cpu::ppc::{Ppc32Cpu, mpc750};
+
+    use super::*;
+    use crate::catalog::machine::{CpuTopology, MachineFamily, MemoryTopology, RomSpec};
+
+    const DUMMY_DESC: MachineDescriptor = MachineDescriptor {
+        id: MachineId("test.dummy-board"),
+        name: "Dummy Board",
+        year: 1998,
+        family: MachineFamily::OldWorld,
+        cpu: CpuTopology {
+            allowed_models: &["mpc750"],
+            min_cpus: 1,
+            max_cpus: 1,
+            default_bus_clock: ClockDomain::new(200_000_000, 3).unwrap(),
+            default_timebase_clock: ClockDomain::new(50_000_000, 3).unwrap(),
+        },
+        memory: MemoryTopology {
+            dimm_slots: 1,
+            allowed_dimm_mib: &[32],
+            min_total_mib: 32,
+            max_total_mib: 32,
+        },
+        rom: RomSpec {
+            label: "ROM",
+            allowed_sizes: &[4096],
+            required: false,
+        },
+        slots: &[],
+    };
+
+    struct DummyMachine {
+        cpu: Cpu,
+        bus: AddressSpace,
+    }
+
+    impl Snapshotable for DummyMachine {
+        fn snapshot_id(&self) -> &'static str {
+            "test.dummy_machine"
+        }
+        fn save_state(&self, _writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+            Ok(())
+        }
+        fn load_state(
+            &mut self,
+            _version: u32,
+            _reader: &mut dyn SnapshotReader,
+        ) -> SnapshotResult<()> {
+            Ok(())
+        }
+    }
+
+    impl Machine for DummyMachine {
+        fn machine_id(&self) -> MachineId {
+            DUMMY_DESC.id
+        }
+        fn now(&self) -> VirtTime {
+            VirtTime::ZERO
+        }
+        fn next_wakeup(&self) -> Option<VirtTime> {
+            None
+        }
+        fn cpu_ids(&self) -> Vec<CpuId> {
+            vec![CpuId(0)]
+        }
+        fn cpu(&self, id: CpuId) -> Option<&Cpu> {
+            (id == CpuId(0)).then_some(&self.cpu)
+        }
+        fn cpu_mut(&mut self, id: CpuId) -> Option<&mut Cpu> {
+            (id == CpuId(0)).then_some(&mut self.cpu)
+        }
+        fn cpu_and_bus_mut(&mut self, id: CpuId) -> Option<(&Cpu, &mut AddressSpace)> {
+            (id == CpuId(0)).then_some((&self.cpu, &mut self.bus))
+        }
+        fn step_one(&mut self) -> StepOutcome {
+            StepOutcome {
+                cpu: CpuId(0),
+                status: StepStatus::Idle,
+                power: None,
+            }
+        }
+        fn advance_idle(&mut self, _target: VirtTime) {}
+        fn reset(&mut self, _hard: bool) {}
+    }
+
+    struct DummyBuilder;
+
+    impl MachineBuilder for DummyBuilder {
+        fn descriptor(&self) -> &'static MachineDescriptor {
+            &DUMMY_DESC
+        }
+        fn build(
+            &self,
+            _spec: &MachineSpec,
+            _resources: BuildResources,
+        ) -> Result<Box<dyn Machine>, BuildError> {
+            Ok(Box::new(DummyMachine {
+                cpu: Cpu::ppc32(Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0)),
+                bus: AddressSpace::new(),
+            }))
+        }
+    }
+
+    #[test]
+    fn factory_syncs_catalog_validates_spec_and_builds_machine() {
+        let mut factory = MachineFactory::new();
+        let devices = DeviceCatalog::new();
+
+        assert!(factory.register(Box::new(DummyBuilder)));
+        assert!(!factory.register(Box::new(DummyBuilder)));
+        assert_eq!(factory.len(), 1);
+        assert_eq!(factory.catalog().get("test.dummy-board"), Some(&DUMMY_DESC));
+
+        // Invalid spec fails in validation before builder executes.
+        let bad_spec = MachineSpec::new("test.dummy-board", "mpc7455");
+        assert!(matches!(
+            factory.build(&bad_spec, &devices, BuildResources::default()),
+            Err(BuildError::Validation(_))
+        ));
+
+        // Valid spec builds cleanly and supports split cpu + bus inspection borrow.
+        let mut good_spec = MachineSpec::new("test.dummy-board", "mpc750");
+        good_spec.dimm_mib = vec![32];
+        let mut machine = factory
+            .build(&good_spec, &devices, BuildResources::default())
+            .unwrap();
+        assert_eq!(machine.machine_id(), DUMMY_DESC.id);
+        assert!(machine.cpu_and_bus_mut(CpuId(0)).is_some());
+    }
+}
