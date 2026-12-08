@@ -1,0 +1,331 @@
+//! Apple Heathrow 64-bit Interrupt Controller (`G3DEVNOTE §2`).
+//!
+//! Exposed at Heathrow `BAR0` offsets `0x00010..=0x0002F` as two 32-bit little-endian banks:
+//! - High bank (`IRQ 32..=63`): `0x10` `EVENTS` (RO), `0x14` `MASK` (RW), `0x18` `CLEAR` (WO/W1C),
+//!   `0x1C` `LEVELS` (RO)
+//! - Low bank (`IRQ 0..=31`): `0x20` `EVENTS` (RO), `0x24` `MASK` (RW), `0x28` `CLEAR` (WO/W1C),
+//!   `0x2C` `LEVELS` (RO)
+//!
+//! All register state uses `AtomicU32` cells so the same `Arc<HeathrowIrq>` serves as a
+//! lock-free [`IrqSink`] for peripherals, an [`InterruptController`] for the CPU core,
+//! and the MMIO register block inside Heathrow.
+//!
+//! # Unimplemented Hardware Scope
+//!
+//! - **Sub-word MMIO transfers**: [`HeathrowIrq::read_reg`] and [`HeathrowIrq::write_reg`] accept
+//!   only 32-bit aligned accesses (`AccessSize::U32`) and return [`BusFault::TransferError`] for
+//!   `U8`/`U16`/`U64` sizes instead of partial-word byte-lane masking.
+//! - **Physical pin polarity and `NMI` / `MCP#` input**: Callers drive logical asserted state
+//!   through [`IrqSink`] rather than active-low board wiring; the dedicated programmer's-switch
+//!   `NMI` input and multi-CPU routing are not modeled (pending interrupts target [`CpuId`] `0`).
+//! - **Non-interrupt Heathrow register blocks**: Only the `0x00010..=0x0002F` interrupt window is
+//!   implemented here; `FCR` (`0x34..=0x3F`), `DBDMA` channels, `ESCC`, `VIA`, and `NVRAM` are
+//!   owned by sibling modules and the enclosing Heathrow ASIC.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use rustyppc_core::bus::{BusFault, BusResult};
+use rustyppc_core::endian::AccessSize;
+use rustyppc_core::irq::{CpuId, InterruptController, IrqId, IrqSink};
+use rustyppc_core::snapshot::{
+    SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
+};
+
+/// Standard Heathrow IRQ line assignments on Gossamer (`G3DEVNOTE`, Apple Heathrow).
+pub mod line {
+    use rustyppc_core::irq::IrqId;
+
+    pub const MESH_SCSI: IrqId = IrqId(12);
+    pub const IDE0: IrqId = IrqId(13);
+    pub const IDE1: IrqId = IrqId(14);
+    pub const SCC_A: IrqId = IrqId(15);
+    pub const SCC_B: IrqId = IrqId(16);
+    pub const AUDIO: IrqId = IrqId(17);
+    pub const VIA_CUDA: IrqId = IrqId(18);
+    pub const SWIM3: IrqId = IrqId(19);
+    pub const PCI_SLOT_A: IrqId = IrqId(23);
+    pub const PCI_SLOT_B: IrqId = IrqId(24);
+    pub const PCI_SLOT_C: IrqId = IrqId(25);
+    pub const BMAC_RX: IrqId = IrqId(33);
+    pub const BMAC_TX: IrqId = IrqId(42);
+}
+
+/// Default level-triggered bitmasks for Heathrow (`IRQ 12..=31` in low bank, `IRQ 32..=63` in high bank).
+///
+/// Low IRQs `0..=11` correspond to internal DBDMA/edge sources; device and PCI lines `12..=63`
+/// are level-sensitive and remain latched in `EVENTS` while their input wire stays asserted.
+pub const DEFAULT_LEVEL_MASK_LOW: u32 = 0xFFFF_F000;
+pub const DEFAULT_LEVEL_MASK_HIGH: u32 = 0xFFFF_FFFF;
+
+#[derive(Debug)]
+struct IrqBank {
+    events: AtomicU32,
+    mask: AtomicU32,
+    levels: AtomicU32,
+    level_mask: u32,
+}
+
+impl IrqBank {
+    const fn new(level_mask: u32) -> Self {
+        Self {
+            events: AtomicU32::new(0),
+            mask: AtomicU32::new(0),
+            levels: AtomicU32::new(0),
+            level_mask,
+        }
+    }
+
+    fn set_level(&self, bit: u32, high: bool) {
+        if high {
+            self.levels.fetch_or(bit, Ordering::AcqRel);
+            self.events.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.levels.fetch_and(!bit, Ordering::AcqRel);
+            if (self.level_mask & bit) != 0 {
+                self.events.fetch_and(!bit, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn pulse(&self, bit: u32) {
+        self.events.fetch_or(bit, Ordering::AcqRel);
+    }
+
+    fn clear_events(&self, w1c: u32) {
+        let levels = self.levels.load(Ordering::Acquire) & self.level_mask;
+        let _ = self
+            .events
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & !w1c) | levels)
+            });
+    }
+
+    fn has_pending(&self) -> bool {
+        let ev = self.events.load(Ordering::Acquire);
+        let mk = self.mask.load(Ordering::Acquire);
+        (ev & mk) != 0
+    }
+
+    fn highest_pending_bit(&self) -> Option<u16> {
+        let active = self.events.load(Ordering::Acquire) & self.mask.load(Ordering::Acquire);
+        if active == 0 {
+            None
+        } else {
+            Some(active.trailing_zeros() as u16)
+        }
+    }
+
+    fn reset(&self) {
+        self.events.store(0, Ordering::Release);
+        self.mask.store(0, Ordering::Release);
+        self.levels.store(0, Ordering::Release);
+    }
+
+    fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+        writer.write_u32(self.events.load(Ordering::Acquire))?;
+        writer.write_u32(self.mask.load(Ordering::Acquire))?;
+        writer.write_u32(self.levels.load(Ordering::Acquire))
+    }
+
+    fn load_state(&self, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
+        self.events.store(reader.read_u32()?, Ordering::Release);
+        self.mask.store(reader.read_u32()?, Ordering::Release);
+        self.levels.store(reader.read_u32()?, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Lock-free 64-line Apple Heathrow interrupt controller.
+#[derive(Debug)]
+pub struct HeathrowIrq {
+    low: IrqBank,
+    high: IrqBank,
+}
+
+impl Default for HeathrowIrq {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeathrowIrq {
+    pub const fn new() -> Self {
+        Self::with_level_masks(DEFAULT_LEVEL_MASK_LOW, DEFAULT_LEVEL_MASK_HIGH)
+    }
+
+    pub const fn with_level_masks(level_mask_low: u32, level_mask_high: u32) -> Self {
+        Self {
+            low: IrqBank::new(level_mask_low),
+            high: IrqBank::new(level_mask_high),
+        }
+    }
+
+    /// Reads a Heathrow interrupt register at BAR0 offset `0x10..=0x2F` (little-endian PCI value).
+    pub fn read_reg(&self, offset: u64, size: AccessSize) -> BusResult<u64> {
+        if size != AccessSize::U32 {
+            return Err(BusFault::TransferError);
+        }
+        let val = match offset {
+            0x10 => self.high.events.load(Ordering::Acquire),
+            0x14 => self.high.mask.load(Ordering::Acquire),
+            0x18 => 0,
+            0x1C => self.high.levels.load(Ordering::Acquire),
+            0x20 => self.low.events.load(Ordering::Acquire),
+            0x24 => self.low.mask.load(Ordering::Acquire),
+            0x28 => 0,
+            0x2C => self.low.levels.load(Ordering::Acquire),
+            _ => return Err(BusFault::Unmapped),
+        };
+        Ok(u64::from(val))
+    }
+
+    /// Writes a Heathrow interrupt register at BAR0 offset `0x10..=0x2F` (little-endian PCI value).
+    pub fn write_reg(&self, offset: u64, size: AccessSize, value: u64) -> BusResult<()> {
+        if size != AccessSize::U32 {
+            return Err(BusFault::TransferError);
+        }
+        let val = value as u32;
+        match offset {
+            0x10 | 0x1C | 0x20 | 0x2C => Ok(()), // Events and Levels are read-only.
+            0x14 => {
+                self.high.mask.store(val, Ordering::Release);
+                Ok(())
+            }
+            0x18 => {
+                self.high.clear_events(val);
+                Ok(())
+            }
+            0x24 => {
+                self.low.mask.store(val, Ordering::Release);
+                Ok(())
+            }
+            0x28 => {
+                self.low.clear_events(val);
+                Ok(())
+            }
+            _ => Err(BusFault::Unmapped),
+        }
+    }
+
+    /// Restores state through a shared `&self` reference so boards sharing `Arc<HeathrowIrq>`
+    /// across peripherals and CPU dispatch can load snapshots without unique ownership.
+    pub fn load_state_shared(
+        &self,
+        version: u32,
+        reader: &mut dyn SnapshotReader,
+    ) -> SnapshotResult<()> {
+        if version != self.snapshot_version() {
+            return Err(SnapshotError::VersionMismatch {
+                id: self.snapshot_id(),
+                expected: self.snapshot_version(),
+                found: version,
+            });
+        }
+        self.low.load_state(reader)?;
+        self.high.load_state(reader)
+    }
+
+    pub fn reset_shared(&self) {
+        self.low.reset();
+        self.high.reset();
+    }
+}
+
+impl IrqSink for HeathrowIrq {
+    fn set_level(&self, irq: IrqId, high: bool) {
+        if irq.0 < 32 {
+            self.low.set_level(1u32 << irq.0, high);
+        } else if irq.0 < 64 {
+            self.high.set_level(1u32 << (irq.0 - 32), high);
+        }
+    }
+
+    fn pulse(&self, irq: IrqId) {
+        if irq.0 < 32 {
+            self.low.pulse(1u32 << irq.0);
+        } else if irq.0 < 64 {
+            self.high.pulse(1u32 << (irq.0 - 32));
+        }
+    }
+}
+
+impl Snapshotable for HeathrowIrq {
+    fn snapshot_id(&self) -> &'static str {
+        "irq.heathrow"
+    }
+
+    fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+        self.low.save_state(writer)?;
+        self.high.save_state(writer)
+    }
+
+    fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
+        self.load_state_shared(version, reader)
+    }
+}
+
+impl InterruptController for HeathrowIrq {
+    fn is_pending_for(&self, cpu: CpuId) -> bool {
+        cpu == CpuId(0) && (self.low.has_pending() || self.high.has_pending())
+    }
+
+    fn acknowledge(&mut self, cpu: CpuId) -> Option<IrqId> {
+        if cpu != CpuId(0) {
+            return None;
+        }
+        if let Some(bit) = self.low.highest_pending_bit() {
+            Some(IrqId(bit))
+        } else {
+            self.high.highest_pending_bit().map(|b| IrqId(32 + b))
+        }
+    }
+
+    fn reset(&mut self, _hard: bool) {
+        self.reset_shared();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_and_edge_irqs_mask_and_w1c_clear_behave_accurately() {
+        let mut pic = HeathrowIrq::new();
+
+        // Raise level-triggered VIA_CUDA (IRQ 18) while masked -> not pending on CPU yet.
+        pic.raise(line::VIA_CUDA);
+        assert!(!pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 1 << 18);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 18);
+
+        // Enable IRQ 18 in low mask (0x24) -> CPU INT# asserts.
+        pic.write_reg(0x24, AccessSize::U32, 1 << 18).unwrap();
+        assert!(pic.is_pending_for(CpuId(0)));
+        assert!(!pic.is_pending_for(CpuId(1)));
+        assert_eq!(pic.acknowledge(CpuId(0)), Some(line::VIA_CUDA));
+
+        // Writing CLEAR while level line is still high keeps event asserted.
+        pic.write_reg(0x28, AccessSize::U32, 1 << 18).unwrap();
+        assert!(pic.is_pending_for(CpuId(0)));
+
+        // Lowering level line deasserts IRQ 18 cleanly.
+        pic.lower(line::VIA_CUDA);
+        assert!(!pic.is_pending_for(CpuId(0)));
+
+        // Pulse edge-triggered IRQ 2 (DBDMA) -> stays latched until CLEAR is written.
+        pic.pulse(IrqId(2));
+        pic.write_reg(0x24, AccessSize::U32, 1 << 2).unwrap();
+        assert!(pic.is_pending_for(CpuId(0)));
+        pic.write_reg(0x28, AccessSize::U32, 1 << 2).unwrap();
+        assert!(!pic.is_pending_for(CpuId(0)));
+
+        // High bank IRQ 42 (BMAC_TX -> bit 10 in high bank 0x10..0x1C).
+        pic.raise(line::BMAC_TX);
+        pic.write_reg(0x14, AccessSize::U32, 1 << 10).unwrap();
+        assert!(pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.acknowledge(CpuId(0)), Some(line::BMAC_TX));
+        pic.lower(line::BMAC_TX);
+        assert!(!pic.is_pending_for(CpuId(0)));
+    }
+}
