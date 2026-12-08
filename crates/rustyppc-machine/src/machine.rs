@@ -12,6 +12,7 @@ use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::Snapshotable;
 use rustyppc_core::time::VirtTime;
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
+use rustyppc_devices::serial::SerialBackend;
 
 use crate::catalog::device::DeviceCatalog;
 use crate::catalog::machine::{MachineCatalog, MachineDescriptor, MachineId};
@@ -32,9 +33,37 @@ pub struct StepOutcome {
 }
 
 /// External host-supplied resources passed into [`MachineBuilder::build`] alongside [`MachineSpec`].
-#[derive(Debug, Default, Clone)]
+#[derive(Default)]
 pub struct BuildResources {
     pub rom: Option<Arc<[u8]>>,
+    pub nvram: Option<Vec<u8>>,
+    pub initial_rtc_mac_secs: Option<u32>,
+    /// Indexed host serial backends (`0` = primary port, `1` = secondary port).
+    pub serial_ports: BTreeMap<usize, Box<dyn SerialBackend>>,
+}
+
+impl BuildResources {
+    pub fn with_rom(rom: Arc<[u8]>) -> Self {
+        Self {
+            rom: Some(rom),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_nvram(mut self, nvram: Vec<u8>) -> Self {
+        self.nvram = Some(nvram);
+        self
+    }
+
+    pub fn with_rtc(mut self, initial_rtc_mac_secs: u32) -> Self {
+        self.initial_rtc_mac_secs = Some(initial_rtc_mac_secs);
+        self
+    }
+
+    pub fn with_serial(mut self, port_index: usize, backend: Box<dyn SerialBackend>) -> Self {
+        self.serial_ports.insert(port_index, backend);
+        self
+    }
 }
 
 /// Failure returned when validating a [`MachineSpec`] or assembling a [`Machine`].

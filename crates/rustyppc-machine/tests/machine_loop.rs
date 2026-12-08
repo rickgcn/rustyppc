@@ -579,7 +579,7 @@ fn run_to_poweroff(machine: &mut dyn Machine) -> (usize, bool) {
 fn synthetic_board_idle_des_timer_dma_irq_and_poweroff() {
     let (factory, devices, spec, rom) = make_factory_and_spec();
     let mut machine = factory
-        .build(&spec, &devices, BuildResources { rom: Some(rom) })
+        .build(&spec, &devices, BuildResources::with_rom(rom))
         .unwrap();
 
     let (steps, saw_idle) = run_to_poweroff(machine.as_mut());
@@ -605,25 +605,13 @@ fn synthetic_board_full_machine_snapshot_roundtrip_is_bit_exact() {
 
     // Instance A runs straight through to PowerOff.
     let mut machine_a = factory
-        .build(
-            &spec,
-            &devices,
-            BuildResources {
-                rom: Some(Arc::clone(&rom)),
-            },
-        )
+        .build(&spec, &devices, BuildResources::with_rom(Arc::clone(&rom)))
         .unwrap();
     let _ = run_to_poweroff(machine_a.as_mut());
 
     // Instance B runs 5 steps (right after arming the DES timer), then snapshots into Instance C.
     let mut machine_b = factory
-        .build(
-            &spec,
-            &devices,
-            BuildResources {
-                rom: Some(Arc::clone(&rom)),
-            },
-        )
+        .build(&spec, &devices, BuildResources::with_rom(Arc::clone(&rom)))
         .unwrap();
     for _ in 0..5 {
         let out = machine_b.step_one();
@@ -636,7 +624,7 @@ fn synthetic_board_full_machine_snapshot_roundtrip_is_bit_exact() {
     machine_b.save_state(&mut snap).unwrap();
 
     let mut machine_c = factory
-        .build(&spec, &devices, BuildResources { rom: Some(rom) })
+        .build(&spec, &devices, BuildResources::with_rom(rom))
         .unwrap();
     machine_c.load_state(ver, &mut snap).unwrap();
     assert_eq!(snap.pos, snap.data.len());

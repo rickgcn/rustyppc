@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 rustyppc-core = { path = "../rustyppc-core" }
 rustyppc-cpu = { path = "../rustyppc-cpu" }
+rustyppc-devices = { path = "../rustyppc-devices" }
 
 [lints]
 workspace = true

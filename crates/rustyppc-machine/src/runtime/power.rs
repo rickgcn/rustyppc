@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use rustyppc_devices::pmu::{PowerSignal, PowerSink};
+
 const BIT_SOFT_RESET: u8 = 1 << 0;
 const BIT_HARD_RESET: u8 = 1 << 1;
 const BIT_POWER_OFF: u8 = 1 << 2;
@@ -56,6 +58,17 @@ impl PowerControl {
 
     pub fn clear(&self) {
         self.pending.store(0, Ordering::Release);
+    }
+}
+
+impl PowerSink for PowerControl {
+    fn request(&self, signal: PowerSignal) {
+        let req = match signal {
+            PowerSignal::SoftReset => PowerRequest::SoftReset,
+            PowerSignal::HardReset => PowerRequest::HardReset,
+            PowerSignal::PowerOff => PowerRequest::PowerOff,
+        };
+        PowerControl::request(self, req);
     }
 }
 

@@ -357,7 +357,7 @@ fn lifecycle_breakpoints_gdb_and_snapshot_roundtrip() {
     ]);
 
     let (vm_id, events) = vmm
-        .create_vm(&spec, BuildResources { rom: Some(rom) }, fast_options())
+        .create_vm(&spec, BuildResources::with_rom(rom), fast_options())
         .unwrap();
     let handle = vmm.vm(vm_id).unwrap();
     assert_eq!(handle.telemetry().unwrap().state, VmState::Stopped);
@@ -424,7 +424,7 @@ fn checkstop_transitions_to_faulted_dumps_trace_and_recovers_via_hard_reset() {
     let rom = make_rom(&[lis(4, 0xDEADu16 as i16), mtlr(4), blr()]);
 
     let (vm_id, events) = vmm
-        .create_vm(&spec, BuildResources { rom: Some(rom) }, fast_options())
+        .create_vm(&spec, BuildResources::with_rom(rom), fast_options())
         .unwrap();
     let handle = vmm.vm(vm_id).unwrap();
     handle.start().unwrap();
@@ -474,7 +474,7 @@ fn multi_vm_concurrent_isolation() {
             stw(11, 10, 0),
         ]);
         let (id, rx) = vmm
-            .create_vm(&spec, BuildResources { rom: Some(rom) }, fast_options())
+            .create_vm(&spec, BuildResources::with_rom(rom), fast_options())
             .unwrap();
         launched.push((id, rx, val));
     }
