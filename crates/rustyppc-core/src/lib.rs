@@ -10,5 +10,6 @@
 
 pub mod addr;
 pub mod endian;
+pub mod irq;
 pub mod snapshot;
 pub mod time;
