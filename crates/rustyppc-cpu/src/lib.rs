@@ -6,3 +6,4 @@
 
 pub mod cpu;
 pub mod ppc;
+pub mod softfloat;
