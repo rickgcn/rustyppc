@@ -5,5 +5,6 @@
 //! allowing concurrent multi-VM isolation and side-effect-free inspection.
 
 pub mod breakpoint;
+pub mod gdb;
 pub mod inspect;
 pub mod trace;
