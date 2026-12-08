@@ -1,0 +1,159 @@
+//! 32-bit `PowerPC` instruction execution dispatch and shared register/memory helpers.
+
+use rustyppc_core::bus::{BusFault, MemoryBus};
+
+use crate::ppc::exception::{Exception, mcheck_srr1, program_srr1};
+use crate::ppc::insn::Insn;
+use crate::ppc::mmu::{AccessKind, TranslateError};
+use crate::ppc::profile::Ppc32Profile;
+use crate::ppc::state::Ppc32State;
+
+/// `XER` summary overflow bit (`SO`, MSB-0 bit 0).
+pub const XER_SO: u32 = 1 << 31;
+/// `XER` overflow bit (`OV`, MSB-0 bit 1).
+pub const XER_OV: u32 = 1 << 30;
+/// `XER` carry bit (`CA`, MSB-0 bit 2).
+pub const XER_CA: u32 = 1 << 29;
+
+/// Outcome of executing a single decoded instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecOutcome {
+    /// Advance `PC` to `pc + 4` and retire normally.
+    Next { cycles: u32, trace_suppressed: bool },
+    /// Jump to `target_pc` (branch or `rfi`).
+    Branch {
+        target_pc: u32,
+        cycles: u32,
+        is_branch: bool,
+        trace_suppressed: bool,
+    },
+    /// Raise a synchronous exception using `resume_pc` for `SRR0`.
+    Exception { exc: Exception, resume_pc: u32 },
+}
+
+/// Dispatches and executes one 32-bit instruction word at `pc`.
+pub fn execute<B: MemoryBus>(
+    state: &mut Ppc32State,
+    _profile: &Ppc32Profile,
+    pc: u32,
+    insn: Insn,
+    _bus: &mut B,
+) -> ExecOutcome {
+    match insn.opcd() {
+        // ori rA, rS, UIMM (nop is ori 0, 0, 0 = 0x6000_0000)
+        24 => {
+            state.gpr[insn.ra()] = state.gpr[insn.rs()] | u32::from(insn.uimm());
+            ExecOutcome::Next {
+                cycles: 1,
+                trace_suppressed: false,
+            }
+        }
+        _ => ExecOutcome::Exception {
+            exc: Exception::Program {
+                srr1_flags: program_srr1::ILLEGAL,
+            },
+            resume_pc: pc,
+        },
+    }
+}
+
+/// Updates CR field `field` (`0..=7`, MSB-0) with a 4-bit value (`LT|GT|EQ|SO`).
+#[inline]
+pub fn set_cr_field(state: &mut Ppc32State, field: u8, nib: u32) {
+    let shift = 28 - (u32::from(field) * 4);
+    state.cr = (state.cr & !(0xF << shift)) | ((nib & 0xF) << shift);
+}
+
+/// Updates `CR0` from signed integer `result` plus `XER[SO]` (`MPCFPE32B §2.1.3`).
+#[inline]
+pub fn update_cr0(state: &mut Ppc32State, result: u32) {
+    let signed = result as i32;
+    let mut nib = if signed < 0 {
+        0b1000
+    } else if signed > 0 {
+        0b0100
+    } else {
+        0b0010
+    };
+    if (state.xer & XER_SO) != 0 {
+        nib |= 0b0001;
+    }
+    set_cr_field(state, 0, nib);
+}
+
+/// Reads CR bit `bit` (`0..=31`, MSB-0).
+#[inline]
+pub const fn cr_bit(cr: u32, bit: u8) -> bool {
+    (cr & (1u32 << (31 - bit))) != 0
+}
+
+/// Writes CR bit `bit` (`0..=31`, MSB-0).
+#[inline]
+pub fn set_cr_bit(state: &mut Ppc32State, bit: u8, val: bool) {
+    let mask = 1u32 << (31 - bit);
+    if val {
+        state.cr |= mask;
+    } else {
+        state.cr &= !mask;
+    }
+}
+
+/// Updates `XER[OV]` and latches `XER[SO]` when `overflow` is set.
+#[inline]
+pub fn set_xer_ov(state: &mut Ppc32State, overflow: bool) {
+    if overflow {
+        state.xer |= XER_OV | XER_SO;
+    } else {
+        state.xer &= !XER_OV;
+    }
+}
+
+/// Sets or clears `XER[CA]`.
+#[inline]
+pub fn set_xer_ca(state: &mut Ppc32State, carry: bool) {
+    if carry {
+        state.xer |= XER_CA;
+    } else {
+        state.xer &= !XER_CA;
+    }
+}
+
+/// Translates `ea` for data load and reads a big-endian `u32` from `bus`.
+pub fn load_u32<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+) -> Result<u32, Exception> {
+    let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Load, bus)
+        .map_err(translate_err_to_exc)?;
+    bus.read_u32(tr.phys).map_err(bus_fault_to_exc)
+}
+
+/// Translates `ea` for data store and writes a big-endian `u32` to `bus`.
+pub fn store_u32<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u32,
+    bus: &mut B,
+) -> Result<(), Exception> {
+    let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+        .map_err(translate_err_to_exc)?;
+    bus.write_u32(tr.phys, val).map_err(bus_fault_to_exc)
+}
+
+pub(crate) const fn translate_err_to_exc(err: TranslateError) -> Exception {
+    match err {
+        TranslateError::Exception(exc) => exc,
+        TranslateError::Bus(fault) => bus_fault_to_exc(fault),
+    }
+}
+
+pub(crate) const fn bus_fault_to_exc(fault: BusFault) -> Exception {
+    match fault {
+        BusFault::TransferError | BusFault::Unmapped => Exception::MachineCheck {
+            srr1_flags: mcheck_srr1::TEA,
+        },
+    }
+}

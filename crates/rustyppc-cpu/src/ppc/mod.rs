@@ -1,6 +1,7 @@
 //! Shared 32-bit `PowerPC` processor implementation (`MPCFPE32B`).
 
 pub mod exception;
+pub mod exec;
 pub mod insn;
 pub mod mmu;
 pub mod mpc750;
