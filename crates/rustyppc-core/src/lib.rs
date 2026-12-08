@@ -9,3 +9,4 @@
 //! event schedulers, and device catalogs intentionally live in higher crates.
 
 pub mod addr;
+pub mod endian;
