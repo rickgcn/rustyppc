@@ -10,8 +10,20 @@ pub mod spr;
 pub mod state;
 
 use rustyppc_core::addr::PhysAddr;
-use rustyppc_core::irq::CpuId;
+use rustyppc_core::bus::MemoryBus;
+use rustyppc_core::irq::{CpuId, InterruptController};
 use rustyppc_core::snapshot::{SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable};
+
+use crate::cpu::StepStatus;
+use crate::ppc::exception::{DeliverOutcome, Exception, mcheck_srr1, msr};
+use crate::ppc::exec::ExecOutcome;
+use crate::ppc::insn::Insn;
+use crate::ppc::mmu::AccessKind;
+
+const HID0_EMCP: u32 = 1 << 31;
+const HID0_POWER_MODES: u32 = (1 << (31 - 8)) | (1 << (31 - 9)) | (1 << (31 - 10));
+const IABR_BE: u32 = 1 << 1;
+const IABR_TE: u32 = 1;
 
 /// 32-bit `PowerPC` processor instance parameterized by a static chip profile.
 #[derive(Debug, Clone)]
@@ -22,6 +34,7 @@ pub struct Ppc32Cpu {
     state: crate::ppc::state::Ppc32State,
     mcp_pending: bool,
     smi_pending: bool,
+    dec_pending: bool,
     checkstop: bool,
 }
 
@@ -42,6 +55,7 @@ impl Ppc32Cpu {
             state,
             mcp_pending: false,
             smi_pending: false,
+            dec_pending: false,
             checkstop: false,
         }
     }
@@ -66,6 +80,10 @@ impl Ppc32Cpu {
         self.checkstop
     }
 
+    pub fn is_dec_pending(&self) -> bool {
+        self.dec_pending
+    }
+
     /// Drives the asynchronous `MCP#` (machine check) input pin (`MPC750UM §4.5.2`).
     pub fn set_mcp(&mut self, asserted: bool) {
         self.mcp_pending = asserted;
@@ -74,6 +92,20 @@ impl Ppc32Cpu {
     /// Drives the asynchronous `SMI#` (system management interrupt) input pin (`MPC750UM §4.5.15`).
     pub fn set_smi(&mut self, asserted: bool) {
         self.smi_pending = asserted;
+    }
+
+    /// Advances `TB` by `ticks` and decrements `DEC`, latching a pending Decrementer exception
+    /// whenever `DEC` transitions across `0 -> 0xFFFF_FFFF` (`MPCFPE32B §2.3.13.1`, `§6.4.9`).
+    pub fn tick_timebase(&mut self, ticks: u64) {
+        if ticks == 0 {
+            return;
+        }
+        let old_dec = self.state.dec;
+        self.state.tb = self.state.tb.wrapping_add(ticks);
+        self.state.dec = old_dec.wrapping_sub(ticks as u32);
+        if ticks > u64::from(old_dec) {
+            self.dec_pending = true;
+        }
     }
 
     /// Clears the core's `lwarx`/`stwcx.` reservation if `addr` falls within the reserved
@@ -91,6 +123,7 @@ impl Ppc32Cpu {
         self.state.hard_reset(self.profile, self.hid1_pll);
         self.mcp_pending = false;
         self.smi_pending = false;
+        self.dec_pending = false;
         self.checkstop = false;
     }
 
@@ -100,11 +133,126 @@ impl Ppc32Cpu {
         let resume_pc = self.state.pc;
         self.checkstop = false;
         self.state.reservation = None;
-        let _ = crate::ppc::exception::deliver(
-            &mut self.state,
-            crate::ppc::exception::Exception::SystemReset,
-            resume_pc,
-        );
+        let _ = crate::ppc::exception::deliver(&mut self.state, Exception::SystemReset, resume_pc);
+    }
+
+    /// Executes a single architectural step following `MPC750UM Table 4-3` exception priorities.
+    pub fn step<B: MemoryBus>(&mut self, bus: &mut B, irq: &dyn InterruptController) -> StepStatus {
+        if self.checkstop {
+            return StepStatus::Checkstop;
+        }
+
+        // 1. Asynchronous exceptions (in strict hardware priority order).
+        if self.mcp_pending && (self.state.hid0 & HID0_EMCP) != 0 {
+            self.mcp_pending = false;
+            return self.deliver_and_retire(
+                Exception::MachineCheck {
+                    srr1_flags: mcheck_srr1::MCP_PIN,
+                },
+                self.state.pc,
+            );
+        }
+
+        if (self.state.msr & msr::EE) != 0 {
+            if self.smi_pending {
+                self.smi_pending = false;
+                return self.deliver_and_retire(Exception::SystemManagement, self.state.pc);
+            }
+            if irq.is_pending_for(self.id) {
+                return self.deliver_and_retire(Exception::ExternalInterrupt, self.state.pc);
+            }
+            if self.dec_pending {
+                self.dec_pending = false;
+                return self.deliver_and_retire(Exception::Decrementer, self.state.pc);
+            }
+        }
+
+        // 2. Low-power Doze/Nap/Sleep state when no unmasked wake-up exception is pending.
+        if (self.state.msr & msr::POW) != 0 && (self.state.hid0 & HID0_POWER_MODES) != 0 {
+            return StepStatus::Idle;
+        }
+
+        // 3. Hardware Instruction Address Breakpoint (`IABR`, `MPC750UM §4.5.14`).
+        let pc = self.state.pc;
+        if (self.state.iabr & IABR_BE) != 0 {
+            let te_matches =
+                ((self.state.iabr & IABR_TE) != 0) == ((self.state.msr & msr::IR) != 0);
+            if te_matches && (self.state.iabr & !3) == (pc & !3) {
+                return self.deliver_and_retire(Exception::InstructionBreakpoint, pc);
+            }
+        }
+
+        // 4. Instruction fetch (MMU translation + physical bus read).
+        let fetch_pa =
+            match crate::ppc::mmu::translate(&self.state, self.profile, pc, AccessKind::Fetch, bus)
+            {
+                Ok(tr) => tr.phys,
+                Err(err) => {
+                    let exc = crate::ppc::exec::translate_err_to_exc(err);
+                    return self.deliver_and_retire(exc, pc);
+                }
+            };
+        let word = match bus.read_u32(fetch_pa) {
+            Ok(w) => w,
+            Err(fault) => {
+                let exc = crate::ppc::exec::bus_fault_to_exc(fault);
+                return self.deliver_and_retire(exc, pc);
+            }
+        };
+
+        // 5. Decode and execute.
+        let pre_msr = self.state.msr;
+        let outcome = crate::ppc::exec::execute(&mut self.state, self.profile, pc, Insn(word), bus);
+
+        // 6. Commit PC, handle post-instruction Trace (`0x00D00`), and account cycles.
+        match outcome {
+            ExecOutcome::Next {
+                cycles,
+                trace_suppressed,
+            } => {
+                let next_pc = pc.wrapping_add(4);
+                self.state.pc = next_pc;
+                self.state.cycles = self.state.cycles.wrapping_add(u64::from(cycles));
+                if !trace_suppressed && (pre_msr & msr::SE) != 0 {
+                    let _ =
+                        crate::ppc::exception::deliver(&mut self.state, Exception::Trace, next_pc);
+                }
+                StepStatus::Retired { cycles }
+            }
+            ExecOutcome::Branch {
+                target_pc,
+                cycles,
+                is_branch,
+                trace_suppressed,
+            } => {
+                self.state.pc = target_pc;
+                self.state.cycles = self.state.cycles.wrapping_add(u64::from(cycles));
+                let take_trace = !trace_suppressed
+                    && ((pre_msr & msr::SE) != 0 || (is_branch && (pre_msr & msr::BE) != 0));
+                if take_trace {
+                    let _ = crate::ppc::exception::deliver(
+                        &mut self.state,
+                        Exception::Trace,
+                        target_pc,
+                    );
+                }
+                StepStatus::Retired { cycles }
+            }
+            ExecOutcome::Exception { exc, resume_pc } => self.deliver_and_retire(exc, resume_pc),
+        }
+    }
+
+    fn deliver_and_retire(&mut self, exc: Exception, resume_pc: u32) -> StepStatus {
+        match crate::ppc::exception::deliver(&mut self.state, exc, resume_pc) {
+            DeliverOutcome::Vectored => {
+                self.state.cycles = self.state.cycles.wrapping_add(1);
+                StepStatus::Retired { cycles: 1 }
+            }
+            DeliverOutcome::Checkstop => {
+                self.checkstop = true;
+                StepStatus::Checkstop
+            }
+        }
     }
 }
 
@@ -121,6 +269,7 @@ impl Snapshotable for Ppc32Cpu {
         self.state.save_state(writer)?;
         writer.write_bool(self.mcp_pending)?;
         writer.write_bool(self.smi_pending)?;
+        writer.write_bool(self.dec_pending)?;
         writer.write_bool(self.checkstop)
     }
 
@@ -128,6 +277,7 @@ impl Snapshotable for Ppc32Cpu {
         self.state.load_state(version, reader)?;
         self.mcp_pending = reader.read_bool()?;
         self.smi_pending = reader.read_bool()?;
+        self.dec_pending = reader.read_bool()?;
         self.checkstop = reader.read_bool()?;
         Ok(())
     }
@@ -135,20 +285,89 @@ impl Snapshotable for Ppc32Cpu {
 
 #[cfg(test)]
 mod tests {
+    use rustyppc_core::bus::{BusFault, BusResult};
+    use rustyppc_core::irq::IrqId;
+
     use super::*;
-    use crate::ppc::exception::msr;
     use crate::ppc::mpc750;
+
+    struct DummyIrq {
+        pending: bool,
+    }
+
+    impl Snapshotable for DummyIrq {
+        fn snapshot_id(&self) -> &'static str {
+            "test.irq"
+        }
+        fn save_state(&self, _writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+            Ok(())
+        }
+        fn load_state(
+            &mut self,
+            _version: u32,
+            _reader: &mut dyn SnapshotReader,
+        ) -> SnapshotResult<()> {
+            Ok(())
+        }
+    }
+
+    impl InterruptController for DummyIrq {
+        fn is_pending_for(&self, _cpu: CpuId) -> bool {
+            self.pending
+        }
+        fn acknowledge(&mut self, _cpu: CpuId) -> Option<IrqId> {
+            None
+        }
+        fn reset(&mut self, _hard: bool) {
+            self.pending = false;
+        }
+    }
+
+    struct MiniBus {
+        base: u32,
+        words: Vec<u32>,
+    }
+
+    impl MemoryBus for MiniBus {
+        fn read_u8(&mut self, _addr: PhysAddr) -> BusResult<u8> {
+            Err(BusFault::Unmapped)
+        }
+        fn read_u16(&mut self, _addr: PhysAddr) -> BusResult<u16> {
+            Err(BusFault::Unmapped)
+        }
+        fn read_u32(&mut self, addr: PhysAddr) -> BusResult<u32> {
+            let pa = addr.as_u32();
+            if pa < self.base || !(pa - self.base).is_multiple_of(4) {
+                return Err(BusFault::TransferError);
+            }
+            let idx = ((pa - self.base) / 4) as usize;
+            self.words.get(idx).copied().ok_or(BusFault::TransferError)
+        }
+        fn read_u64(&mut self, _addr: PhysAddr) -> BusResult<u64> {
+            Err(BusFault::Unmapped)
+        }
+        fn write_u8(&mut self, _addr: PhysAddr, _val: u8) -> BusResult<()> {
+            Err(BusFault::Unmapped)
+        }
+        fn write_u16(&mut self, _addr: PhysAddr, _val: u16) -> BusResult<()> {
+            Err(BusFault::Unmapped)
+        }
+        fn write_u32(&mut self, _addr: PhysAddr, _val: u32) -> BusResult<()> {
+            Err(BusFault::Unmapped)
+        }
+        fn write_u64(&mut self, _addr: PhysAddr, _val: u64) -> BusResult<()> {
+            Err(BusFault::Unmapped)
+        }
+    }
 
     #[test]
     fn reservation_invalidation_uses_cache_line_granule() {
         let mut cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
         cpu.state_mut().reservation = Some(0x0010_0040);
 
-        // Adjacent 32-byte line does not clear reservation.
         cpu.invalidate_reservation(PhysAddr::from_u32(0x0010_0060));
         assert_eq!(cpu.state().reservation, Some(0x0010_0040));
 
-        // Same 32-byte line clears reservation.
         cpu.invalidate_reservation(PhysAddr::from_u32(0x0010_005C));
         assert_eq!(cpu.state().reservation, None);
     }
@@ -168,5 +387,71 @@ mod tests {
         assert_eq!(cpu.state().hid0, nhr);
         assert_eq!(cpu.state().reservation, None);
         assert!(!cpu.is_checkstop());
+    }
+
+    #[test]
+    fn tick_timebase_latches_dec_on_zero_to_neg_one_edge() {
+        let mut cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        // Hard reset starts with DEC = 0xFFFF_FFFF; decrementing by 10 must not latch yet.
+        cpu.tick_timebase(10);
+        assert!(!cpu.is_dec_pending());
+        assert_eq!(cpu.state().tb, 10);
+        assert_eq!(cpu.state().dec, 0xFFFF_FFF5);
+
+        // Positive countdown reaching 0 does not latch; one more tick crosses 0 -> 0xFFFF_FFFF.
+        cpu.state_mut().dec = 5;
+        cpu.tick_timebase(5);
+        assert_eq!(cpu.state().dec, 0);
+        assert!(!cpu.is_dec_pending());
+
+        cpu.tick_timebase(1);
+        assert_eq!(cpu.state().dec, 0xFFFF_FFFF);
+        assert!(cpu.is_dec_pending());
+    }
+
+    #[test]
+    fn step_handles_idle_interrupt_priority_trace_and_checkstop() {
+        let mut cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        let mut bus = MiniBus {
+            base: 0xFFF0_0100,
+            // ori r3, r0, 0x1234 ; nop
+            words: vec![(24 << 26) | (3 << 16) | 0x1234, 0x6000_0000],
+        };
+        let mut irq = DummyIrq { pending: false };
+
+        // Execute ori r3, r0, 0x1234 with single-step trace enabled.
+        cpu.state_mut().msr = msr::IP | msr::SE | msr::ME;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.state().gpr[3], 0x1234);
+        assert_eq!(cpu.state().pc, 0xFFF0_0D00); // Trace vector
+        assert_eq!(cpu.state().srr0, 0xFFF0_0104);
+
+        // Enter low-power NAP mode -> Idle until woken by Decrementer.
+        cpu.state_mut().pc = 0xFFF0_0104;
+        cpu.state_mut().hid0 = 1 << (31 - 9); // NAP
+        cpu.state_mut().msr = msr::IP | msr::POW | msr::EE | msr::ME;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Idle);
+
+        // Latch DEC and assert INT# simultaneously: INT# has higher priority than DEC.
+        cpu.state_mut().dec = 0;
+        cpu.tick_timebase(1);
+        irq.pending = true;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.state().pc, 0xFFF0_0500); // ExternalInterrupt wins over Decrementer
+        assert!(cpu.is_dec_pending()); // DEC remains pending until delivered
+
+        // Clear INT#, re-enable EE -> pending DEC now fires and clears dec_pending.
+        irq.pending = false;
+        cpu.state_mut().msr = msr::IP | msr::EE | msr::ME;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.state().pc, 0xFFF0_0900);
+        assert!(!cpu.is_dec_pending());
+
+        // Fetch from unmapped address with MSR[ME]=0 triggers hardware Checkstop.
+        cpu.state_mut().msr = msr::IP;
+        cpu.state_mut().pc = 0xDEAD_0000;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Checkstop);
+        assert!(cpu.is_checkstop());
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Checkstop);
     }
 }

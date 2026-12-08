@@ -1,7 +1,8 @@
 //! Top-level processor wrapper and execution step status shared across `PowerPC` word sizes.
 
 use rustyppc_core::addr::PhysAddr;
-use rustyppc_core::irq::CpuId;
+use rustyppc_core::bus::MemoryBus;
+use rustyppc_core::irq::{CpuId, InterruptController};
 use rustyppc_core::snapshot::{SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable};
 
 /// Result of executing a single architectural step on a [`Cpu`].
@@ -50,6 +51,18 @@ impl Cpu {
     pub fn set_smi(&mut self, asserted: bool) {
         match self {
             Self::Ppc32(core) => core.set_smi(asserted),
+        }
+    }
+
+    pub fn tick_timebase(&mut self, ticks: u64) {
+        match self {
+            Self::Ppc32(core) => core.tick_timebase(ticks),
+        }
+    }
+
+    pub fn step<B: MemoryBus>(&mut self, bus: &mut B, irq: &dyn InterruptController) -> StepStatus {
+        match self {
+            Self::Ppc32(core) => core.step(bus, irq),
         }
     }
 
