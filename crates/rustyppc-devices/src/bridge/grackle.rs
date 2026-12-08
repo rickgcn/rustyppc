@@ -367,6 +367,17 @@ impl Grackle {
             kind: WindowKind::PciIo,
         }
     }
+
+    /// Low-priority fallback window for unpopulated RAM and reserved 60x address holes.
+    ///
+    /// Floats high (`0xFFFF_FFFF`) and ignores writes when `PICR1[TEA_EN]` is clear, or raises
+    /// [`BusFault::TransferError`] when `PICR1[TEA_EN]` is set (`MPC106UM §3.2, §9`).
+    pub fn unmapped_window(&self) -> GrackleWindow {
+        GrackleWindow {
+            state: Arc::clone(&self.state),
+            kind: WindowKind::Unmapped,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,6 +387,7 @@ enum WindowKind {
     PciMem,
     PciLowMem,
     PciIo,
+    Unmapped,
 }
 
 /// Physical address-space window adapter for [`Grackle`].
@@ -392,6 +404,7 @@ impl Snapshotable for GrackleWindow {
             WindowKind::PciMem => "bridge.grackle.pci_mem",
             WindowKind::PciLowMem => "bridge.grackle.pci_low_mem",
             WindowKind::PciIo => "bridge.grackle.pci_io",
+            WindowKind::Unmapped => "bridge.grackle.unmapped",
         }
     }
 
@@ -462,6 +475,7 @@ impl MmioDevice for GrackleWindow {
                 let pci_io_addr = offset as u32;
                 st.read_pci_io(pci_io_addr, size)
             }
+            WindowKind::Unmapped => st.master_abort_read(size),
         }
     }
 
@@ -504,6 +518,7 @@ impl MmioDevice for GrackleWindow {
                 let pci_io_addr = offset as u32;
                 st.write_pci_io(pci_io_addr, size, value)
             }
+            WindowKind::Unmapped => st.master_abort_write(),
         }
     }
 
