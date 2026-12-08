@@ -3,3 +3,5 @@
 
 pub mod catalog;
 pub mod runtime;
+pub mod spec;
+pub mod validate;
