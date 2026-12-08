@@ -2,8 +2,10 @@
 
 mod branch;
 mod integer;
+mod load_store;
 mod system;
 
+use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::bus::{BusFault, MemoryBus};
 
 use crate::ppc::exception::{Exception, mcheck_srr1, program_srr1};
@@ -67,7 +69,11 @@ pub fn execute<B: MemoryBus>(
         24..=29 => integer::exec_logical_imm(state, insn),
         31 => system::try_exec_opcode_31(state, profile, pc, insn, bus)
             .or_else(|| integer::try_exec_opcode_31(state, insn))
+            .or_else(|| load_store::try_exec_opcode_31(state, profile, pc, insn, bus))
             .unwrap_or_else(|| illegal_insn(pc)),
+        32..=45 => load_store::exec_scalar_d(state, profile, pc, insn, bus),
+        46 => load_store::exec_lmw(state, profile, pc, insn, bus),
+        47 => load_store::exec_stmw(state, profile, pc, insn, bus),
         _ => illegal_insn(pc),
     }
 }
@@ -150,19 +156,110 @@ pub fn set_xer_ca(state: &mut Ppc32State, carry: bool) {
     }
 }
 
-/// Translates `ea` for data load and reads a big-endian `u32` from `bus`.
+/// Encodes the architectural `DSISR` bits `15..=31` for an Alignment exception (`MPCFPE32B Table 6-14`).
+pub(crate) const fn alignment_dsisr(insn: Insn) -> u32 {
+    let w = insn.0;
+    let reg_fields = (w >> 16) & 0x3FF; // bits 6..=15 -> DSISR[22..=31]
+    if insn.opcd() == 31 {
+        let b15_16 = ((w >> 1) & 0x3) << 15;
+        let b17 = ((w >> 6) & 0x1) << 14;
+        let b18_21 = ((w >> 7) & 0xF) << 10;
+        b15_16 | b17 | b18_21 | reg_fields
+    } else {
+        let b17 = ((w >> 26) & 0x1) << 14;
+        let b18_21 = ((w >> 27) & 0xF) << 10;
+        b17 | b18_21 | reg_fields
+    }
+}
+
+/// Translates `ea` for data load and reads a single byte from `bus`.
+pub fn load_u8<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+) -> Result<u8, Exception> {
+    let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Load, bus)
+        .map_err(translate_err_to_exc)?;
+    bus.read_u8(tr.phys).map_err(bus_fault_to_exc)
+}
+
+/// Translates `ea` for data store and writes a single byte to `bus`.
+pub fn store_u8<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u8,
+    bus: &mut B,
+) -> Result<(), Exception> {
+    let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+        .map_err(translate_err_to_exc)?;
+    bus.write_u8(tr.phys, val).map_err(bus_fault_to_exc)
+}
+
+/// Translates `ea` for data load and reads a big-endian `u16`, splitting misaligned accesses.
+pub fn load_u16<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+) -> Result<u16, Exception> {
+    if (ea & 1) == 0 {
+        let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Load, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.read_u16(tr.phys).map_err(bus_fault_to_exc);
+    }
+    let b0 = load_u8(state, profile, ea, bus)?;
+    let b1 = load_u8(state, profile, ea.wrapping_add(1), bus)?;
+    Ok(u16::from_be_bytes([b0, b1]))
+}
+
+/// Translates `ea` for data store and writes a big-endian `u16`, validating all pages before
+/// writing on misaligned accesses.
+pub fn store_u16<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u16,
+    bus: &mut B,
+) -> Result<(), Exception> {
+    if (ea & 1) == 0 {
+        let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.write_u16(tr.phys, val).map_err(bus_fault_to_exc);
+    }
+    let p0 = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    let p1 = crate::ppc::mmu::translate(state, profile, ea.wrapping_add(1), AccessKind::Store, bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    let bytes = val.to_be_bytes();
+    bus.write_u8(p0, bytes[0]).map_err(bus_fault_to_exc)?;
+    bus.write_u8(p1, bytes[1]).map_err(bus_fault_to_exc)
+}
+
+/// Translates `ea` for data load and reads a big-endian `u32`, splitting misaligned accesses.
 pub fn load_u32<B: MemoryBus>(
     state: &Ppc32State,
     profile: &Ppc32Profile,
     ea: u32,
     bus: &mut B,
 ) -> Result<u32, Exception> {
-    let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Load, bus)
-        .map_err(translate_err_to_exc)?;
-    bus.read_u32(tr.phys).map_err(bus_fault_to_exc)
+    if (ea & 3) == 0 {
+        let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Load, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.read_u32(tr.phys).map_err(bus_fault_to_exc);
+    }
+    let mut bytes = [0u8; 4];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = load_u8(state, profile, ea.wrapping_add(i as u32), bus)?;
+    }
+    Ok(u32::from_be_bytes(bytes))
 }
 
-/// Translates `ea` for data store and writes a big-endian `u32` to `bus`.
+/// Translates `ea` for data store and writes a big-endian `u32`, validating all pages before
+/// writing on misaligned accesses.
 pub fn store_u32<B: MemoryBus>(
     state: &Ppc32State,
     profile: &Ppc32Profile,
@@ -170,9 +267,28 @@ pub fn store_u32<B: MemoryBus>(
     val: u32,
     bus: &mut B,
 ) -> Result<(), Exception> {
-    let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
-        .map_err(translate_err_to_exc)?;
-    bus.write_u32(tr.phys, val).map_err(bus_fault_to_exc)
+    if (ea & 3) == 0 {
+        let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.write_u32(tr.phys, val).map_err(bus_fault_to_exc);
+    }
+    let mut addrs = [PhysAddr::from_u32(0); 4];
+    for (i, slot) in addrs.iter_mut().enumerate() {
+        *slot = crate::ppc::mmu::translate(
+            state,
+            profile,
+            ea.wrapping_add(i as u32),
+            AccessKind::Store,
+            bus,
+        )
+        .map_err(translate_err_to_exc)?
+        .phys;
+    }
+    let bytes = val.to_be_bytes();
+    for (pa, byte) in addrs.into_iter().zip(bytes) {
+        bus.write_u8(pa, byte).map_err(bus_fault_to_exc)?;
+    }
+    Ok(())
 }
 
 pub(crate) const fn translate_err_to_exc(err: TranslateError) -> Exception {
