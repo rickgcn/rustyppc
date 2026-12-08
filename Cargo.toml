@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+authors = ["rickgcn"]
+license = "BSD-3-Clause"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+doc_markdown = "warn"
+missing_safety_doc = "warn"
