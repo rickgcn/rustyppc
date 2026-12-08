@@ -4,6 +4,7 @@ members = [
     "crates/rustyppc-core",
     "crates/rustyppc-cpu",
     "crates/rustyppc-debug",
+    "crates/rustyppc-machine",
 ]
 
 [workspace.package]

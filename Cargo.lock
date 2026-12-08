@@ -20,3 +20,11 @@ dependencies = [
  "rustyppc-core",
  "rustyppc-cpu",
 ]
+
+[[package]]
+name = "rustyppc-machine"
+version = "0.1.0"
+dependencies = [
+ "rustyppc-core",
+ "rustyppc-cpu",
+]
