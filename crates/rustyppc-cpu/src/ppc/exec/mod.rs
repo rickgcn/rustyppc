@@ -1,6 +1,7 @@
 //! 32-bit `PowerPC` instruction execution dispatch and shared register/memory helpers.
 
 mod branch;
+mod fpu;
 mod integer;
 mod load_store;
 mod system;
@@ -70,10 +71,14 @@ pub fn execute<B: MemoryBus>(
         31 => system::try_exec_opcode_31(state, profile, pc, insn, bus)
             .or_else(|| integer::try_exec_opcode_31(state, insn))
             .or_else(|| load_store::try_exec_opcode_31(state, profile, pc, insn, bus))
+            .or_else(|| fpu::try_exec_opcode_31(state, profile, pc, insn, bus))
             .unwrap_or_else(|| illegal_insn(pc)),
         32..=45 => load_store::exec_scalar_d(state, profile, pc, insn, bus),
         46 => load_store::exec_lmw(state, profile, pc, insn, bus),
         47 => load_store::exec_stmw(state, profile, pc, insn, bus),
+        48..=55 => fpu::exec_load_store_d(state, profile, pc, insn, bus),
+        59 => fpu::exec_opcode_59(state, profile, pc, insn),
+        63 => fpu::exec_opcode_63(state, profile, pc, insn),
         _ => illegal_insn(pc),
     }
 }
@@ -289,6 +294,50 @@ pub fn store_u32<B: MemoryBus>(
         bus.write_u8(pa, byte).map_err(bus_fault_to_exc)?;
     }
     Ok(())
+}
+
+/// Translates word-aligned `ea` for data load and reads a big-endian `u64`, splitting
+/// 4-byte-aligned accesses that straddle an 8-byte boundary.
+pub fn load_u64<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+) -> Result<u64, Exception> {
+    if (ea & 7) == 0 {
+        let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Load, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.read_u64(tr.phys).map_err(bus_fault_to_exc);
+    }
+    let hi = load_u32(state, profile, ea, bus)?;
+    let lo = load_u32(state, profile, ea.wrapping_add(4), bus)?;
+    Ok((u64::from(hi) << 32) | u64::from(lo))
+}
+
+/// Translates word-aligned `ea` for data store and writes a big-endian `u64`, validating both
+/// word translations before writing when `ea` is only 4-byte aligned.
+pub fn store_u64<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u64,
+    bus: &mut B,
+) -> Result<(), Exception> {
+    if (ea & 7) == 0 {
+        let tr = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.write_u64(tr.phys, val).map_err(bus_fault_to_exc);
+    }
+    let p_hi = crate::ppc::mmu::translate(state, profile, ea, AccessKind::Store, bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    let p_lo =
+        crate::ppc::mmu::translate(state, profile, ea.wrapping_add(4), AccessKind::Store, bus)
+            .map_err(translate_err_to_exc)?
+            .phys;
+    bus.write_u32(p_hi, (val >> 32) as u32)
+        .map_err(bus_fault_to_exc)?;
+    bus.write_u32(p_lo, val as u32).map_err(bus_fault_to_exc)
 }
 
 pub(crate) const fn translate_err_to_exc(err: TranslateError) -> Exception {
