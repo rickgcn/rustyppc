@@ -4,6 +4,7 @@ pub mod exception;
 pub mod mmu;
 pub mod mpc750;
 pub mod profile;
+pub mod spr;
 pub mod state;
 
 use rustyppc_core::addr::PhysAddr;
