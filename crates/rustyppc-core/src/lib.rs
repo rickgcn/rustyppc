@@ -7,3 +7,5 @@
 //!
 //! Concrete bus protocols (PCI, AGP, ADB), runtime routers, backing memory,
 //! event schedulers, and device catalogs intentionally live in higher crates.
+
+pub mod addr;
