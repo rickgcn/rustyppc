@@ -7,3 +7,4 @@ pub mod bridge;
 pub mod irq;
 pub mod macio;
 pub mod pci;
+pub mod serial;
