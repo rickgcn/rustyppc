@@ -3,4 +3,5 @@
 //! Devices depend strictly on `rustyppc-core` with zero machine-specific wiring or UI metadata,
 //! aggregating sub-components along real hardware bus hierarchies.
 
+pub mod bridge;
 pub mod pci;
