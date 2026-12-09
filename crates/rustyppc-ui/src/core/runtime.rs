@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rustyppc_debug::trace::TraceFilter;
+use rustyppc_debug::trace::{TraceChannel, TraceFilter};
 use rustyppc_devices::input::{HostInputEvent, HostKey};
 use rustyppc_devices::serial::SerialBackend;
 use rustyppc_machine::boards::register_default_boards;
@@ -480,7 +480,9 @@ pub struct LiveVm {
     adb_activity_until: Option<Instant>,
     serial_activity_until: Option<Instant>,
     persisted: bool,
-    pub trace_text: String,
+    pub trace_channel: TraceChannel,
+    trace_wake_armed: Arc<AtomicBool>,
+    pub trace_paused: bool,
     pub trace_filter: TraceFilter,
 }
 
@@ -686,6 +688,19 @@ impl VmRuntime {
             vp.set_frame_notify(Some(Arc::new(move || wake.wake())));
         }
 
+        let trace_channel = handle.trace_channel();
+        let trace_wake_armed = Arc::new(AtomicBool::new(false));
+        {
+            let wake = Arc::clone(&self.wake);
+            let armed = Arc::clone(&trace_wake_armed);
+            trace_channel.set_notify(Some(Arc::new(move || {
+                if !armed.swap(true, Ordering::AcqRel) {
+                    wake.wake();
+                }
+            })));
+        }
+        let trace_filter = trace_channel.filter();
+
         let hold_of = auto_start && boot_mode == BootMode::OpenFirmware;
         if hold_of {
             for key in OF_BOOT_CHORD {
@@ -718,8 +733,10 @@ impl VmRuntime {
                 adb_activity_until: None,
                 serial_activity_until: None,
                 persisted: false,
-                trace_text: String::new(),
-                trace_filter: TraceFilter::default(),
+                trace_channel,
+                trace_wake_armed,
+                trace_paused: false,
+                trace_filter,
             },
         );
         Ok(())
@@ -887,25 +904,24 @@ impl VmRuntime {
     pub fn apply_trace_filter(&mut self, slug: &str, filter: TraceFilter) {
         if let Some(vm) = self.live.get_mut(slug) {
             vm.trace_filter = filter;
-            if let Some(handle) = self.vmm.vm(vm.vm_id) {
-                let _ = handle.set_trace_filter(filter);
-            }
+            vm.trace_channel.set_filter(filter);
         }
     }
 
-    pub fn refresh_trace(&mut self, slug: &str) -> Result<(), String> {
-        let vm = self
-            .live
-            .get_mut(slug)
-            .ok_or_else(|| "VM is not active".to_owned())?;
-        let handle = self
-            .vmm
-            .vm(vm.vm_id)
-            .ok_or_else(|| "VM handle missing".to_owned())?;
-        vm.trace_text = handle
-            .dump_trace()
-            .map_err(|e| format!("Trace dump failed: {e}"))?;
-        Ok(())
+    pub fn clear_trace(&mut self, slug: &str) {
+        if let Some(vm) = self.live.get_mut(slug) {
+            vm.trace_channel.clear();
+        }
+    }
+
+    pub fn toggle_trace_paused(&mut self, slug: &str) -> Option<bool> {
+        let vm = self.live.get_mut(slug)?;
+        vm.trace_paused = !vm.trace_paused;
+        Some(vm.trace_paused)
+    }
+
+    pub fn dump_trace(&self, slug: &str) -> Option<String> {
+        self.live.get(slug).map(|vm| vm.trace_channel.dump_string())
     }
 
     /// Drains asynchronous [`VmmEvent`]s, serial logs, activity LEDs, and GDB sockets across all VMs.
@@ -922,6 +938,9 @@ impl VmRuntime {
             };
 
             if vm.refresh_serial_cache() {
+                summary.changed = true;
+            }
+            if vm.trace_wake_armed.swap(false, Ordering::AcqRel) {
                 summary.changed = true;
             }
             if vm
@@ -962,11 +981,8 @@ impl VmRuntime {
                         summary.status_message =
                             Some(format!("Breakpoint hit on cpu{} at {pc}", cpu.0));
                     }
-                    VmmEvent::Faulted {
-                        reason, trace_dump, ..
-                    } => {
+                    VmmEvent::Faulted { reason, .. } => {
                         vm.telemetry.state = VmState::Faulted;
-                        vm.trace_text = trace_dump;
                         summary.faulted_slug = Some(slug.clone());
                         summary.status_message = Some(format!("VM Faulted: {reason}"));
                         to_persist.push(slug.clone());

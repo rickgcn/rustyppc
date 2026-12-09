@@ -14,6 +14,7 @@ use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
 use rustyppc_vmm::display::DisplayViewport;
 use rustyppc_vmm::state::VmState;
 
+use crate::core::dock::{DockDropTarget, DockLayoutState, DockPanelId, DockSide};
 use crate::core::forms::{
     self, Enabled, FieldActionId, FieldId, FormSection, FormValidation, SettingsCategory,
     StatusTone, WizardDraft, WizardStep,
@@ -173,9 +174,18 @@ pub enum AppAction {
     WindowGeometryChanged(WindowGeometry),
     // Guest input while display is focused / captured
     RequestCapture(bool),
-    KeyEvent { key: PhysicalKey, pressed: bool },
-    MouseMotion { dx: f64, dy: f64 },
-    MouseButton { button: MouseButton, pressed: bool },
+    KeyEvent {
+        key: PhysicalKey,
+        pressed: bool,
+    },
+    MouseMotion {
+        dx: f64,
+        dy: f64,
+    },
+    MouseButton {
+        button: MouseButton,
+        pressed: bool,
+    },
     // Wizard sub-window
     WizardFieldChanged(FieldId, FieldValue),
     WizardBrowseRom,
@@ -191,17 +201,42 @@ pub enum AppAction {
     SettingsSave,
     SettingsCancel,
     // Snapshots sub-window
-    SnapshotCreate { name: String, notes: String },
+    SnapshotCreate {
+        name: String,
+        notes: String,
+    },
     SnapshotRestore(String),
     SnapshotDelete(String),
-    // Serial console sub-window
+    // Serial console tool panel
     SerialSendBytes(Vec<u8>),
     SerialClear,
-    // Debug trace sub-window
+    // Debug trace tool panel (live streaming)
     TraceSetFilter(TraceFilter),
-    TraceRefresh,
-    TraceClearView,
+    TraceTogglePause,
+    TraceClear,
     TraceExport,
+    // Workspace Dock interactions (persisted in library.toml)
+    DockSelectTab {
+        side: DockSide,
+        panel: DockPanelId,
+    },
+    DockClosePanel(DockPanelId),
+    DockMovePanel {
+        panel: DockPanelId,
+        target: DockDropTarget,
+    },
+    DockAttachFloating {
+        panel: DockPanelId,
+        side: Option<DockSide>,
+    },
+    DockResizeSide {
+        side: DockSide,
+        size_dip: u32,
+    },
+    DockFloatingGeometry {
+        panel: DockPanelId,
+        geometry: WindowGeometry,
+    },
     // Dialog callback
     DialogResult(DialogId, DialogAnswer),
 }
@@ -348,6 +383,10 @@ impl AppController {
         self.library.prefs().main_window
     }
 
+    pub fn dock(&self) -> &DockLayoutState {
+        &self.library.prefs().dock
+    }
+
     pub fn selected_slug(&self) -> Option<&str> {
         self.selected_slug.as_deref()
     }
@@ -474,7 +513,15 @@ impl AppController {
             if self.capture.is_captured() {
                 self.release_capture_into(&mut effects);
             }
-            effects.push(Effect::OpenSubWindow(SubWindow::DebugTrace));
+            let floating = self
+                .library
+                .prefs_mut()
+                .dock
+                .open_panel(DockPanelId::DebugTrace);
+            let _ = self.library.save_prefs();
+            if floating {
+                effects.push(Effect::OpenSubWindow(SubWindow::DebugTrace));
+            }
         }
         (summary.changed, effects)
     }
@@ -595,6 +642,14 @@ impl AppController {
             (CommandId::ThemeLight, _) => self.library.prefs().theme == ThemeMode::Light,
             (CommandId::ThemeDark, _) => self.library.prefs().theme == ThemeMode::Dark,
             (CommandId::ToggleGdbServer, _) => sel_live.is_some_and(|v| v.gdb.is_some()),
+            (CommandId::OpenSerialConsole, _) => self
+                .library
+                .prefs()
+                .dock
+                .is_open(DockPanelId::SerialConsole),
+            (CommandId::OpenDebugTrace, _) => {
+                self.library.prefs().dock.is_open(DockPanelId::DebugTrace)
+            }
             _ => false,
         };
 
@@ -738,6 +793,14 @@ impl AppController {
                     dropdown: Vec::new(),
                     state: self.command_state(CommandId::OpenSerialConsole),
                 },
+                ToolbarItem {
+                    command: CommandId::OpenDebugTrace,
+                    label: "Debug Trace",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::OpenDebugTrace),
+                },
             ],
             Some(_) => vec![
                 ToolbarItem {
@@ -787,6 +850,14 @@ impl AppController {
                     destructive: false,
                     dropdown: Vec::new(),
                     state: self.command_state(CommandId::OpenSerialConsole),
+                },
+                ToolbarItem {
+                    command: CommandId::OpenDebugTrace,
+                    label: "Debug Trace",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::OpenDebugTrace),
                 },
             ],
         }
@@ -1160,18 +1231,20 @@ impl AppController {
                     self.status_message = "Updated trace filter.".to_owned();
                 }
             }
-            AppAction::TraceRefresh => {
+            AppAction::TraceTogglePause => {
                 if let Some(slug) = self.selected_slug.clone()
-                    && let Err(err) = self.runtime.refresh_trace(&slug)
+                    && let Some(paused) = self.runtime.toggle_trace_paused(&slug)
                 {
-                    self.status_message = err;
+                    self.status_message = if paused {
+                        "Trace stream paused.".to_owned()
+                    } else {
+                        "Trace stream live.".to_owned()
+                    };
                 }
             }
-            AppAction::TraceClearView => {
-                if let Some(slug) = self.selected_slug.as_deref()
-                    && let Some(vm) = self.runtime.live_mut(slug)
-                {
-                    vm.trace_text.clear();
+            AppAction::TraceClear => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.runtime.clear_trace(&slug);
                 }
             }
             AppAction::TraceExport => {
@@ -1184,6 +1257,52 @@ impl AppController {
                         extensions: &["log", "txt"],
                     });
                 }
+            }
+            AppAction::DockSelectTab { side, panel } => {
+                self.library.prefs_mut().dock.select_tab(side, panel);
+                let _ = self.library.save_prefs();
+            }
+            AppAction::DockClosePanel(panel) => {
+                let was_floating = self.library.prefs().dock.is_floating(panel);
+                self.library.prefs_mut().dock.close_panel(panel);
+                let _ = self.library.save_prefs();
+                if was_floating {
+                    effects.push(Effect::CloseSubWindow(dock_panel_subwindow(panel)));
+                }
+            }
+            AppAction::DockMovePanel { panel, target } => {
+                let was_floating = self.library.prefs().dock.is_floating(panel);
+                self.library.prefs_mut().dock.move_panel(panel, target);
+                let _ = self.library.save_prefs();
+                match target {
+                    DockDropTarget::Float => {
+                        effects.push(Effect::OpenSubWindow(dock_panel_subwindow(panel)));
+                    }
+                    DockDropTarget::DockSide(_) | DockDropTarget::TabMerge(_) => {
+                        if was_floating {
+                            effects.push(Effect::CloseSubWindow(dock_panel_subwindow(panel)));
+                        }
+                    }
+                }
+            }
+            AppAction::DockAttachFloating { panel, side } => {
+                self.library
+                    .prefs_mut()
+                    .dock
+                    .dock_floating_panel(panel, side);
+                let _ = self.library.save_prefs();
+                effects.push(Effect::CloseSubWindow(dock_panel_subwindow(panel)));
+            }
+            AppAction::DockResizeSide { side, size_dip } => {
+                self.library.prefs_mut().dock.resize_side(side, size_dip);
+                let _ = self.library.save_prefs();
+            }
+            AppAction::DockFloatingGeometry { panel, geometry } => {
+                self.library
+                    .prefs_mut()
+                    .dock
+                    .set_floating_geometry(panel, geometry);
+                let _ = self.library.save_prefs();
             }
             AppAction::DialogResult(id, answer) => {
                 self.handle_dialog_result(id, answer, &mut effects);
@@ -1391,7 +1510,7 @@ impl AppController {
             CommandId::ThemeLight => self.set_theme(ThemeMode::Light, effects),
             CommandId::ThemeDark => self.set_theme(ThemeMode::Dark, effects),
             CommandId::OpenSerialConsole => {
-                effects.push(Effect::OpenSubWindow(SubWindow::SerialConsole));
+                self.toggle_dock_panel(DockPanelId::SerialConsole, effects);
             }
             CommandId::ToggleGdbServer => {
                 if let Some(slug) = self.selected_slug.clone() {
@@ -1407,10 +1526,7 @@ impl AppController {
                 }
             }
             CommandId::OpenDebugTrace => {
-                if let Some(slug) = self.selected_slug.clone() {
-                    let _ = self.runtime.refresh_trace(&slug);
-                }
-                effects.push(Effect::OpenSubWindow(SubWindow::DebugTrace));
+                self.toggle_dock_panel(DockPanelId::DebugTrace, effects);
             }
             CommandId::About => {
                 effects.push(Effect::Alert {
@@ -1801,8 +1917,8 @@ impl AppController {
                 }
             }
             (DialogId::ExportTrace(slug), DialogAnswer::Path(Some(dst))) => {
-                if let Some(vm) = self.runtime.live(&slug) {
-                    match fs::write(&dst, &vm.trace_text) {
+                if let Some(text) = self.runtime.dump_trace(&slug) {
+                    match fs::write(&dst, text) {
                         Ok(()) => {
                             self.status_message = format!("Exported trace to '{}'.", dst.display());
                         }
@@ -1837,6 +1953,17 @@ impl AppController {
         effects.push(Effect::SetCapture(false));
     }
 
+    fn toggle_dock_panel(&mut self, panel: DockPanelId, effects: &mut Vec<Effect>) {
+        let was_floating = self.library.prefs().dock.is_floating(panel);
+        let (is_open, is_floating) = self.library.prefs_mut().dock.toggle_panel(panel);
+        let _ = self.library.save_prefs();
+        if is_open && is_floating {
+            effects.push(Effect::OpenSubWindow(dock_panel_subwindow(panel)));
+        } else if !is_open && was_floating {
+            effects.push(Effect::CloseSubWindow(dock_panel_subwindow(panel)));
+        }
+    }
+
     fn emit_error(&mut self, title: &str, body: String, effects: &mut Vec<Effect>) {
         self.status_message = body.clone();
         effects.push(Effect::Alert {
@@ -1844,6 +1971,13 @@ impl AppController {
             body,
             is_error: true,
         });
+    }
+}
+
+const fn dock_panel_subwindow(panel: DockPanelId) -> SubWindow {
+    match panel {
+        DockPanelId::SerialConsole => SubWindow::SerialConsole,
+        DockPanelId::DebugTrace => SubWindow::DebugTrace,
     }
 }
 
