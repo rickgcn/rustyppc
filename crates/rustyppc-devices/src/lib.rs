@@ -5,6 +5,7 @@
 
 pub mod adb;
 pub mod bridge;
+pub mod dma;
 pub mod i2c;
 pub mod input;
 pub mod irq;
