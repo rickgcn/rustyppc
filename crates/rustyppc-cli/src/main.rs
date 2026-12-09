@@ -1,0 +1,188 @@
+//! Headless command-line client for `RustyPPC`.
+//!
+//! Interacts exclusively through `rustyppc-vmm` control-plane handles and registered metadata
+//! catalogs without hardcoding board or chip implementations.
+
+mod args;
+mod gdb_tcp;
+mod serial;
+
+use std::fs;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
+
+use clap::Parser;
+use rustyppc_devices::serial::{NullSerial, SerialBackend};
+use rustyppc_machine::boards::register_default_boards;
+use rustyppc_machine::catalog::device::DeviceCatalog;
+use rustyppc_machine::machine::{BuildResources, MachineFactory};
+use rustyppc_machine::spec::MachineSpec;
+use rustyppc_vmm::manager::Vmm;
+use rustyppc_vmm::protocol::{IdlePolicy, VmOptions, VmmEvent};
+
+use crate::args::{Cli, Command, RunArgs, SerialSpec, split_dimms_for_ram};
+use crate::gdb_tcp::GdbTcpServer;
+use crate::serial::{StdioSerial, TcpSerial};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn create_vmm() -> Vmm {
+    let mut factory = MachineFactory::new();
+    register_default_boards(&mut factory);
+    let devices = DeviceCatalog::new();
+    Vmm::new(factory, devices)
+}
+
+fn run_cli(cli: Cli) -> Result<(), String> {
+    let mut vmm = create_vmm();
+    match cli.command {
+        Command::ListMachines => {
+            for desc in vmm.machine_catalog().iter() {
+                println!(
+                    "{}  ({}) [{}]  cpus={:?} ({}..={})  ram={}..={} MiB  rom={:?}",
+                    desc.id,
+                    desc.name,
+                    desc.year,
+                    desc.cpu.allowed_models,
+                    desc.cpu.min_cpus,
+                    desc.cpu.max_cpus,
+                    desc.memory.min_total_mib,
+                    desc.memory.max_total_mib,
+                    desc.rom.allowed_sizes,
+                );
+            }
+            Ok(())
+        }
+        Command::Run(args) => run_vm(&mut vmm, args),
+    }
+}
+
+fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
+    let desc = vmm
+        .machine_catalog()
+        .get(&args.machine)
+        .ok_or_else(|| format!("unknown machine '{}' (run `list-machines`)", args.machine))?;
+
+    let cpu_model = match args.cpu {
+        Some(model) => model,
+        None => desc
+            .cpu
+            .allowed_models
+            .first()
+            .copied()
+            .ok_or_else(|| format!("machine '{}' declares no CPU models", desc.id))?
+            .to_string(),
+    };
+    let dimm_mib = split_dimms_for_ram(args.ram, &desc.memory)?;
+
+    let rom_bytes = fs::read(&args.rom)
+        .map_err(|e| format!("failed to read ROM '{}': {e}", args.rom.display()))?;
+    let rom_len = rom_bytes.len();
+
+    let mut spec = MachineSpec::new(desc.id.0, cpu_model);
+    spec.dimm_mib = dimm_mib;
+    spec.rom_size_bytes = Some(rom_len);
+
+    let mut resources = BuildResources::with_rom(Arc::from(rom_bytes));
+    if let Some(nvram_path) = &args.nvram {
+        let nvram_bytes = fs::read(nvram_path)
+            .map_err(|e| format!("failed to read NVRAM '{}': {e}", nvram_path.display()))?;
+        resources = resources.with_nvram(nvram_bytes);
+    }
+    if let Some(rtc_secs) = args.rtc_mac_secs {
+        resources = resources.with_rtc(rtc_secs);
+    }
+
+    let serial_backend: Box<dyn SerialBackend> = match args.serial {
+        SerialSpec::Stdio => Box::new(StdioSerial::spawn()),
+        SerialSpec::Tcp(addr) => {
+            let tcp = TcpSerial::bind(addr)
+                .map_err(|e| format!("failed to bind TCP serial on {addr}: {e}"))?;
+            let bound = tcp.local_addr().unwrap_or(addr);
+            eprintln!("[serial] listening on tcp://{bound}");
+            Box::new(tcp)
+        }
+        SerialSpec::Null => Box::new(NullSerial),
+    };
+    resources = resources.with_serial(0, serial_backend);
+
+    let mut gdb_server = match args.gdb {
+        Some(addr) => {
+            let srv = GdbTcpServer::bind(addr)
+                .map_err(|e| format!("failed to bind GDB server on {addr}: {e}"))?;
+            let bound = srv.local_addr().unwrap_or(addr);
+            eprintln!("[gdb] listening on tcp://{bound}");
+            Some(srv)
+        }
+        None => None,
+    };
+
+    let mut options = VmOptions::default();
+    if args.fast_idle {
+        options.idle_policy = IdlePolicy::InstantFastForward;
+    }
+
+    let (vm_id, events) = vmm
+        .create_vm(&spec, resources, options)
+        .map_err(|e| format!("failed to create VM: {e}"))?;
+
+    let result = {
+        let handle = vmm.vm(vm_id).expect("newly created VM exists");
+        if args.wait_gdb {
+            eprintln!("[vmm] {vm_id} ({}) paused waiting for GDB", desc.id);
+        } else {
+            handle
+                .start()
+                .map_err(|e| format!("failed to start VM: {e}"))?;
+            eprintln!(
+                "[vmm] started {vm_id} ({}, {} MiB RAM, {} KiB ROM)",
+                desc.id,
+                args.ram,
+                rom_len / 1024
+            );
+        }
+
+        loop {
+            if let Some(srv) = &mut gdb_server {
+                srv.poll(handle);
+            }
+            match events.recv_timeout(Duration::from_millis(5)) {
+                Ok(VmmEvent::PowerOff { .. }) => {
+                    eprintln!("[vmm] {vm_id} powered off");
+                    break Ok(());
+                }
+                Ok(VmmEvent::GdbOutput { bytes, .. }) => {
+                    if let Some(srv) = &mut gdb_server {
+                        srv.send_async(&bytes);
+                    }
+                }
+                Ok(VmmEvent::BreakpointHit { cpu, pc, .. }) => {
+                    eprintln!("[vmm] breakpoint hit on cpu{} at {pc}", cpu.0);
+                }
+                Ok(VmmEvent::Faulted {
+                    reason, trace_dump, ..
+                }) => {
+                    eprintln!("[vmm] FAULT: {reason}\n{trace_dump}");
+                    break Err(reason);
+                }
+                Ok(VmmEvent::StateChanged { .. }) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break Ok(()),
+            }
+        }
+    };
+
+    let _ = vmm.destroy_vm(vm_id);
+    result
+}

@@ -1,0 +1,16 @@
+[package]
+name = "rustyppc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+rustyppc-devices = { path = "../rustyppc-devices" }
+rustyppc-machine = { path = "../rustyppc-machine" }
+rustyppc-vmm = { path = "../rustyppc-vmm" }
+
+[lints]
+workspace = true

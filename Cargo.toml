@@ -4,9 +4,10 @@ members = [
     "crates/rustyppc-core",
     "crates/rustyppc-cpu",
     "crates/rustyppc-debug",
+    "crates/rustyppc-devices",
     "crates/rustyppc-machine",
     "crates/rustyppc-vmm",
-    "crates/rustyppc-devices",
+    "crates/rustyppc-cli",
 ]
 
 [workspace.package]
@@ -15,6 +16,9 @@ edition = "2024"
 rust-version = "1.98.0"
 authors = ["rickgcn"]
 license = "BSD-3-Clause"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
