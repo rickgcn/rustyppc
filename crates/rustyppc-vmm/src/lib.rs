@@ -9,4 +9,5 @@ pub mod manager;
 pub mod protocol;
 pub mod snapshot;
 pub mod state;
+pub mod storage;
 pub(crate) mod worker;
