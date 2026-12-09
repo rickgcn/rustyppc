@@ -1044,12 +1044,17 @@ pub fn now_unix_secs() -> u64 {
 
 /// Formats a byte count cleanly (`B`, `KiB`, `MiB`).
 pub fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes < KIB {
         format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else if bytes < MIB {
+        format!("{:.1} KiB", (bytes as f64) / (KIB as f64))
+    } else if bytes < GIB {
+        format!("{:.2} MiB", (bytes as f64) / (MIB as f64))
     } else {
-        format!("{:.2} MiB", (bytes as f64) / (1024.0 * 1024.0))
+        format!("{:.2} GiB", (bytes as f64) / (GIB as f64))
     }
 }
 

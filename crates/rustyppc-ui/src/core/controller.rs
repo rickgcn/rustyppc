@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use rustyppc_debug::trace::TraceFilter;
 use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
+use rustyppc_machine::catalog::machine::MachineFamily;
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_vmm::display::DisplayViewport;
 use rustyppc_vmm::state::VmState;
@@ -270,6 +271,17 @@ pub struct ToolbarItem {
     pub state: CommandState,
 }
 
+/// Single configured drive row displayed on the VM Summary card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryDrive {
+    pub slot_label: String,
+    pub is_cdrom: bool,
+    pub media_name: String,
+    pub detail: Option<String>,
+    pub tone: StatusTone,
+    pub has_media: bool,
+}
+
 /// Summary page data shown on the right pane while the selected VM is powered off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineSummary {
@@ -288,7 +300,7 @@ pub struct MachineSummary {
     pub nvram_summary: String,
     pub pram_summary: String,
     pub serial_summary: String,
-    pub storage_summary: String,
+    pub drives: Vec<SummaryDrive>,
     pub snapshot_count: usize,
     pub notes: String,
     pub preview_png: Option<PathBuf>,
@@ -968,9 +980,15 @@ impl AppController {
             machine_id: profile.hardware.machine_id.clone(),
             family_label: desc.map_or_else(
                 || "Unknown".to_owned(),
-                |d| format!("{} · {:?}", d.year, d.family),
+                |d| {
+                    let fam = match d.family {
+                        MachineFamily::OldWorld => "Old World",
+                        MachineFamily::NewWorld => "New World",
+                    };
+                    format!("{} · {fam}", d.year)
+                },
             ),
-            cpu_model: profile.hardware.cpu_model.clone(),
+            cpu_model: profile.hardware.cpu_model.to_ascii_uppercase(),
             ram_mib: profile.hardware.total_ram_mib(),
             dimm_mib: profile.hardware.dimm_mib.clone(),
             dimm_slots: desc.map_or(profile.hardware.dimm_mib.len(), |d| d.memory.dimm_slots),
@@ -980,7 +998,7 @@ impl AppController {
             nvram_summary: file_summary(&self.library.nvram_path(slug)),
             pram_summary: file_summary(&self.library.pram_path(slug)),
             serial_summary: profile.devices.serial_a.backend.label().to_owned(),
-            storage_summary: format_storage_summary(profile),
+            drives: build_summary_drives(profile, &vm_dir),
             snapshot_count: self.library.list_snapshots(slug).len(),
             notes: profile.vm.notes.clone(),
             preview_png: preview.is_file().then_some(preview),
@@ -2309,37 +2327,58 @@ impl AppController {
     }
 }
 
-fn format_storage_summary(profile: &VmProfile) -> String {
-    let mut parts = Vec::new();
-    for slot in &profile.hardware.slots {
-        let short_slot = match slot.slot_id.as_str() {
-            "ide0-master" => "IDE0-M",
-            "ide0-slave" => "IDE0-S",
-            "ide1-master" => "IDE1-M",
-            "ide1-slave" => "IDE1-S",
-            other => other,
-        };
-        let raw = profile.storage_image_raw(&slot.slot_id).trim();
-        let media = if raw.is_empty() {
-            if slot.device_id == ATAPI_CDROM_ID.0 {
-                "CD (empty)".to_owned()
-            } else {
-                "Disk (unassigned)".to_owned()
+fn build_summary_drives(profile: &VmProfile, vm_dir: &Path) -> Vec<SummaryDrive> {
+    profile
+        .hardware
+        .slots
+        .iter()
+        .filter(|s| s.device_id == ATA_DISK_ID.0 || s.device_id == ATAPI_CDROM_ID.0)
+        .map(|slot| {
+            let is_cdrom = slot.device_id == ATAPI_CDROM_ID.0;
+            let slot_label = match slot.slot_id.as_str() {
+                "ide0-master" => "IDE0 Master",
+                "ide0-slave" => "IDE0 Slave",
+                "ide1-master" => "IDE1 Master",
+                "ide1-slave" => "IDE1 Slave",
+                other => other,
             }
-        } else {
-            Path::new(raw)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(raw)
-                .to_owned()
-        };
-        parts.push(format!("{short_slot}: {media}"));
-    }
-    if parts.is_empty() {
-        "None".to_owned()
-    } else {
-        parts.join(" · ")
-    }
+            .to_owned();
+            let raw = profile.storage_image_raw(&slot.slot_id).trim();
+            if raw.is_empty() {
+                SummaryDrive {
+                    slot_label,
+                    is_cdrom,
+                    media_name: if is_cdrom {
+                        "Empty tray".to_owned()
+                    } else {
+                        "Unassigned".to_owned()
+                    },
+                    detail: None,
+                    tone: StatusTone::Neutral,
+                    has_media: false,
+                }
+            } else {
+                let media_name = Path::new(raw)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(raw)
+                    .to_owned();
+                let resolved = profile.resolved_slot_image(&slot.slot_id, vm_dir);
+                let (detail, tone) = match resolved.and_then(|p| fs::metadata(p).ok()) {
+                    Some(m) if m.is_file() => (Some(format_bytes(m.len())), StatusTone::Ok),
+                    _ => (Some("Missing".to_owned()), StatusTone::Error),
+                };
+                SummaryDrive {
+                    slot_label,
+                    is_cdrom,
+                    media_name,
+                    detail,
+                    tone,
+                    has_media: true,
+                }
+            }
+        })
+        .collect()
 }
 
 const fn dock_panel_subwindow(panel: DockPanelId) -> SubWindow {

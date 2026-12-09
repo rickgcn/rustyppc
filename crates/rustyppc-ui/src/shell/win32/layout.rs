@@ -726,13 +726,15 @@ fn render_summary_pane(
     canvas.fill_rect(rect, palette.bg_canvas.d2d());
 
     let pad = 24.0;
-    let content_w = (rect.w - pad * 2.0).clamp(320.0, 880.0);
+    let content_w = (rect.w - pad * 2.0).clamp(320.0, 900.0);
     let content_x = rect.x + (rect.w - content_w) * 0.5;
     let mut y = rect.y + 20.0;
 
-    // ── Header: VM Title, Board Family, Status Pill ──
-    let pill_w = 96.0;
-    let title_w = (content_w - pill_w - 12.0).max(160.0);
+    // ── Header: VM Title, Board Family, Status Pill & Settings Action ──
+    let settings_w = 104.0;
+    let pill_w = 98.0;
+    let right_controls_w = settings_w + 10.0 + pill_w;
+    let title_w = (content_w - right_controls_w - 16.0).max(160.0);
     canvas.draw_text(
         &summary.name,
         RectF::new(content_x, y, title_w, 28.0),
@@ -751,13 +753,32 @@ fn render_summary_pane(
         palette.text_secondary.d2d(),
     );
 
-    let pill = RectF::new(content_x + content_w - pill_w, y + 6.0, pill_w, 24.0);
+    let settings_rect = RectF::new(
+        content_x + content_w - settings_w,
+        y + 8.0,
+        settings_w,
+        28.0,
+    );
+    draw_icon_action_button(
+        canvas,
+        palette,
+        pointer,
+        settings_rect,
+        "\u{E713}",
+        "Settings",
+        CommandId::OpenSettings,
+        false,
+        true,
+        layout,
+    );
+
+    let pill = RectF::new(settings_rect.x - 10.0 - pill_w, y + 10.0, pill_w, 24.0);
     canvas.fill_rounded_rect(pill, 12.0, palette.bg_card.d2d());
     canvas.stroke_rounded_rect(pill, 12.0, 1.0, palette.border.d2d());
     canvas.fill_circle(pill.x + 12.0, pill.y + 12.0, 3.5, palette.stopped.d2d());
     canvas.draw_text(
         "Powered Off",
-        RectF::new(pill.x + 20.0, pill.y, pill.w - 24.0, pill.h),
+        RectF::new(pill.x + 21.0, pill.y, pill.w - 25.0, pill.h),
         TextStyle::Caption,
         TextAlign::Left,
         true,
@@ -766,13 +787,13 @@ fn render_summary_pane(
 
     y += 64.0;
 
-    // ── Top Hero Row: Preview & Power Controls (Left) + Firmware/State & Notes (Right) ──
-    let gap = 16.0;
-    let two_col = content_w >= 620.0;
-    let hero_h = 264.0;
+    // ── Top Hero Row: 4:3 Preview (Left ~42%) + Storage & Firmware/State (Right ~58%) ──
+    let gap = 14.0;
+    let two_col = content_w >= 640.0;
+    let hero_h = 282.0;
 
     let left_w = if two_col {
-        (content_w - gap) * 0.56
+        ((content_w - gap) * 0.42).clamp(264.0, 356.0)
     } else {
         content_w
     };
@@ -790,27 +811,56 @@ fn render_summary_pane(
     if two_col {
         let right_x = content_x + left_w + gap;
         let right_w = content_w - left_w - gap;
-        let fw_h = 158.0;
-        let fw_card = RectF::new(right_x, y, right_w, fw_h);
-        render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
+        let storage_h = 140.0;
+        let storage_card = RectF::new(right_x, y, right_w, storage_h);
+        render_storage_card(
+            canvas,
+            ctrl,
+            palette,
+            pointer,
+            storage_card,
+            summary,
+            layout,
+        );
 
-        let notes_y = y + fw_h + 12.0;
-        let notes_h = (hero_h - fw_h - 12.0).max(76.0);
-        let notes_card = RectF::new(right_x, notes_y, right_w, notes_h);
-        render_notes_card(canvas, palette, notes_card, summary);
+        let fw_y = y + storage_h + 12.0;
+        let fw_h = hero_h - storage_h - 12.0;
+        let fw_card = RectF::new(right_x, fw_y, right_w, fw_h);
+        render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
         y += hero_h + gap;
     } else {
         y += hero_h + gap;
-        let fw_card = RectF::new(content_x, y, content_w, 154.0);
+        let storage_card = RectF::new(content_x, y, content_w, 136.0);
+        render_storage_card(
+            canvas,
+            ctrl,
+            palette,
+            pointer,
+            storage_card,
+            summary,
+            layout,
+        );
+        y += 136.0 + gap;
+        let fw_card = RectF::new(content_x, y, content_w, 128.0);
         render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
-        y += 154.0 + gap;
+        y += 128.0 + gap;
     }
 
-    // ── Bottom Full-Width Hardware Configuration Card ──
-    let hw_h = (rect.bottom() - y - 16.0).clamp(182.0, 210.0);
-    if y + 110.0 <= rect.bottom() {
-        let hw_card = RectF::new(content_x, y, content_w, hw_h);
-        render_hardware_card(canvas, palette, pointer, hw_card, summary, layout);
+    // ── Full-Width Hardware Card ──
+    let has_notes = !summary.notes.trim().is_empty();
+    let hw_h = 152.0_f32;
+    if y + 116.0 <= rect.bottom() {
+        let clamped_hw = hw_h.min((rect.bottom() - y - 16.0).max(116.0));
+        let hw_card = RectF::new(content_x, y, content_w, clamped_hw);
+        render_hardware_card(canvas, palette, hw_card, summary);
+        y += clamped_hw + gap;
+    }
+
+    // ── Conditional Notes Card (only shown when user has written notes) ──
+    if has_notes && y + 58.0 <= rect.bottom() - 12.0 {
+        let notes_h = (rect.bottom() - y - 16.0).clamp(58.0, 96.0);
+        let notes_card = RectF::new(content_x, y, content_w, notes_h);
+        render_notes_card(canvas, palette, notes_card, summary);
     }
 }
 
@@ -826,16 +876,16 @@ fn render_preview_card(
     canvas.fill_rounded_rect(card, 8.0, palette.bg_card.d2d());
     canvas.stroke_rounded_rect(card, 8.0, 1.0, palette.border.d2d());
 
-    // 4:3 CRT preview viewport.
+    // 4:3 CRT preview viewport sized tightly to the card width.
     let pad = 14.0;
     let action_area_h = 46.0;
     let avail_w = (card.w - pad * 2.0).max(80.0);
     let avail_h = (card.h - pad * 2.0 - action_area_h).max(80.0);
-    let mut screen_h = avail_h;
-    let mut screen_w = screen_h * (4.0 / 3.0);
-    if screen_w > avail_w {
-        screen_w = avail_w;
-        screen_h = screen_w * 0.75;
+    let mut screen_w = avail_w;
+    let mut screen_h = screen_w * 0.75;
+    if screen_h > avail_h {
+        screen_h = avail_h;
+        screen_w = screen_h * (4.0 / 3.0);
     }
     let screen = RectF::new(
         card.x + (card.w - screen_w) * 0.5,
@@ -845,12 +895,12 @@ fn render_preview_card(
     );
 
     let bezel_bg = if palette.is_dark {
-        Rgb::new(16, 16, 18)
+        Rgb::new(18, 19, 22)
     } else {
         Rgb::new(26, 28, 32)
     };
-    canvas.fill_rounded_rect(screen, 5.0, bezel_bg.d2d());
-    canvas.stroke_rounded_rect(screen, 5.0, 1.0, palette.border_strong.d2d());
+    canvas.fill_rounded_rect(screen, 6.0, bezel_bg.d2d());
+    canvas.stroke_rounded_rect(screen, 6.0, 1.0, palette.border_strong.d2d());
 
     let drew_png = summary
         .preview_png
@@ -862,24 +912,24 @@ fn render_preview_card(
             canvas,
             palette,
             screen.x + screen.w * 0.5,
-            screen.y + screen.h * 0.43,
+            screen.y + screen.h * 0.44,
         );
         canvas.draw_text(
             "Display Off",
             RectF::new(
                 screen.x + 12.0,
-                screen.y + screen.h * 0.64,
+                screen.y + screen.h * 0.66,
                 screen.w - 24.0,
-                20.0,
+                18.0,
             ),
             TextStyle::Caption,
             TextAlign::Center,
             true,
-            Rgb::new(150, 154, 162).d2d(),
+            Rgb::new(146, 150, 158).d2d(),
         );
     }
 
-    // Centered Power On + Boot to Open Firmware buttons beneath preview.
+    // Matched full-width action pair beneath preview.
     let power_on_enabled = ctrl.command_state(CommandId::PowerOn).enabled.is_enabled();
     let of_enabled = ctrl
         .command_state(CommandId::BootToOpenFirmware)
@@ -888,39 +938,212 @@ fn render_preview_card(
 
     let btn_y = card.bottom() - 44.0;
     let btn_h = 30.0;
-    let p_w = 112.0;
-    let of_w = 164.0;
-    let total_w = p_w + 10.0 + of_w;
-    let start_x = card.x + (card.w - total_w).max(16.0) * 0.5;
+    let btn_gap = 8.0;
+    let bar_w = (card.w - pad * 2.0).max(160.0);
+    let p_w = ((bar_w - btn_gap) * 0.46).clamp(96.0, 136.0);
+    let of_w = (bar_w - btn_gap - p_w).max(112.0);
+    let start_x = card.x + pad;
 
-    let p_rect = RectF::new(start_x, btn_y, p_w, btn_h);
-    draw_action_button(
+    draw_icon_action_button(
         canvas,
         palette,
         pointer,
-        p_rect,
+        RectF::new(start_x, btn_y, p_w, btn_h),
+        "\u{E768}",
         "Power On",
         CommandId::PowerOn,
         true,
-        false,
         power_on_enabled,
         layout,
     );
 
-    if start_x + total_w <= card.right() - 8.0 {
-        let of_rect = RectF::new(start_x + p_w + 10.0, btn_y, of_w, btn_h);
-        draw_action_button(
+    if start_x + p_w + btn_gap + of_w <= card.right() - 8.0 {
+        draw_icon_action_button(
             canvas,
             palette,
             pointer,
-            of_rect,
-            "Boot to Open Firmware",
+            RectF::new(start_x + p_w + btn_gap, btn_y, of_w, btn_h),
+            "\u{E756}",
+            "Open Firmware",
             CommandId::BootToOpenFirmware,
-            false,
             false,
             of_enabled,
             layout,
         );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_storage_card(
+    canvas: &mut D2dCanvas,
+    ctrl: &AppController,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    card: RectF,
+    summary: &MachineSummary,
+    layout: &mut FrameLayout,
+) {
+    canvas.fill_rounded_rect(card, 8.0, palette.bg_card.d2d());
+    canvas.stroke_rounded_rect(card, 8.0, 1.0, palette.border.d2d());
+
+    let x = card.x + 16.0;
+    let w = (card.w - 32.0).max(80.0);
+    draw_card_header(
+        canvas,
+        palette,
+        x,
+        card.y + 11.0,
+        w - 84.0,
+        "\u{EDA2}",
+        "Storage",
+    );
+    draw_inline_link(
+        canvas,
+        palette,
+        pointer,
+        RectF::new(card.right() - 92.0, card.y + 11.0, 76.0, 20.0),
+        "Configure...",
+        CommandId::OpenSettings,
+        true,
+        "Configure IDE drives and disk images",
+        layout,
+    );
+    canvas.draw_line(
+        x,
+        card.y + 39.0,
+        card.right() - 16.0,
+        card.y + 39.0,
+        1.0,
+        palette.border.d2d(),
+    );
+
+    if summary.drives.is_empty() {
+        canvas.draw_text(
+            "No drives attached. Add drives in Settings > Storage.",
+            RectF::new(x, card.y + 54.0, w, 20.0),
+            TextStyle::Body,
+            TextAlign::Left,
+            true,
+            palette.text_muted.d2d(),
+        );
+        return;
+    }
+
+    let mut row_y = card.y + 49.0;
+    let row_h = 36.0;
+    let row_gap = 8.0;
+    let can_insert = ctrl
+        .command_state(CommandId::InsertCdImage)
+        .enabled
+        .is_enabled();
+    let can_eject = ctrl.command_state(CommandId::EjectCd).enabled.is_enabled();
+
+    for drive in summary.drives.iter().take(2) {
+        if row_y + row_h > card.bottom() - 6.0 {
+            break;
+        }
+        let row_rect = RectF::new(x, row_y, w, row_h);
+        canvas.fill_rounded_rect(row_rect, 6.0, palette.bg_control.d2d_alpha(0.65));
+        canvas.stroke_rounded_rect(row_rect, 6.0, 1.0, palette.border.d2d());
+
+        let glyph = if drive.is_cdrom {
+            "\u{E958}"
+        } else {
+            "\u{EDA2}"
+        };
+        let icon_color = if drive.has_media {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        canvas.draw_text(
+            glyph,
+            RectF::new(row_rect.x + 10.0, row_rect.y, 18.0, row_rect.h),
+            TextStyle::IconSmall,
+            TextAlign::Center,
+            true,
+            icon_color.d2d(),
+        );
+
+        let slot_x = row_rect.x + 34.0;
+        let slot_w = 82.0;
+        canvas.draw_text(
+            &drive.slot_label,
+            RectF::new(slot_x, row_rect.y, slot_w, row_rect.h),
+            TextStyle::Caption,
+            TextAlign::Left,
+            true,
+            palette.text_muted.d2d(),
+        );
+
+        // Right-aligned quick action(s) for CD-ROM rows.
+        let mut right_edge = row_rect.right() - 10.0;
+        if drive.is_cdrom {
+            if drive.has_media && can_eject {
+                let eject_w = 42.0;
+                draw_inline_link(
+                    canvas,
+                    palette,
+                    pointer,
+                    RectF::new(right_edge - eject_w, row_rect.y, eject_w, row_rect.h),
+                    "Eject",
+                    CommandId::EjectCd,
+                    true,
+                    "Eject optical disc",
+                    layout,
+                );
+                right_edge -= eject_w + 8.0;
+            }
+            if can_insert {
+                let ins_w = 54.0;
+                draw_inline_link(
+                    canvas,
+                    palette,
+                    pointer,
+                    RectF::new(right_edge - ins_w, row_rect.y, ins_w, row_rect.h),
+                    "Insert...",
+                    CommandId::InsertCdImage,
+                    true,
+                    "Insert optical disc image",
+                    layout,
+                );
+                right_edge -= ins_w + 8.0;
+            }
+        }
+
+        if let Some(detail) = &drive.detail {
+            let det_w = 64.0;
+            canvas.draw_text(
+                detail,
+                RectF::new(right_edge - det_w, row_rect.y, det_w, row_rect.h),
+                TextStyle::Caption,
+                TextAlign::Right,
+                true,
+                tone_color(palette, drive.tone).d2d(),
+            );
+            right_edge -= det_w + 8.0;
+        }
+
+        let name_x = slot_x + slot_w + 4.0;
+        let name_w = (right_edge - name_x).max(40.0);
+        canvas.draw_text(
+            &drive.media_name,
+            RectF::new(name_x, row_rect.y, name_w, row_rect.h),
+            if drive.has_media {
+                TextStyle::BodyMedium
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Left,
+            true,
+            if drive.has_media {
+                palette.text_primary.d2d()
+            } else {
+                palette.text_muted.d2d()
+            },
+        );
+
+        row_y += row_h + row_gap;
     }
 }
 
@@ -937,86 +1160,97 @@ fn render_firmware_card(
 
     let x = card.x + 16.0;
     let w = (card.w - 32.0).max(80.0);
-    canvas.draw_text(
+    draw_card_header(
+        canvas,
+        palette,
+        x,
+        card.y + 11.0,
+        w - 84.0,
+        "\u{E7F1}",
         "Firmware & State",
-        RectF::new(x, card.y + 12.0, w, 20.0),
-        TextStyle::SectionTitle,
-        TextAlign::Left,
+    );
+    draw_inline_link(
+        canvas,
+        palette,
+        pointer,
+        RectF::new(card.right() - 92.0, card.y + 11.0, 76.0, 20.0),
+        "Snapshots...",
+        CommandId::OpenSnapshots,
         true,
-        palette.text_primary.d2d(),
+        "Open Snapshot Manager",
+        layout,
+    );
+    canvas.draw_line(
+        x,
+        card.y + 39.0,
+        card.right() - 16.0,
+        card.y + 39.0,
+        1.0,
+        palette.border.d2d(),
     );
 
-    // ROM health status line with colored dot.
-    let rom_y = card.y + 42.0;
+    // ROM row: status dot + filename + right-aligned soft status pill.
+    let rom_y = card.y + 49.0;
     let tone_rgb = tone_color(palette, summary.rom_tone);
-    canvas.fill_circle(x + 4.0, rom_y + 9.0, 3.5, tone_rgb.d2d());
-    canvas.draw_text(
-        &summary.rom_display,
-        RectF::new(x + 14.0, rom_y, w - 14.0, 18.0),
-        TextStyle::Mono,
-        TextAlign::Left,
-        true,
-        palette.text_primary.d2d(),
-    );
+    canvas.fill_circle(x + 5.0, rom_y + 11.0, 3.5, tone_rgb.d2d());
+
+    let badge_w = ((summary.rom_status_text.len() as f32) * 6.8 + 18.0).clamp(84.0, 186.0);
+    let badge_rect = RectF::new(card.right() - 16.0 - badge_w, rom_y + 1.0, badge_w, 20.0);
+    canvas.fill_rounded_rect(badge_rect, 10.0, tone_rgb.d2d_alpha(0.14));
     canvas.draw_text(
         &summary.rom_status_text,
-        RectF::new(x + 14.0, rom_y + 18.0, w - 14.0, 16.0),
+        badge_rect,
         TextStyle::Caption,
-        TextAlign::Left,
+        TextAlign::Center,
         true,
         tone_rgb.d2d(),
     );
 
-    // Key-value lines for NVRAM, PRAM, Snapshots.
-    let kv_y = rom_y + 44.0;
-    draw_kv_row(canvas, palette, x, kv_y, w, "NVRAM", &summary.nvram_summary);
-    draw_kv_row(
-        canvas,
-        palette,
-        x,
-        kv_y + 22.0,
-        w,
-        "PRAM",
-        &summary.pram_summary,
+    let name_w = (badge_rect.x - (x + 16.0) - 10.0).max(60.0);
+    canvas.draw_text(
+        &summary.rom_display,
+        RectF::new(x + 16.0, rom_y, name_w, 22.0),
+        TextStyle::BodyMedium,
+        TextAlign::Left,
+        true,
+        palette.text_primary.d2d(),
     );
 
+    // Compact 3-column state footer: NVRAM | PRAM | Snapshots.
+    let meta_y = rom_y + 34.0;
+    let col_w = w / 3.0;
     let snap_val = if summary.snapshot_count == 1 {
         "1 saved".to_owned()
     } else {
         format!("{} saved", summary.snapshot_count)
     };
-    draw_kv_row(
+    draw_stacked_metric(
         canvas,
         palette,
         x,
-        kv_y + 44.0,
-        w - 68.0,
+        meta_y,
+        col_w - 8.0,
+        "NVRAM",
+        &summary.nvram_summary,
+    );
+    draw_stacked_metric(
+        canvas,
+        palette,
+        x + col_w,
+        meta_y,
+        col_w - 8.0,
+        "PRAM",
+        &summary.pram_summary,
+    );
+    draw_stacked_metric(
+        canvas,
+        palette,
+        x + col_w * 2.0,
+        meta_y,
+        col_w,
         "Snapshots",
         &snap_val,
     );
-
-    let mgr_rect = RectF::new(card.right() - 78.0, kv_y + 42.0, 64.0, 20.0);
-    let mgr_target = HitTarget::Command(CommandId::OpenSnapshots);
-    let mgr_hot = pointer.hovered.as_ref() == Some(&mgr_target);
-    canvas.draw_text(
-        "Manage...",
-        mgr_rect,
-        TextStyle::Caption,
-        TextAlign::Right,
-        true,
-        if mgr_hot {
-            palette.accent_hover.d2d()
-        } else {
-            palette.accent.d2d()
-        },
-    );
-    layout.hits.push(HitRegion {
-        rect: mgr_rect,
-        target: mgr_target,
-        enabled: true,
-        cursor: CursorKind::Hand,
-        tooltip: Some("Open Snapshot Manager".to_owned()),
-    });
 }
 
 fn render_notes_card(
@@ -1030,82 +1264,44 @@ fn render_notes_card(
 
     let x = card.x + 16.0;
     let w = (card.w - 32.0).max(80.0);
+    draw_card_header(canvas, palette, x, card.y + 10.0, w, "\u{E70B}", "Notes");
     canvas.draw_text(
-        "Notes",
-        RectF::new(x, card.y + 10.0, w, 20.0),
-        TextStyle::SectionTitle,
-        TextAlign::Left,
-        true,
-        palette.text_primary.d2d(),
-    );
-
-    let (text, color) = if summary.notes.trim().is_empty() {
-        ("No notes. Edit in Machine Settings.", palette.text_muted)
-    } else {
-        (summary.notes.as_str(), palette.text_secondary)
-    };
-    canvas.draw_text(
-        text,
-        RectF::new(x, card.y + 34.0, w, (card.h - 44.0).max(18.0)),
+        summary.notes.trim(),
+        RectF::new(x, card.y + 34.0, w, (card.h - 42.0).max(18.0)),
         TextStyle::BodyWrap,
         TextAlign::Left,
         false,
-        color.d2d(),
+        palette.text_secondary.d2d(),
     );
 }
 
 fn render_hardware_card(
     canvas: &D2dCanvas,
     palette: &WinPalette,
-    pointer: &PointerState,
     card: RectF,
     summary: &MachineSummary,
-    layout: &mut FrameLayout,
 ) {
     canvas.fill_rounded_rect(card, 8.0, palette.bg_card.d2d());
     canvas.stroke_rounded_rect(card, 8.0, 1.0, palette.border.d2d());
 
     let x = card.x + 16.0;
     let w = (card.w - 32.0).max(120.0);
-
-    // Header row + Edit Settings button.
-    canvas.draw_text(
-        "Hardware Configuration",
-        RectF::new(x, card.y + 12.0, w - 120.0, 24.0),
-        TextStyle::SectionTitle,
-        TextAlign::Left,
-        true,
-        palette.text_primary.d2d(),
-    );
-
-    let edit_rect = RectF::new(card.right() - 124.0, card.y + 10.0, 108.0, 26.0);
-    draw_action_button(
-        canvas,
-        palette,
-        pointer,
-        edit_rect,
-        "Edit Settings...",
-        CommandId::OpenSettings,
-        false,
-        false,
-        true,
-        layout,
-    );
+    draw_card_header(canvas, palette, x, card.y + 11.0, w, "\u{E950}", "Hardware");
 
     canvas.draw_line(
         x,
-        card.y + 44.0,
+        card.y + 39.0,
         card.right() - 16.0,
-        card.y + 44.0,
+        card.y + 39.0,
         1.0,
         palette.border.d2d(),
     );
 
-    // Two-column spec grid + visual DIMM slot strip.
+    // Clean 2-column × 2-row hardware spec grid (zero internal board slugs).
     let col_gap = 28.0;
     let col_w = ((w - col_gap) * 0.5).max(120.0);
     let col2_x = x + col_w + col_gap;
-    let row0 = card.y + 56.0;
+    let row0 = card.y + 49.0;
     let step = 28.0;
 
     draw_kv_row(
@@ -1114,15 +1310,6 @@ fn render_hardware_card(
         x,
         row0,
         col_w,
-        "Machine",
-        &summary.machine_name,
-    );
-    draw_kv_row(
-        canvas,
-        palette,
-        x,
-        row0 + step,
-        col_w,
         "Processor",
         &summary.cpu_model,
     );
@@ -1130,20 +1317,19 @@ fn render_hardware_card(
         canvas,
         palette,
         x,
-        row0 + step * 2.0,
+        row0 + step,
         col_w,
         "Memory",
         &format!("{} MiB SDRAM", summary.ram_mib),
     );
-
     draw_kv_row(
         canvas,
         palette,
         col2_x,
         row0,
         col_w,
-        "Board ID",
-        &summary.machine_id,
+        "Display",
+        "Integrated Video (Mach64)",
     );
     draw_kv_row(
         canvas,
@@ -1154,32 +1340,13 @@ fn render_hardware_card(
         "Serial Port A",
         &summary.serial_summary,
     );
-    draw_kv_row(
-        canvas,
-        palette,
-        col2_x,
-        row0 + step * 2.0,
-        col_w,
-        "Display",
-        "Integrated Video (Mach64)",
-    );
 
-    draw_kv_row(
-        canvas,
-        palette,
-        x,
-        row0 + step * 3.0,
-        w,
-        "Storage",
-        &summary.storage_summary,
-    );
-
-    // DIMM slot visualizer strip along bottom of Hardware card.
-    let dimm_y = row0 + step * 4.0 + 4.0;
-    if dimm_y + 24.0 <= card.bottom() - 8.0 && summary.dimm_slots > 0 {
+    // Neutral Fluent DIMM slot strip along bottom of Hardware card.
+    let dimm_y = row0 + step * 2.0 + 6.0;
+    if dimm_y + 26.0 <= card.bottom() - 8.0 && summary.dimm_slots > 0 {
         canvas.draw_text(
             "DIMM Slots",
-            RectF::new(x, dimm_y, 84.0, 22.0),
+            RectF::new(x, dimm_y, 84.0, 26.0),
             TextStyle::Caption,
             TextAlign::Left,
             true,
@@ -1190,7 +1357,7 @@ fn render_hardware_card(
         let slot_gap = 8.0;
         let slot_w = (((w - 92.0) - slot_gap * ((slots.saturating_sub(1)) as f32))
             / (slots as f32))
-            .clamp(68.0, 128.0);
+            .clamp(84.0, 148.0);
 
         for i in 0..slots {
             let mib = summary.dimm_mib.get(i).copied().unwrap_or(0);
@@ -1198,26 +1365,40 @@ fn render_hardware_card(
                 strip_x + (i as f32) * (slot_w + slot_gap),
                 dimm_y,
                 slot_w,
-                22.0,
+                26.0,
             );
             if mib > 0 {
-                canvas.fill_rounded_rect(s_rect, 4.0, palette.accent.d2d_alpha(0.16));
-                canvas.stroke_rounded_rect(s_rect, 4.0, 1.0, palette.accent.d2d_alpha(0.65));
+                canvas.fill_rounded_rect(s_rect, 5.0, palette.bg_control.d2d());
+                canvas.stroke_rounded_rect(s_rect, 5.0, 1.0, palette.border_strong.d2d());
+                canvas.fill_circle(
+                    s_rect.x + 11.0,
+                    s_rect.y + s_rect.h * 0.5,
+                    2.5,
+                    palette.running.d2d(),
+                );
                 canvas.draw_text(
-                    &format!("Slot {i}: {mib} MiB"),
-                    s_rect,
-                    TextStyle::MonoSmall,
-                    TextAlign::Center,
+                    &format!("Slot {i}"),
+                    RectF::new(s_rect.x + 19.0, s_rect.y, 44.0, s_rect.h),
+                    TextStyle::Caption,
+                    TextAlign::Left,
+                    true,
+                    palette.text_muted.d2d(),
+                );
+                canvas.draw_text(
+                    &format!("{mib} MiB"),
+                    RectF::new(s_rect.x + 60.0, s_rect.y, s_rect.w - 68.0, s_rect.h),
+                    TextStyle::BodyMedium,
+                    TextAlign::Right,
                     true,
                     palette.text_primary.d2d(),
                 );
             } else {
-                canvas.fill_rounded_rect(s_rect, 4.0, palette.bg_control.d2d());
-                canvas.stroke_rounded_rect(s_rect, 4.0, 1.0, palette.border.d2d());
+                canvas.fill_rounded_rect(s_rect, 5.0, palette.bg_input.d2d());
+                canvas.stroke_rounded_rect(s_rect, 5.0, 1.0, palette.border.d2d());
                 canvas.draw_text(
-                    &format!("Slot {i}: Empty"),
+                    &format!("Slot {i} · Empty"),
                     s_rect,
-                    TextStyle::MonoSmall,
+                    TextStyle::Caption,
                     TextAlign::Center,
                     true,
                     palette.text_muted.d2d(),
@@ -1225,6 +1406,162 @@ fn render_hardware_card(
             }
         }
     }
+}
+
+fn draw_card_header(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    x: f32,
+    y: f32,
+    w: f32,
+    icon: &str,
+    title: &str,
+) {
+    canvas.draw_text(
+        icon,
+        RectF::new(x, y, 18.0, 20.0),
+        TextStyle::IconSmall,
+        TextAlign::Left,
+        true,
+        palette.text_secondary.d2d(),
+    );
+    canvas.draw_text(
+        title,
+        RectF::new(x + 22.0, y, (w - 22.0).max(40.0), 20.0),
+        TextStyle::SectionTitle,
+        TextAlign::Left,
+        true,
+        palette.text_primary.d2d(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_link(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    rect: RectF,
+    label: &str,
+    cmd: CommandId,
+    enabled: bool,
+    tooltip: &str,
+    layout: &mut FrameLayout,
+) {
+    let target = HitTarget::Command(cmd);
+    let hot = enabled && pointer.hovered.as_ref() == Some(&target);
+    let color = if !enabled {
+        palette.text_muted
+    } else if hot {
+        palette.accent_hover
+    } else {
+        palette.accent
+    };
+    canvas.draw_text(
+        label,
+        rect,
+        TextStyle::Caption,
+        TextAlign::Right,
+        true,
+        color.d2d(),
+    );
+    layout.hits.push(HitRegion {
+        rect,
+        target,
+        enabled,
+        cursor: if enabled {
+            CursorKind::Hand
+        } else {
+            CursorKind::Arrow
+        },
+        tooltip: Some(tooltip.to_owned()),
+    });
+}
+
+fn draw_stacked_metric(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    value: &str,
+) {
+    canvas.draw_text(
+        label,
+        RectF::new(x, y, w, 15.0),
+        TextStyle::Caption,
+        TextAlign::Left,
+        true,
+        palette.text_muted.d2d(),
+    );
+    canvas.draw_text(
+        value,
+        RectF::new(x, y + 16.0, w, 18.0),
+        TextStyle::Body,
+        TextAlign::Left,
+        true,
+        palette.text_primary.d2d(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_action_button(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    rect: RectF,
+    icon: &str,
+    label: &str,
+    cmd: CommandId,
+    primary: bool,
+    enabled: bool,
+    layout: &mut FrameLayout,
+) {
+    let target = HitTarget::Command(cmd);
+    let hot = enabled && pointer.hovered.as_ref() == Some(&target);
+    let down = enabled && pointer.pressed.as_ref() == Some(&target);
+    let (bg, border, fg) = button_colors(palette, primary, false, enabled, hot, down);
+
+    canvas.fill_rounded_rect(rect, 5.0, bg.d2d());
+    if let Some(b) = border {
+        canvas.stroke_rounded_rect(rect, 5.0, 1.0, b.d2d());
+    }
+    let icon_w = 16.0;
+    let label_est = (label.len() as f32) * 6.8;
+    let total_w = (icon_w + 6.0 + label_est).min(rect.w - 12.0);
+    let sx = rect.x + (rect.w - total_w) * 0.5;
+    canvas.draw_text(
+        icon,
+        RectF::new(sx, rect.y, icon_w, rect.h),
+        TextStyle::IconSmall,
+        TextAlign::Center,
+        true,
+        fg.d2d(),
+    );
+    canvas.draw_text(
+        label,
+        RectF::new(
+            sx + icon_w + 5.0,
+            rect.y,
+            (rect.right() - (sx + icon_w + 5.0) - 4.0).max(20.0),
+            rect.h,
+        ),
+        TextStyle::BodyMedium,
+        TextAlign::Left,
+        true,
+        fg.d2d(),
+    );
+    layout.hits.push(HitRegion {
+        rect,
+        target,
+        enabled,
+        cursor: if enabled {
+            CursorKind::Hand
+        } else {
+            CursorKind::Arrow
+        },
+        tooltip: None,
+    });
 }
 
 fn render_docked_display_workspace(
