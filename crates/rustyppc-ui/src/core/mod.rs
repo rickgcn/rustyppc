@@ -4,6 +4,7 @@
 
 pub mod controller;
 pub mod display;
+pub mod dock;
 pub mod forms;
 pub mod keymap;
 pub mod runtime;

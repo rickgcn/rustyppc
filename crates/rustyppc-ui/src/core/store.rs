@@ -14,6 +14,8 @@ use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
 use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
 use serde::{Deserialize, Serialize};
 
+use crate::core::dock::DockLayoutState;
+
 const LIBRARY_SCHEMA_VERSION: u32 = 1;
 const PROFILE_SCHEMA_VERSION: u32 = 1;
 const SNAPSHOT_INDEX_SCHEMA_VERSION: u32 = 1;
@@ -127,6 +129,7 @@ pub struct LibraryPrefs {
     pub last_selected_vm: Option<String>,
     pub recent_rom_dir: Option<String>,
     pub main_window: Option<WindowGeometry>,
+    pub dock: DockLayoutState,
 }
 
 impl Default for LibraryPrefs {
@@ -137,6 +140,7 @@ impl Default for LibraryPrefs {
             last_selected_vm: None,
             recent_rom_dir: None,
             main_window: None,
+            dock: DockLayoutState::default(),
         }
     }
 }
@@ -452,12 +456,13 @@ impl VmLibrary {
             .map_err(|e| format!("failed to initialize VM library '{}': {e}", root.display()))?;
 
         let prefs_path = root.join("library.toml");
-        let prefs = match fs::read_to_string(&prefs_path) {
+        let mut prefs = match fs::read_to_string(&prefs_path) {
             Ok(raw) => toml::from_str::<LibraryPrefs>(raw.trim_start_matches('\u{feff}'))
                 .unwrap_or_default(),
             Err(err) if err.kind() == io::ErrorKind::NotFound => LibraryPrefs::default(),
             Err(err) => return Err(format!("failed to read '{}': {err}", prefs_path.display())),
         };
+        prefs.dock.normalize();
 
         let mut lib = Self {
             root,
