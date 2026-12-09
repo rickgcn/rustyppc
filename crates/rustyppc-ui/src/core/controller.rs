@@ -632,9 +632,17 @@ impl AppController {
             | CommandId::PowerOff
             | CommandId::TapCmdOptOF
             | CommandId::TapCmdOptPR
-            | CommandId::TapPowerKey
             | CommandId::ToggleGdbServer
             | CommandId::OpenDebugTrace => need_live,
+            CommandId::TapPowerKey => {
+                if state == Some(VmState::Running) {
+                    Enabled::Yes
+                } else if !is_live {
+                    Enabled::No("Start the virtual machine first.")
+                } else {
+                    Enabled::No("Resume the VM for Soft Power Off, or use Hard Power Off.")
+                }
+            }
 
             CommandId::SaveSnapshot => {
                 if matches!(state, Some(VmState::Running | VmState::Paused)) {
@@ -805,7 +813,7 @@ impl AppController {
                     state: self.command_state(CommandId::DeleteMachine),
                 },
             ],
-            Some(VmState::Paused) => vec![
+            Some(VmState::Paused | VmState::Faulted) => vec![
                 ToolbarItem {
                     command: CommandId::Resume,
                     label: "Resume",
@@ -824,7 +832,7 @@ impl AppController {
                 },
                 ToolbarItem {
                     command: CommandId::PowerOff,
-                    label: "Power Off",
+                    label: "Hard Power Off",
                     primary: false,
                     destructive: true,
                     dropdown: Vec::new(),
@@ -873,12 +881,12 @@ impl AppController {
                     state: self.command_state(CommandId::SoftReset),
                 },
                 ToolbarItem {
-                    command: CommandId::PowerOff,
-                    label: "Power Off",
+                    command: CommandId::TapPowerKey,
+                    label: "Soft Power Off",
                     primary: false,
                     destructive: true,
-                    dropdown: Vec::new(),
-                    state: self.command_state(CommandId::PowerOff),
+                    dropdown: vec![CommandId::PowerOff],
+                    state: self.command_state(CommandId::TapPowerKey),
                 },
                 ToolbarItem {
                     command: CommandId::SaveSnapshot,
@@ -1516,6 +1524,7 @@ impl AppController {
             CommandId::TapPowerKey => {
                 if let Some(slug) = self.selected_slug.clone() {
                     self.runtime.tap_chord(&slug, &[HostKey::Power]);
+                    self.status_message = "Sent Soft Power Off (ADB Power Key).".to_owned();
                 }
             }
             CommandId::SaveSnapshot => {

@@ -2548,6 +2548,7 @@ fn toolbar_group(cmd: CommandId) -> u8 {
         | CommandId::SoftReset
         | CommandId::HardReset
         | CommandId::ResetToOpenFirmware
+        | CommandId::TapPowerKey
         | CommandId::PowerOff => 0,
         CommandId::DeleteMachine => 2,
         _ => 1,
@@ -2560,16 +2561,16 @@ fn command_icon(cmd: CommandId) -> &'static str {
         CommandId::PowerOn | CommandId::Resume => "\u{E768}", // Play
         CommandId::Pause => "\u{E769}",                       // Pause
         CommandId::SoftReset | CommandId::HardReset | CommandId::ResetToOpenFirmware => "\u{E72C}", // Refresh
-        CommandId::PowerOff => "\u{E7E8}",          // PowerButton
-        CommandId::OpenSettings => "\u{E713}",      // Settings gear
-        CommandId::OpenSnapshots => "\u{E81C}",     // History / Snapshots
-        CommandId::SaveSnapshot => "\u{E74E}",      // Save
-        CommandId::Screenshot => "\u{E722}",        // Camera
-        CommandId::DuplicateMachine => "\u{E8C8}",  // Copy / Clone
-        CommandId::DeleteMachine => "\u{E74D}",     // Delete / Trash
-        CommandId::OpenSerialConsole => "\u{E756}", // CommandPrompt
-        CommandId::OpenDebugTrace => "\u{E9D9}",    // Diagnostic
-        _ => "\u{E712}",                            // More
+        CommandId::PowerOff | CommandId::TapPowerKey => "\u{E7E8}", // PowerButton
+        CommandId::OpenSettings => "\u{E713}",                      // Settings gear
+        CommandId::OpenSnapshots => "\u{E81C}",                     // History / Snapshots
+        CommandId::SaveSnapshot => "\u{E74E}",                      // Save
+        CommandId::Screenshot => "\u{E722}",                        // Camera
+        CommandId::DuplicateMachine => "\u{E8C8}",                  // Copy / Clone
+        CommandId::DeleteMachine => "\u{E74D}",                     // Delete / Trash
+        CommandId::OpenSerialConsole => "\u{E756}",                 // CommandPrompt
+        CommandId::OpenDebugTrace => "\u{E9D9}",                    // Diagnostic
+        _ => "\u{E712}",                                            // More
     }
 }
 
@@ -2581,6 +2582,8 @@ fn command_tooltip(cmd: CommandId, fallback: &'static str) -> String {
         CommandId::DuplicateMachine => "Clone Virtual Machine".to_owned(),
         CommandId::DeleteMachine => "Delete Virtual Machine".to_owned(),
         CommandId::Screenshot => "Save Screenshot".to_owned(),
+        CommandId::TapPowerKey => "Soft Power Off (ADB Power Key)".to_owned(),
+        CommandId::PowerOff => "Hard Power Off".to_owned(),
         _ => fallback.to_owned(),
     }
 }

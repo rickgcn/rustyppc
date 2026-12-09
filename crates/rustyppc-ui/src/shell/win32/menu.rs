@@ -170,10 +170,10 @@ pub const fn command_label(cmd: CommandId) -> &'static str {
         CommandId::SoftReset => "Soft Reset",
         CommandId::HardReset => "Hard Reset",
         CommandId::ResetToOpenFirmware => "Reset to Open Firmware",
-        CommandId::PowerOff => "Power Off",
+        CommandId::PowerOff => "Hard Power Off",
         CommandId::TapCmdOptOF => "Tap Cmd+Opt+O+F (Open Firmware)",
         CommandId::TapCmdOptPR => "Tap Cmd+Opt+P+R (Zap PRAM)",
-        CommandId::TapPowerKey => "Tap Power Key",
+        CommandId::TapPowerKey => "Soft Power Off (Power Key)",
         CommandId::SaveSnapshot => "Save Snapshot",
         CommandId::OpenSnapshots => "Snapshot Manager...",
         CommandId::Screenshot => "Save Screenshot...",
@@ -235,7 +235,8 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
             CommandId::ResetToOpenFirmware,
             "Reset to Open &Firmware",
         );
-        add_cmd(machine, CommandId::PowerOff, "Power O&ff");
+        add_cmd(machine, CommandId::TapPowerKey, "Soft Power O&ff");
+        add_cmd(machine, CommandId::PowerOff, "&Hard Power Off");
         add_sep(machine);
 
         let keys = CreatePopupMenu()?;
@@ -245,7 +246,6 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
             "Tap Cmd+Opt+O+F (Open Firmware)",
         );
         add_cmd(keys, CommandId::TapCmdOptPR, "Tap Cmd+Opt+P+R (Zap PRAM)");
-        add_cmd(keys, CommandId::TapPowerKey, "Tap Power Key");
         add_submenu(machine, keys, "Send &Keys");
 
         add_sep(machine);
