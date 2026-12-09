@@ -7,13 +7,15 @@
 use std::fs;
 use std::path::Path;
 
-use rustyppc_machine::catalog::device::DeviceCatalog;
-use rustyppc_machine::catalog::machine::{MachineCatalog, MachineDescriptor};
+use rustyppc_machine::catalog::device::{BusKind, DeviceCatalog};
+use rustyppc_machine::catalog::machine::{MachineCatalog, MachineDescriptor, SlotDescriptor};
+use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::validate::validate_spec;
 
 use crate::core::store::{
-    FilterMode, RomCheck, ScaleMode, SerialBackendKind, VmLibrary, VmProfile, format_bytes,
-    split_dimms_for_ram, validate_rom_path,
+    FilterMode, RomCheck, ScaleMode, SerialBackendKind, VmLibrary, VmProfile,
+    default_storage_slots, format_bytes, resolve_profile_path, split_dimms_for_ram,
+    validate_rom_path,
 };
 
 /// Availability state of a command, menu item, toolbar button, or form field.
@@ -54,6 +56,10 @@ pub enum FieldId {
     GdbPort,
     NvramState,
     PramState,
+    StorageDevice(u8),
+    StorageImage(u8),
+    StorageReadOnly(u8),
+    StorageActions(u8),
 }
 
 /// Secondary button identifier inside an [`FieldKind::ActionRow`].
@@ -65,6 +71,10 @@ pub enum FieldActionId {
     ResetPram,
     ImportPram,
     ExportPram,
+    CreateDiskImage { slot: u8, size_mib: u32 },
+    ClearStorageImage(u8),
+    InsertDiscImage(u8),
+    EjectDiscImage(u8),
 }
 
 /// One clickable action inside a managed-state row.
@@ -165,17 +175,19 @@ pub enum SettingsCategory {
     System,
     Firmware,
     Display,
+    Storage,
     Devices,
     ExpansionSlots,
     Debug,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::System,
         Self::Firmware,
         Self::Display,
+        Self::Storage,
         Self::Devices,
         Self::ExpansionSlots,
         Self::Debug,
@@ -187,6 +199,7 @@ impl SettingsCategory {
             Self::System => "System",
             Self::Firmware => "Firmware & NVRAM",
             Self::Display => "Display",
+            Self::Storage => "Storage",
             Self::Devices => "Serial Devices",
             Self::ExpansionSlots => "Expansion Slots",
             Self::Debug => "Debug",
@@ -259,6 +272,7 @@ impl WizardDraft {
             if let Ok(dimms) = split_dimms_for_ram(target_mib, &first.memory) {
                 profile.hardware.dimm_mib = dimms;
             }
+            profile.hardware.slots = default_storage_slots(first);
         }
         Self {
             step: WizardStep::Machine,
@@ -310,7 +324,7 @@ pub fn validate_profile_draft(
         .filter(fs::Metadata::is_file)
         .map(|m| m.len() as usize);
 
-    let spec = draft.to_machine_spec(rom_size);
+    let spec = draft.to_machine_spec_in_dir(rom_size, vm_dir);
     match validate_spec(&spec, machines, devices) {
         Ok(_) => FormValidation {
             tone: StatusTone::Ok,
@@ -559,6 +573,190 @@ pub fn build_settings_sections(
                 },
             ],
         }],
+        SettingsCategory::Storage => {
+            let Some(desc) = desc else {
+                return Vec::new();
+            };
+            let vm_dir = lib.vm_dir(&draft.slug);
+            let slots = ide_slots(desc);
+            if slots.is_empty() {
+                return vec![FormSection {
+                    title: "Storage Controllers",
+                    fields: vec![FormField {
+                        id: FieldId::MachineBoard,
+                        label: "IDE Slots",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ReadOnly {
+                            value: "No internal IDE slots declared by this board.".to_owned(),
+                        },
+                    }],
+                }];
+            }
+
+            slots
+                .iter()
+                .enumerate()
+                .map(|(idx, slot)| {
+                    let slot_idx = idx as u8;
+                    let attached = draft.slot_attachment(slot.id);
+                    let dev_id = attached.map(|a| a.device_id.as_str());
+                    let selected_kind = match dev_id {
+                        Some(id) if id == ATA_DISK_ID.0 => 1,
+                        Some(id) if id == ATAPI_CDROM_ID.0 => 2,
+                        _ => 0,
+                    };
+                    let mut fields = vec![FormField {
+                        id: FieldId::StorageDevice(slot_idx),
+                        label: "Device",
+                        help: "",
+                        enabled: hw_enabled,
+                        kind: FieldKind::Select {
+                            options: vec![
+                                SelectOption {
+                                    value: String::new(),
+                                    label: "Empty".to_owned(),
+                                    subtitle: None,
+                                },
+                                SelectOption {
+                                    value: ATA_DISK_ID.0.to_owned(),
+                                    label: "ATA-4 Hard Disk".to_owned(),
+                                    subtitle: None,
+                                },
+                                SelectOption {
+                                    value: ATAPI_CDROM_ID.0.to_owned(),
+                                    label: "ATAPI CD-ROM Drive".to_owned(),
+                                    subtitle: None,
+                                },
+                            ],
+                            selected: selected_kind,
+                        },
+                    }];
+
+                    let raw_img = draft.storage_image_raw(slot.id).to_owned();
+                    let resolved_img = resolve_profile_path(&raw_img, &vm_dir);
+
+                    if selected_kind == 1 {
+                        let status = storage_image_status(resolved_img.as_deref(), false);
+                        fields.push(FormField {
+                            id: FieldId::StorageImage(slot_idx),
+                            label: "Disk Image",
+                            help: "",
+                            enabled: hw_enabled,
+                            kind: FieldKind::PathPicker {
+                                value: raw_img.clone(),
+                                placeholder: "Path to raw .img disk image...",
+                                browse_label: "Browse...",
+                                status: Some(status),
+                            },
+                        });
+                        fields.push(FormField {
+                            id: FieldId::StorageActions(slot_idx),
+                            label: "New Disk",
+                            help: "",
+                            enabled: Enabled::Yes,
+                            kind: FieldKind::ActionRow {
+                                status: String::new(),
+                                actions: vec![
+                                    FieldAction {
+                                        id: FieldActionId::CreateDiskImage {
+                                            slot: slot_idx,
+                                            size_mib: 512,
+                                        },
+                                        label: "512 MiB...",
+                                        enabled: hw_enabled,
+                                    },
+                                    FieldAction {
+                                        id: FieldActionId::CreateDiskImage {
+                                            slot: slot_idx,
+                                            size_mib: 2048,
+                                        },
+                                        label: "2 GiB...",
+                                        enabled: hw_enabled,
+                                    },
+                                    FieldAction {
+                                        id: FieldActionId::CreateDiskImage {
+                                            slot: slot_idx,
+                                            size_mib: 4096,
+                                        },
+                                        label: "4 GiB...",
+                                        enabled: hw_enabled,
+                                    },
+                                    FieldAction {
+                                        id: FieldActionId::ClearStorageImage(slot_idx),
+                                        label: "Clear",
+                                        enabled: if is_live {
+                                            hw_enabled
+                                        } else if raw_img.trim().is_empty() {
+                                            Enabled::No("No disk image selected.")
+                                        } else {
+                                            Enabled::Yes
+                                        },
+                                    },
+                                ],
+                            },
+                        });
+                        fields.push(FormField {
+                            id: FieldId::StorageReadOnly(slot_idx),
+                            label: "Read-only disk",
+                            help: "",
+                            enabled: hw_enabled,
+                            kind: FieldKind::Checkbox {
+                                checked: draft.storage_read_only(slot.id, false),
+                            },
+                        });
+                    } else if selected_kind == 2 {
+                        let status = storage_image_status(resolved_img.as_deref(), true);
+                        fields.push(FormField {
+                            id: FieldId::StorageImage(slot_idx),
+                            label: "Disc Image",
+                            help: "",
+                            enabled: Enabled::Yes,
+                            kind: FieldKind::PathPicker {
+                                value: raw_img.clone(),
+                                placeholder: "Empty tray — pick .iso / .toast / raw .dmg...",
+                                browse_label: "Browse...",
+                                status: Some(status),
+                            },
+                        });
+                        fields.push(FormField {
+                            id: FieldId::StorageActions(slot_idx),
+                            label: "Media",
+                            help: "",
+                            enabled: Enabled::Yes,
+                            kind: FieldKind::ActionRow {
+                                status: if raw_img.trim().is_empty() {
+                                    "Tray empty".to_owned()
+                                } else {
+                                    "Disc inserted".to_owned()
+                                },
+                                actions: vec![
+                                    FieldAction {
+                                        id: FieldActionId::InsertDiscImage(slot_idx),
+                                        label: "Insert Disc...",
+                                        enabled: Enabled::Yes,
+                                    },
+                                    FieldAction {
+                                        id: FieldActionId::EjectDiscImage(slot_idx),
+                                        label: "Eject",
+                                        enabled: if raw_img.trim().is_empty() {
+                                            Enabled::No("Tray is already empty.")
+                                        } else {
+                                            Enabled::Yes
+                                        },
+                                    },
+                                ],
+                            },
+                        });
+                    }
+
+                    FormSection {
+                        title: slot.label,
+                        fields,
+                    }
+                })
+                .collect()
+        }
         SettingsCategory::Devices => {
             let mut fields = vec![FormField {
                 id: FieldId::SerialABackend,
@@ -619,6 +817,7 @@ pub fn build_settings_sections(
             let fields = desc
                 .slots
                 .iter()
+                .filter(|slot| slot.bus != BusKind::IDE)
                 .map(|slot| {
                     let compat = devices.compatible_for_slot(slot.bus, slot.allowed_categories);
                     let value = if compat.is_empty() {
@@ -891,6 +1090,41 @@ fn check_dimm_topology(dimms: &[u32], desc: &MachineDescriptor) -> Option<String
         }
     }
     None
+}
+
+/// Returns all internal IDE storage slots declared by `desc` in board order.
+pub fn ide_slots(desc: &MachineDescriptor) -> Vec<&'static SlotDescriptor> {
+    desc.slots
+        .iter()
+        .filter(|s| s.bus == BusKind::IDE)
+        .collect()
+}
+
+fn storage_image_status(path: Option<&Path>, is_cdrom: bool) -> FieldStatus {
+    let Some(p) = path else {
+        return FieldStatus {
+            tone: StatusTone::Neutral,
+            text: if is_cdrom {
+                "Empty tray".to_owned()
+            } else {
+                "Not configured".to_owned()
+            },
+        };
+    };
+    match fs::metadata(p) {
+        Ok(m) if m.is_file() => FieldStatus {
+            tone: StatusTone::Ok,
+            text: format!("Ready ({})", format_bytes(m.len())),
+        },
+        Ok(_) => FieldStatus {
+            tone: StatusTone::Error,
+            text: "Selected path is not a file.".to_owned(),
+        },
+        Err(_) => FieldStatus {
+            tone: StatusTone::Error,
+            text: "Image file not found.".to_owned(),
+        },
+    }
 }
 
 fn rom_check_to_status(check: RomCheck) -> FieldStatus {

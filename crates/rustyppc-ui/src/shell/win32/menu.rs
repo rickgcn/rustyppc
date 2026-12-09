@@ -83,6 +83,8 @@ pub const fn cmd_to_id(cmd: CommandId) -> usize {
         CommandId::SaveSnapshot => 2012,
         CommandId::OpenSnapshots => 2013,
         CommandId::Screenshot => 2014,
+        CommandId::InsertCdImage => 2015,
+        CommandId::EjectCd => 2016,
 
         CommandId::ScaleFit => 3001,
         CommandId::ScaleActual => 3002,
@@ -128,6 +130,8 @@ pub const fn id_to_cmd(id: u32) -> Option<CommandId> {
         2012 => Some(CommandId::SaveSnapshot),
         2013 => Some(CommandId::OpenSnapshots),
         2014 => Some(CommandId::Screenshot),
+        2015 => Some(CommandId::InsertCdImage),
+        2016 => Some(CommandId::EjectCd),
 
         3001 => Some(CommandId::ScaleFit),
         3002 => Some(CommandId::ScaleActual),
@@ -173,6 +177,8 @@ pub const fn command_label(cmd: CommandId) -> &'static str {
         CommandId::SaveSnapshot => "Save Snapshot",
         CommandId::OpenSnapshots => "Snapshot Manager...",
         CommandId::Screenshot => "Save Screenshot...",
+        CommandId::InsertCdImage => "Insert Disc Image...",
+        CommandId::EjectCd => "Eject Disc",
         CommandId::ScaleFit => "Fit to Window",
         CommandId::ScaleActual => "Actual Size (1x)",
         CommandId::ScaleDouble => "Double Size (2x)",
@@ -242,6 +248,9 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
         add_cmd(keys, CommandId::TapPowerKey, "Tap Power Key");
         add_submenu(machine, keys, "Send &Keys");
 
+        add_sep(machine);
+        add_cmd(machine, CommandId::InsertCdImage, "Insert &Disc Image...");
+        add_cmd(machine, CommandId::EjectCd, "&Eject Disc");
         add_sep(machine);
         add_cmd(machine, CommandId::SaveSnapshot, "Save &Snapshot");
         add_cmd(machine, CommandId::OpenSnapshots, "Snapshot &Manager...");

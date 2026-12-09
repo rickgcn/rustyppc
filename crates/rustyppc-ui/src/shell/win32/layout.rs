@@ -807,7 +807,7 @@ fn render_summary_pane(
     }
 
     // ── Bottom Full-Width Hardware Configuration Card ──
-    let hw_h = (rect.bottom() - y - 16.0).clamp(156.0, 184.0);
+    let hw_h = (rect.bottom() - y - 16.0).clamp(182.0, 210.0);
     if y + 110.0 <= rect.bottom() {
         let hw_card = RectF::new(content_x, y, content_w, hw_h);
         render_hardware_card(canvas, palette, pointer, hw_card, summary, layout);
@@ -1164,8 +1164,18 @@ fn render_hardware_card(
         "Integrated Video (Mach64)",
     );
 
+    draw_kv_row(
+        canvas,
+        palette,
+        x,
+        row0 + step * 3.0,
+        w,
+        "Storage",
+        &summary.storage_summary,
+    );
+
     // DIMM slot visualizer strip along bottom of Hardware card.
-    let dimm_y = row0 + step * 3.0 + 4.0;
+    let dimm_y = row0 + step * 4.0 + 4.0;
     if dimm_y + 24.0 <= card.bottom() - 8.0 && summary.dimm_slots > 0 {
         canvas.draw_text(
             "DIMM Slots",

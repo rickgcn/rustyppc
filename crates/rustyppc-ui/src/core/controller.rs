@@ -11,8 +11,10 @@ use std::time::Instant;
 
 use rustyppc_debug::trace::TraceFilter;
 use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
+use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_vmm::display::DisplayViewport;
 use rustyppc_vmm::state::VmState;
+use rustyppc_vmm::storage::create_raw_disk_image;
 
 use crate::core::dock::{DockDropTarget, DockLayoutState, DockPanelId, DockSide};
 use crate::core::forms::{
@@ -23,8 +25,8 @@ use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
 use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
 use crate::core::store::{
     FilterMode, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry, ThemeMode, VmLibrary,
-    VmProfile, WindowGeometry, encode_rgba_png, format_bytes, now_unix_secs, split_dimms_for_ram,
-    validate_rom_path,
+    VmProfile, WindowGeometry, default_storage_slots, encode_rgba_png, format_bytes, now_unix_secs,
+    split_dimms_for_ram, validate_rom_path,
 };
 
 /// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
@@ -52,6 +54,8 @@ pub enum CommandId {
     SaveSnapshot,
     OpenSnapshots,
     Screenshot,
+    InsertCdImage,
+    EjectCd,
     // View
     ScaleFit,
     ScaleActual,
@@ -102,6 +106,9 @@ pub enum DialogId {
     ImportPram(String),
     ExportPram(String),
     ExportTrace(String),
+    PickStorageImage { slot: u8, is_cdrom: bool },
+    CreateDiskImage { slot: u8, size_mib: u32 },
+    HotInsertCdImage { slug: String, slot_id: String },
 }
 
 /// Result returned by a native shell dialog back into [`AppController::apply`].
@@ -281,6 +288,7 @@ pub struct MachineSummary {
     pub nvram_summary: String,
     pub pram_summary: String,
     pub serial_summary: String,
+    pub storage_summary: String,
     pub snapshot_count: usize,
     pub notes: String,
     pub preview_png: Option<PathBuf>,
@@ -507,6 +515,17 @@ impl AppController {
         if let Some(msg) = summary.status_message {
             self.status_message = msg;
         }
+        for (slug, slot_id) in summary.ejected_media {
+            if let Some(mut profile) = self.library.get(&slug).cloned() {
+                profile.set_storage_image(&slot_id, String::new());
+                let _ = self.library.save_profile(&profile);
+            }
+            if let Some(ref mut st) = self.settings
+                && st.profile.slug == slug
+            {
+                st.profile.set_storage_image(&slot_id, String::new());
+            }
+        }
         if let Some(faulted) = summary.faulted_slug
             && self.selected_slug.as_deref() == Some(faulted.as_str())
         {
@@ -626,6 +645,28 @@ impl AppController {
                     Enabled::No("Start the VM to open its serial console.")
                 } else {
                     Enabled::No("Serial Port A is not configured for Built-in Console.")
+                }
+            }
+            CommandId::InsertCdImage => {
+                if sel_profile.and_then(VmProfile::first_cdrom_slot).is_some() {
+                    Enabled::Yes
+                } else if !has_sel {
+                    Enabled::No("Select a virtual machine first.")
+                } else {
+                    Enabled::No("No ATAPI CD-ROM drive configured on this VM.")
+                }
+            }
+            CommandId::EjectCd => {
+                let cd_has_media = sel_profile.is_some_and(|p| {
+                    p.first_cdrom_slot()
+                        .is_some_and(|slot| !p.storage_image_raw(slot).trim().is_empty())
+                });
+                if cd_has_media {
+                    Enabled::Yes
+                } else if !has_sel {
+                    Enabled::No("Select a virtual machine first.")
+                } else {
+                    Enabled::No("CD-ROM tray is already empty.")
                 }
             }
         };
@@ -939,6 +980,7 @@ impl AppController {
             nvram_summary: file_summary(&self.library.nvram_path(slug)),
             pram_summary: file_summary(&self.library.pram_path(slug)),
             serial_summary: profile.devices.serial_a.backend.label().to_owned(),
+            storage_summary: format_storage_summary(profile),
             snapshot_count: self.library.list_snapshots(slug).len(),
             notes: profile.vm.notes.clone(),
             preview_png: preview.is_file().then_some(preview),
@@ -967,6 +1009,12 @@ impl AppController {
         let adb_on = live.is_some_and(|v| v.adb_led_active(now));
         let ser_on = live.is_some_and(|v| v.serial_led_active(now));
         let gdb_on = live.is_some_and(|v| v.gdb.is_some());
+        let ide_on = live.is_some_and(|v| v.ide_led_active(now));
+        let ide_ops = live.map_or(0, |v| v.telemetry.storage_io_ops);
+        let has_cdrom = self
+            .selected_profile()
+            .and_then(VmProfile::first_cdrom_slot)
+            .is_some();
 
         let leds = vec![
             StatusLed {
@@ -1000,10 +1048,22 @@ impl AppController {
             },
             StatusLed {
                 label: "IDE",
-                active: false,
-                tone: StatusTone::Warn,
-                tooltip: "Storage controller activity (reserved)".to_owned(),
-                on_click: None,
+                active: ide_on,
+                tone: if ide_on {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                tooltip: if live.is_some() {
+                    format!("IDE storage activity ({ide_ops} I/O ops)")
+                } else {
+                    "IDE storage controller".to_owned()
+                },
+                on_click: if has_cdrom {
+                    Some(CommandId::InsertCdImage)
+                } else {
+                    Some(CommandId::OpenSettings)
+                },
             },
             StatusLed {
                 label: "NET",
@@ -1146,6 +1206,9 @@ impl AppController {
                         filter_name: "Log Files",
                         extensions: &["log", "txt"],
                     });
+                }
+                FieldId::StorageImage(slot) => {
+                    self.pick_settings_storage_image(slot, &mut effects);
                 }
                 _ => {}
             },
@@ -1477,6 +1540,34 @@ impl AppController {
                     });
                 }
             }
+            CommandId::InsertCdImage => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Some(slot_id) = self
+                        .library
+                        .get(&slug)
+                        .and_then(VmProfile::first_cdrom_slot)
+                        .map(str::to_owned)
+                {
+                    effects.push(Effect::PickFile {
+                        id: DialogId::HotInsertCdImage { slug, slot_id },
+                        title: "Insert Optical Disc Image".to_owned(),
+                        initial_dir: None,
+                        filter_name: "Disc Images",
+                        extensions: &["iso", "toast", "dmg", "img", "cdr"],
+                    });
+                }
+            }
+            CommandId::EjectCd => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Some(slot_id) = self
+                        .library
+                        .get(&slug)
+                        .and_then(VmProfile::first_cdrom_slot)
+                        .map(str::to_owned)
+                {
+                    self.eject_cd_slot(&slug, &slot_id, effects);
+                }
+            }
             CommandId::ScaleFit => {
                 self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Fit)
             }
@@ -1617,6 +1708,7 @@ impl AppController {
                     if let Ok(dimms) = split_dimms_for_ram(target_mib, &desc.memory) {
                         w.profile.hardware.dimm_mib = dimms;
                     }
+                    w.profile.hardware.slots = default_storage_slots(desc);
                     w.profile.vm.name = desc.name.to_owned();
                 }
             }
@@ -1744,6 +1836,68 @@ impl AppController {
             (FieldId::GdbPort, FieldValue::Uint(port)) => {
                 st.profile.debug.gdb_port = port.clamp(1024, 65535) as u16;
             }
+            (FieldId::StorageDevice(slot), FieldValue::Index(idx)) => {
+                if let Some(desc) = self
+                    .runtime
+                    .vmm()
+                    .machine_catalog()
+                    .get(&st.profile.hardware.machine_id)
+                    && let Some(slot_desc) = forms::ide_slots(desc).get(usize::from(slot))
+                {
+                    match idx {
+                        0 => st
+                            .profile
+                            .set_storage_slot(slot_desc.id, None, String::new(), false),
+                        1 => {
+                            let existing = st.profile.storage_image_raw(slot_desc.id).to_owned();
+                            st.profile.set_storage_slot(
+                                slot_desc.id,
+                                Some(ATA_DISK_ID.0),
+                                existing,
+                                false,
+                            );
+                        }
+                        2 => {
+                            let existing = st.profile.storage_image_raw(slot_desc.id).to_owned();
+                            st.profile.set_storage_slot(
+                                slot_desc.id,
+                                Some(ATAPI_CDROM_ID.0),
+                                existing,
+                                true,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (FieldId::StorageImage(slot), FieldValue::Text(path)) => {
+                if let Some(desc) = self
+                    .runtime
+                    .vmm()
+                    .machine_catalog()
+                    .get(&st.profile.hardware.machine_id)
+                    && let Some(slot_desc) = forms::ide_slots(desc).get(usize::from(slot))
+                {
+                    st.profile.set_storage_image(slot_desc.id, path);
+                }
+            }
+            (FieldId::StorageReadOnly(slot), FieldValue::Bool(ro)) => {
+                if let Some(desc) = self
+                    .runtime
+                    .vmm()
+                    .machine_catalog()
+                    .get(&st.profile.hardware.machine_id)
+                    && let Some(slot_desc) = forms::ide_slots(desc).get(usize::from(slot))
+                    && let Some(dev_id) = st
+                        .profile
+                        .slot_attachment(slot_desc.id)
+                        .map(|s| s.device_id.clone())
+                {
+                    let img = st.profile.storage_image_raw(slot_desc.id).to_owned();
+                    st.profile
+                        .set_storage_slot(slot_desc.id, Some(&dev_id), img, ro);
+                }
+            }
             _ => {}
         }
     }
@@ -1790,6 +1944,35 @@ impl AppController {
                 filter_name: "Binary Images",
                 extensions: &["bin"],
             }),
+            FieldActionId::CreateDiskImage { slot, size_mib } => {
+                effects.push(Effect::SaveFile {
+                    id: DialogId::CreateDiskImage { slot, size_mib },
+                    title: format!("Create {size_mib} MiB Raw Disk Image"),
+                    default_name: format!("{slug}-disk{slot}.img"),
+                    filter_name: "Disk Images",
+                    extensions: &["img"],
+                });
+            }
+            FieldActionId::ClearStorageImage(slot) => {
+                if let Some(slot_id) = self.settings_ide_slot_id(slot)
+                    && let Some(ref mut st) = self.settings
+                {
+                    st.profile.set_storage_image(&slot_id, String::new());
+                }
+            }
+            FieldActionId::InsertDiscImage(slot) => {
+                self.pick_settings_storage_image(slot, effects);
+            }
+            FieldActionId::EjectDiscImage(slot) => {
+                if let Some(slot_id) = self.settings_ide_slot_id(slot) {
+                    if let Some(ref mut st) = self.settings {
+                        st.profile.set_storage_image(&slot_id, String::new());
+                    }
+                    if self.runtime.is_live(&slug) {
+                        self.eject_cd_slot(&slug, &slot_id, effects);
+                    }
+                }
+            }
         }
     }
 
@@ -1810,6 +1993,32 @@ impl AppController {
         }
         let mut updated = st.profile.clone();
         updated.vm.name = updated.vm.name.trim().to_owned();
+        let slug = updated.slug.clone();
+        if self.runtime.is_live(&slug)
+            && let Some(prev) = self.library.get(&slug).cloned()
+        {
+            for slot in &updated.hardware.slots {
+                if slot.device_id != ATAPI_CDROM_ID.0 {
+                    continue;
+                }
+                let prev_raw = prev.storage_image_raw(&slot.slot_id).trim();
+                let next_raw = updated.storage_image_raw(&slot.slot_id).trim();
+                if prev_raw == next_raw {
+                    continue;
+                }
+                let res = if next_raw.is_empty() {
+                    self.runtime.eject_media(&slug, &slot.slot_id)
+                } else if let Some(path) = updated.resolved_slot_image(&slot.slot_id, &vm_dir) {
+                    self.runtime.insert_media_image(&slug, &slot.slot_id, &path)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = res {
+                    self.emit_error("Media Update Failed", err, effects);
+                    return;
+                }
+            }
+        }
         match self.library.save_profile(&updated) {
             Ok(()) => {
                 self.settings = None;
@@ -1928,6 +2137,68 @@ impl AppController {
                     }
                 }
             }
+            (DialogId::PickStorageImage { slot, is_cdrom }, DialogAnswer::Path(Some(path))) => {
+                if let Some(slot_id) = self.settings_ide_slot_id(slot) {
+                    let slug = self.settings.as_ref().map(|s| s.profile.slug.clone());
+                    if is_cdrom
+                        && let Some(ref slug) = slug
+                        && self.runtime.is_live(slug)
+                    {
+                        if let Err(err) = self.runtime.insert_media_image(slug, &slot_id, &path) {
+                            self.emit_error("Insert Disc Failed", err, effects);
+                            return;
+                        }
+                        if let Some(mut saved) = self.library.get(slug).cloned() {
+                            saved.set_storage_image(&slot_id, path.display().to_string());
+                            let _ = self.library.save_profile(&saved);
+                        }
+                        self.status_message = format!("Inserted disc '{}'.", path.display());
+                    }
+                    if let Some(ref mut st) = self.settings {
+                        st.profile
+                            .set_storage_image(&slot_id, path.display().to_string());
+                    }
+                }
+            }
+            (DialogId::CreateDiskImage { slot, size_mib }, DialogAnswer::Path(Some(path))) => {
+                let size_bytes = u64::from(size_mib) * 1024 * 1024;
+                match create_raw_disk_image(&path, size_bytes) {
+                    Ok(()) => {
+                        if let Some(slot_id) = self.settings_ide_slot_id(slot)
+                            && let Some(ref mut st) = self.settings
+                        {
+                            st.profile
+                                .set_storage_image(&slot_id, path.display().to_string());
+                        }
+                        self.status_message =
+                            format!("Created {size_mib} MiB disk image '{}'.", path.display());
+                    }
+                    Err(err) => self.emit_error("Create Disk Failed", err.to_string(), effects),
+                }
+            }
+            (DialogId::HotInsertCdImage { slug, slot_id }, DialogAnswer::Path(Some(path))) => {
+                if self.runtime.is_live(&slug)
+                    && let Err(err) = self.runtime.insert_media_image(&slug, &slot_id, &path)
+                {
+                    self.emit_error("Insert Disc Failed", err, effects);
+                    return;
+                }
+                if let Some(mut profile) = self.library.get(&slug).cloned() {
+                    profile.set_storage_image(&slot_id, path.display().to_string());
+                    let _ = self.library.save_profile(&profile);
+                }
+                if let Some(ref mut st) = self.settings
+                    && st.profile.slug == slug
+                {
+                    st.profile
+                        .set_storage_image(&slot_id, path.display().to_string());
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("disc image");
+                self.status_message = format!("Inserted '{name}' into {slot_id}.");
+            }
             _ => {}
         }
     }
@@ -1964,6 +2235,70 @@ impl AppController {
         }
     }
 
+    fn settings_ide_slot_id(&self, slot: u8) -> Option<String> {
+        let st = self.settings.as_ref()?;
+        let desc = self
+            .runtime
+            .vmm()
+            .machine_catalog()
+            .get(&st.profile.hardware.machine_id)?;
+        forms::ide_slots(desc)
+            .get(usize::from(slot))
+            .map(|s| s.id.to_owned())
+    }
+
+    fn pick_settings_storage_image(&self, slot: u8, effects: &mut Vec<Effect>) {
+        let Some(slot_id) = self.settings_ide_slot_id(slot) else {
+            return;
+        };
+        let is_cdrom = self
+            .settings
+            .as_ref()
+            .and_then(|st| st.profile.slot_attachment(&slot_id))
+            .is_some_and(|a| a.device_id == ATAPI_CDROM_ID.0);
+        let initial_dir = self
+            .settings
+            .as_ref()
+            .map(|st| self.library.vm_dir(&st.profile.slug));
+        if is_cdrom {
+            effects.push(Effect::PickFile {
+                id: DialogId::PickStorageImage {
+                    slot,
+                    is_cdrom: true,
+                },
+                title: "Select Optical Disc Image".to_owned(),
+                initial_dir,
+                filter_name: "Disc Images",
+                extensions: &["iso", "toast", "dmg", "img", "cdr"],
+            });
+        } else {
+            effects.push(Effect::PickFile {
+                id: DialogId::PickStorageImage {
+                    slot,
+                    is_cdrom: false,
+                },
+                title: "Select Raw Disk Image".to_owned(),
+                initial_dir,
+                filter_name: "Disk Images",
+                extensions: &["img", "raw", "dsk", "hda"],
+            });
+        }
+    }
+
+    fn eject_cd_slot(&mut self, slug: &str, slot_id: &str, effects: &mut Vec<Effect>) {
+        if self.runtime.is_live(slug)
+            && let Err(err) = self.runtime.eject_media(slug, slot_id)
+        {
+            self.emit_error("Eject Disc Failed", err, effects);
+            return;
+        }
+        if let Some(mut profile) = self.library.get(slug).cloned() {
+            profile.set_storage_image(slot_id, String::new());
+            let _ = self.library.save_profile(&profile);
+        }
+        self.status_message = format!("Ejected disc from {slot_id}.");
+    }
+
     fn emit_error(&mut self, title: &str, body: String, effects: &mut Vec<Effect>) {
         self.status_message = body.clone();
         effects.push(Effect::Alert {
@@ -1971,6 +2306,39 @@ impl AppController {
             body,
             is_error: true,
         });
+    }
+}
+
+fn format_storage_summary(profile: &VmProfile) -> String {
+    let mut parts = Vec::new();
+    for slot in &profile.hardware.slots {
+        let short_slot = match slot.slot_id.as_str() {
+            "ide0-master" => "IDE0-M",
+            "ide0-slave" => "IDE0-S",
+            "ide1-master" => "IDE1-M",
+            "ide1-slave" => "IDE1-S",
+            other => other,
+        };
+        let raw = profile.storage_image_raw(&slot.slot_id).trim();
+        let media = if raw.is_empty() {
+            if slot.device_id == ATAPI_CDROM_ID.0 {
+                "CD (empty)".to_owned()
+            } else {
+                "Disk (unassigned)".to_owned()
+            }
+        } else {
+            Path::new(raw)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(raw)
+                .to_owned()
+        };
+        parts.push(format!("{short_slot}: {media}"));
+    }
+    if parts.is_empty() {
+        "None".to_owned()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -2059,8 +2427,34 @@ mod tests {
         );
         assert!(!ctrl.command_state(CommandId::Pause).enabled.is_enabled());
 
-        // Settings editor updates Debug.fast_idle and persists.
+        // Default Gossamer VM starts with ide0-master (HDD) and ide1-master (empty CD-ROM).
+        let prof = ctrl.selected_profile().unwrap();
+        assert_eq!(
+            prof.slot_attachment("ide0-master")
+                .map(|s| s.device_id.as_str()),
+            Some(ATA_DISK_ID.0)
+        );
+        assert_eq!(prof.first_cdrom_slot(), Some("ide1-master"));
+        assert!(
+            ctrl.command_state(CommandId::InsertCdImage)
+                .enabled
+                .is_enabled()
+        );
+        assert!(!ctrl.command_state(CommandId::EjectCd).enabled.is_enabled());
+
+        // Settings editor updates Storage (create sparse disk) and Debug.fast_idle and persists.
         let _ = ctrl.apply(AppAction::Command(CommandId::OpenSettings));
+        let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Storage));
+        assert_eq!(ctrl.settings_sections().len(), 4);
+        let new_disk = root.join("test-hdd.img");
+        let _ = ctrl.apply(AppAction::DialogResult(
+            DialogId::CreateDiskImage {
+                slot: 0,
+                size_mib: 1,
+            },
+            DialogAnswer::Path(Some(new_disk.clone())),
+        ));
+        assert!(new_disk.is_file());
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Debug));
         let _ = ctrl.apply(AppAction::SettingsFieldChanged(
             FieldId::FastIdle,
@@ -2068,6 +2462,31 @@ mod tests {
         ));
         let eff = ctrl.apply(AppAction::SettingsSave);
         assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::MachineSettings)));
+        assert_eq!(
+            ctrl.selected_profile()
+                .unwrap()
+                .storage_image_raw("ide0-master"),
+            new_disk.display().to_string()
+        );
+
+        // Insert & eject optical disc via Machine menu commands updates persisted profile.
+        let iso_path = root.join("test.iso");
+        fs::write(&iso_path, vec![0u8; 4096]).unwrap();
+        let eff = ctrl.apply(AppAction::Command(CommandId::InsertCdImage));
+        let pick_id = eff
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::PickFile { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("InsertCdImage must open PickFile dialog");
+        let _ = ctrl.apply(AppAction::DialogResult(
+            pick_id,
+            DialogAnswer::Path(Some(iso_path.clone())),
+        ));
+        assert!(ctrl.command_state(CommandId::EjectCd).enabled.is_enabled());
+        let _ = ctrl.apply(AppAction::Command(CommandId::EjectCd));
+        assert!(!ctrl.command_state(CommandId::EjectCd).enabled.is_enabled());
 
         // Clone VM creates a second independent entry.
         let _ = ctrl.apply(AppAction::Command(CommandId::DuplicateMachine));
