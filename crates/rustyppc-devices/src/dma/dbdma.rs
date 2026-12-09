@@ -145,6 +145,26 @@ impl DbdmaTarget for NullDbdmaTarget {
     }
 }
 
+/// Sink [`DbdmaTarget`] for unimplemented output-only channels (e.g. stubbed audio TX).
+///
+/// Consumes all `OUTPUT_MORE`/`OUTPUT_LAST` payload bytes so firmware DMA programs (such as the
+/// boot chime) retire cleanly to `STOP`, while stalling `INPUT` transfers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrainDbdmaTarget;
+
+impl DbdmaTarget for DrainDbdmaTarget {
+    fn dma_read(&mut self, _key: u8, _buf: &mut [u8], _is_last: bool) -> DbdmaStreamResult {
+        DbdmaStreamResult::Stalled
+    }
+
+    fn dma_write(&mut self, _key: u8, buf: &[u8], _is_last: bool) -> DbdmaStreamResult {
+        DbdmaStreamResult::Progress {
+            transferred: buf.len(),
+            end_of_record: false,
+        }
+    }
+}
+
 /// Decoded 16-byte little-endian DBDMA command descriptor (`CHRPIO Table 333`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Descriptor {
