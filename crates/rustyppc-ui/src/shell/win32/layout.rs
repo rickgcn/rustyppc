@@ -95,7 +95,7 @@ pub fn render_main_window(
     if fullscreen {
         let full = RectF::new(0.0, 0.0, client_w, client_h);
         if let RightPaneView::Display(ref disp) = ctrl.right_pane() {
-            render_display_placeholder(canvas, palette, full, disp, &mut layout);
+            render_live_display(canvas, ctrl, palette, full, disp, &mut layout);
         } else {
             canvas.fill_rect(full, palette.bg_canvas.d2d());
         }
@@ -138,7 +138,7 @@ pub fn render_main_window(
             );
         }
         RightPaneView::Display(disp) => {
-            render_display_placeholder(canvas, palette, right_rect, &disp, &mut layout);
+            render_live_display(canvas, ctrl, palette, right_rect, &disp, &mut layout);
         }
     }
 
@@ -1165,14 +1165,15 @@ fn render_hardware_card(
     }
 }
 
-fn render_display_placeholder(
-    canvas: &D2dCanvas,
+fn render_live_display(
+    canvas: &mut D2dCanvas,
+    ctrl: &AppController,
     palette: &WinPalette,
     rect: RectF,
     disp: &LiveDisplayModel,
     layout: &mut FrameLayout,
 ) {
-    canvas.fill_rect(rect, Rgb::new(12, 12, 14).d2d());
+    canvas.fill_rect(rect, Rgb::new(10, 10, 12).d2d());
     layout.display_rect = Some(rect);
     layout.hits.push(HitRegion {
         rect,
@@ -1183,44 +1184,25 @@ fn render_display_placeholder(
         tooltip: None,
     });
 
-    let msg = format!(
-        "{} — {} ({}.{} MIPS)",
-        disp.name,
-        disp.state,
-        disp.mips_x10 / 10,
-        disp.mips_x10 % 10
-    );
-    canvas.draw_text(
-        &msg,
-        RectF::new(
-            rect.x + 24.0,
-            rect.y + rect.h * 0.5 - 24.0,
-            rect.w - 48.0,
-            24.0,
-        ),
-        TextStyle::SectionTitle,
-        TextAlign::Center,
-        true,
-        Rgb::new(225, 228, 232).d2d(),
-    );
-    let sub = if let Some((w, h)) = disp.resolution {
-        format!("Guest video active ({w}x{h}).")
-    } else {
-        "Waiting for guest video signal...".to_owned()
-    };
-    canvas.draw_text(
-        &sub,
-        RectF::new(
-            rect.x + 24.0,
-            rect.y + rect.h * 0.5 + 4.0,
-            rect.w - 48.0,
-            20.0,
-        ),
-        TextStyle::Caption,
-        TextAlign::Center,
-        true,
-        palette.text_secondary.d2d(),
-    );
+    let drew = ctrl.selected_viewport().is_some_and(|vp| {
+        canvas.draw_guest_frame(&disp.slug, vp, rect, disp.scale_mode, disp.filter_mode)
+    });
+
+    if !drew {
+        canvas.draw_text(
+            "No Display Signal",
+            RectF::new(
+                rect.x + 24.0,
+                rect.y + rect.h * 0.5 - 14.0,
+                (rect.w - 48.0).max(40.0),
+                28.0,
+            ),
+            TextStyle::SectionTitle,
+            TextAlign::Center,
+            true,
+            palette.text_muted.d2d(),
+        );
+    }
 }
 
 fn render_status_bar(

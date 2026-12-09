@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rustyppc_ui::core::store::decode_rgba_png;
+use rustyppc_ui::core::display::{compute_picture_rect, should_use_nearest};
+use rustyppc_ui::core::store::{FilterMode, ScaleMode, decode_rgba_png};
+use rustyppc_vmm::display::DisplayViewport;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -11,10 +13,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -225,6 +228,10 @@ pub struct D2dCanvas {
     target: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     png_cache: HashMap<PathBuf, Option<(ID2D1Bitmap, u32, u32)>>,
+    guest_bitmap: Option<(ID2D1Bitmap, u32, u32)>,
+    guest_slug: String,
+    guest_seq: u64,
+    bgra_scratch: Vec<u8>,
     dpi: f32,
 }
 
@@ -242,6 +249,10 @@ impl D2dCanvas {
             target: None,
             brush: None,
             png_cache: HashMap::new(),
+            guest_bitmap: None,
+            guest_slug: String::new(),
+            guest_seq: 0,
+            bgra_scratch: Vec::new(),
             dpi: dpi.max(96.0),
         })
     }
@@ -262,6 +273,8 @@ impl D2dCanvas {
 
     pub fn discard_resources(&mut self) {
         self.png_cache.clear();
+        self.guest_bitmap = None;
+        self.guest_seq = 0;
         self.brush = None;
         self.target = None;
     }
@@ -505,6 +518,121 @@ impl D2dCanvas {
                 (text.len() as f32) * 7.5
             }
         }
+    }
+
+    /// Blits the latest guest framebuffer from `viewport` inside `bounds_dip`.
+    ///
+    /// Returns `false` if no guest video frame has been presented yet.
+    pub fn draw_guest_frame(
+        &mut self,
+        slug: &str,
+        viewport: &DisplayViewport,
+        bounds_dip: RectF,
+        scale_mode: ScaleMode,
+        filter_mode: FilterMode,
+    ) -> bool {
+        let seq = viewport.latest_seq();
+        if seq == 0 {
+            return false;
+        }
+        let needs_upload =
+            self.guest_slug != slug || self.guest_seq != seq || self.guest_bitmap.is_none();
+        if needs_upload {
+            let mut uploaded: Option<(u32, u32, u64)> = None;
+            viewport.with_latest_frame(|fb, cur_seq| {
+                if fb.width == 0 || fb.height == 0 {
+                    return;
+                }
+                let expected = (fb.width as usize) * (fb.height as usize) * 4;
+                if fb.pixels.len() < expected {
+                    return;
+                }
+                self.bgra_scratch.clear();
+                self.bgra_scratch.reserve(expected);
+                for &[r, g, b, _a] in fb.pixels[..expected].as_chunks::<4>().0 {
+                    self.bgra_scratch.extend_from_slice(&[b, g, r, 0xFF]);
+                }
+                uploaded = Some((fb.width, fb.height, cur_seq));
+            });
+
+            if let Some((fw, fh, cur_seq)) = uploaded {
+                let pitch = fw * 4;
+                let reuse_ok = match &self.guest_bitmap {
+                    Some((bmp, bw, bh)) if *bw == fw && *bh == fh => {
+                        // SAFETY: `bgra_scratch` contains `fw * fh * 4` bytes matching `pitch`.
+                        unsafe {
+                            bmp.CopyFromMemory(None, self.bgra_scratch.as_ptr().cast(), pitch)
+                                .is_ok()
+                        }
+                    }
+                    _ => false,
+                };
+                if !reuse_ok {
+                    let Some(ref rt) = self.target else {
+                        return false;
+                    };
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let size = D2D_SIZE_U {
+                        width: fw,
+                        height: fh,
+                    };
+                    // SAFETY: `bgra_scratch` contains `fw * fh * 4` bytes matching `pitch`.
+                    let Ok(bmp) = (unsafe {
+                        rt.CreateBitmap(
+                            size,
+                            Some(self.bgra_scratch.as_ptr().cast()),
+                            pitch,
+                            &raw const props,
+                        )
+                    }) else {
+                        return false;
+                    };
+                    self.guest_bitmap = Some((bmp, fw, fh));
+                }
+                self.guest_slug.clear();
+                self.guest_slug.push_str(slug);
+                self.guest_seq = cur_seq;
+            }
+        }
+
+        let Some((ref bitmap, gw, gh)) = self.guest_bitmap else {
+            return false;
+        };
+        let Some(ref rt) = self.target else {
+            return false;
+        };
+
+        let scale = self.dpi_scale();
+        let area_w_px = (bounds_dip.w * scale).round().max(1.0) as u32;
+        let area_h_px = (bounds_dip.h * scale).round().max(1.0) as u32;
+        let dest_px = compute_picture_rect(area_w_px, area_h_px, gw, gh, scale_mode);
+        let nearest = should_use_nearest(dest_px, gw, gh, filter_mode);
+        let interp = if nearest {
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        };
+
+        let dest = RectF::new(
+            bounds_dip.x + (dest_px.x as f32) / scale,
+            bounds_dip.y + (dest_px.y as f32) / scale,
+            (dest_px.width as f32) / scale,
+            (dest_px.height as f32) / scale,
+        )
+        .d2d();
+
+        // SAFETY: Valid D2D bitmap bound to the active render target.
+        unsafe {
+            rt.DrawBitmap(bitmap, Some(&raw const dest), 1.0, interp, None);
+        }
+        true
     }
 
     /// Draws a cached PNG file fitted inside `bounds` (preserving aspect ratio).
