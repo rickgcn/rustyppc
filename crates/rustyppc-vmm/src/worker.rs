@@ -15,7 +15,7 @@ use rustyppc_debug::gdb::{
 };
 use rustyppc_debug::trace::{TraceChannel, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 use rustyppc_devices::input::HostInputEvent;
-use rustyppc_machine::machine::{Machine, StepOutcome};
+use rustyppc_machine::machine::{BatchOutcome, Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
 
 use crate::display::DisplayChannel;
@@ -315,18 +315,18 @@ impl VmWorker {
         None
     }
 
-    fn record_step_outcome(&mut self, out: StepOutcome) {
-        if let StepStatus::Retired { cycles } = out.status {
-            self.retired_steps = self.retired_steps.saturating_add(1);
-            self.total_cycles = self.total_cycles.saturating_add(u64::from(cycles));
-        }
-
-        if let Some(req) = out.power {
+    fn handle_post_execution(
+        &mut self,
+        cpu: CpuId,
+        status: StepStatus,
+        power: Option<PowerRequest>,
+    ) {
+        if let Some(req) = power {
             match req {
                 PowerRequest::PowerOff => {
                     self.trace.record_text(
                         self.machine.now(),
-                        Some(out.cpu),
+                        Some(cpu),
                         TraceSubsystem::MACHINE,
                         TraceLevel::Info,
                         "guest requested power off".to_owned(),
@@ -340,7 +340,7 @@ impl VmWorker {
                 PowerRequest::HardReset => {
                     self.trace.record_text(
                         self.machine.now(),
-                        Some(out.cpu),
+                        Some(cpu),
                         TraceSubsystem::MACHINE,
                         TraceLevel::Info,
                         "guest requested hard reset".to_owned(),
@@ -351,7 +351,7 @@ impl VmWorker {
                 PowerRequest::SoftReset => {
                     self.trace.record_text(
                         self.machine.now(),
-                        Some(out.cpu),
+                        Some(cpu),
                         TraceSubsystem::MACHINE,
                         TraceLevel::Info,
                         "guest requested soft reset".to_owned(),
@@ -362,14 +362,14 @@ impl VmWorker {
             }
         }
 
-        if out.status == StepStatus::Checkstop {
+        if status == StepStatus::Checkstop {
             let pc_text = self
-                .cpu_pc(out.cpu)
+                .cpu_pc(cpu)
                 .map_or_else(|| "unknown".to_owned(), |pc| format!("{pc}"));
-            let reason = format!("hardware checkstop on cpu{} at {pc_text}", out.cpu.0);
+            let reason = format!("hardware checkstop on cpu{} at {pc_text}", cpu.0);
             self.trace.record_text(
                 self.machine.now(),
-                Some(out.cpu),
+                Some(cpu),
                 TraceSubsystem::EXC,
                 TraceLevel::Error,
                 reason.clone(),
@@ -377,7 +377,7 @@ impl VmWorker {
             if let Ok(next) = self.state.on_fault() {
                 self.set_state(next);
             }
-            let gdb_reply = self.gdb.notify_stop(StopReason::Fault { cpu: out.cpu });
+            let gdb_reply = self.gdb.notify_stop(StopReason::Fault { cpu });
             if !gdb_reply.is_empty() {
                 let _ = self.event_tx.send(VmmEvent::GdbOutput {
                     vm_id: self.id,
@@ -387,11 +387,27 @@ impl VmWorker {
             let trace_dump = self.trace.dump_string();
             let _ = self.event_tx.send(VmmEvent::Faulted {
                 vm_id: self.id,
-                cpu: out.cpu,
+                cpu,
                 reason,
                 trace_dump,
             });
         }
+    }
+
+    fn record_step_outcome(&mut self, out: StepOutcome) {
+        if let StepStatus::Retired { cycles } = out.status {
+            self.retired_steps = self.retired_steps.saturating_add(1);
+            self.total_cycles = self.total_cycles.saturating_add(u64::from(cycles));
+        }
+        self.handle_post_execution(out.cpu, out.status, out.power);
+    }
+
+    fn record_batch_outcome(&mut self, out: BatchOutcome) {
+        self.retired_steps = self
+            .retired_steps
+            .saturating_add(u64::from(out.steps_retired));
+        self.total_cycles = self.total_cycles.saturating_add(out.cycles_retired);
+        self.handle_post_execution(out.cpu, out.last_status, out.power);
     }
 
     /// Returns `true` when the worker thread should exit.
@@ -580,6 +596,23 @@ impl VmWorker {
 
     fn run_slice(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
         let budget = self.options.run_quantum.max(1);
+        if !self.skip_bp_once
+            && !self.breakpoints.has_exec_breakpoints()
+            && !self
+                .trace
+                .is_enabled(TraceSubsystem::CPU, TraceLevel::Trace)
+        {
+            let batch = self.machine.step_batch(budget);
+            self.record_batch_outcome(batch);
+            if self.state != VmState::Running {
+                return false;
+            }
+            if batch.last_status == StepStatus::Idle {
+                return self.handle_idle(cmd_rx);
+            }
+            return false;
+        }
+
         for _ in 0..budget {
             if self.state != VmState::Running {
                 return false;

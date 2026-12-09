@@ -49,7 +49,7 @@ impl Default for VmOptions {
             },
             trace_capacity: 4096,
             trace_filter: TraceFilter::all(TraceLevel::Info),
-            run_quantum: 1024,
+            run_quantum: 4096,
             telemetry_interval: None,
         }
     }
