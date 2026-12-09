@@ -19,6 +19,15 @@ pub struct Cli {
 pub enum Command {
     /// Lists all registered machine boards and their hardware constraints.
     ListMachines,
+    /// Creates a new zero-filled sparse raw disk image.
+    CreateDisk {
+        /// Output path for the new `.img` disk image (must not already exist).
+        #[arg(long)]
+        path: PathBuf,
+        /// Disk capacity in MiB (1 MiB = 1,048,576 bytes).
+        #[arg(long)]
+        size_mib: u64,
+    },
     /// Boots a virtual machine from a firmware ROM image.
     Run(Box<RunArgs>),
 }
@@ -44,6 +53,18 @@ pub struct RunArgs {
     /// Optional path to a persistent PRAM image file (created on exit if absent).
     #[arg(long)]
     pub pram: Option<PathBuf>,
+
+    /// Optional raw disk image attached to internal IDE 0 Master (`storage.ata-disk`).
+    #[arg(long)]
+    pub hda: Option<PathBuf>,
+
+    /// Optional raw disk image attached to internal IDE 0 Slave (`storage.ata-disk`).
+    #[arg(long)]
+    pub hdb: Option<PathBuf>,
+
+    /// Optional read-only CD-ROM image (`.iso` / `.toast` / raw `.dmg`) attached to IDE 1 Master.
+    #[arg(long)]
+    pub cdrom: Option<PathBuf>,
 
     /// Total system RAM in MiB, distributed across the board's DIMM slots.
     #[arg(long, default_value_t = 128)]
@@ -179,6 +200,12 @@ mod tests {
             "fw.rom",
             "--ram",
             "256",
+            "--hda",
+            "disk0.img",
+            "--hdb",
+            "disk1.img",
+            "--cdrom",
+            "macos9.iso",
             "--serial",
             "tcp:127.0.0.1:4444",
             "--gdb",
@@ -190,10 +217,30 @@ mod tests {
             Command::Run(args) => {
                 assert_eq!(args.machine, "apple.gossamer-rev-bc");
                 assert_eq!(args.ram, 256);
+                assert_eq!(args.hda, Some(PathBuf::from("disk0.img")));
+                assert_eq!(args.hdb, Some(PathBuf::from("disk1.img")));
+                assert_eq!(args.cdrom, Some(PathBuf::from("macos9.iso")));
                 assert!(args.wait_gdb);
                 assert_eq!(args.gdb, Some("127.0.0.1:1234".parse().unwrap()));
             }
-            Command::ListMachines => panic!("expected run subcommand"),
+            _ => panic!("expected run subcommand"),
+        }
+
+        let mk = Cli::try_parse_from([
+            "rustyppc-cli",
+            "create-disk",
+            "--path",
+            "new.img",
+            "--size-mib",
+            "2048",
+        ])
+        .unwrap();
+        match mk.command {
+            Command::CreateDisk { path, size_mib } => {
+                assert_eq!(path, PathBuf::from("new.img"));
+                assert_eq!(size_mib, 2048);
+            }
+            _ => panic!("expected create-disk subcommand"),
         }
     }
 

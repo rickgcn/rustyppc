@@ -18,12 +18,14 @@ use std::time::Duration;
 use clap::Parser;
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
 use rustyppc_machine::boards::register_default_boards;
-use rustyppc_machine::catalog::device::DeviceCatalog;
+use rustyppc_machine::catalog::device::{DeviceCatalog, ParamValue};
 use rustyppc_machine::catalog::register_default_devices;
+use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
-use rustyppc_machine::spec::MachineSpec;
+use rustyppc_machine::spec::{MachineSpec, SlotAttachment};
 use rustyppc_vmm::manager::Vmm;
 use rustyppc_vmm::protocol::{IdlePolicy, VmOptions, VmmEvent};
+use rustyppc_vmm::storage::create_raw_disk_image;
 
 use crate::args::{Cli, Command, RunArgs, SerialSpec, split_dimms_for_ram};
 use crate::gdb_tcp::GdbTcpServer;
@@ -68,6 +70,18 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::CreateDisk { path, size_mib } => {
+            let size_bytes = size_mib
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| format!("disk size {size_mib} MiB overflows u64"))?;
+            create_raw_disk_image(&path, size_bytes)
+                .map_err(|e| format!("failed to create disk image '{}': {e}", path.display()))?;
+            println!(
+                "Created raw disk image '{}' ({size_mib} MiB)",
+                path.display()
+            );
+            Ok(())
+        }
         Command::Run(args) => run_vm(&mut vmm, *args),
     }
 }
@@ -97,6 +111,25 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
     let mut spec = MachineSpec::new(desc.id.0, cpu_model);
     spec.dimm_mib = dimm_mib;
     spec.rom_size_bytes = Some(rom_len);
+    if let Some(path) = &args.hda {
+        spec.slots.push(
+            SlotAttachment::new("ide0-master", ATA_DISK_ID.0)
+                .with_param("image", ParamValue::String(path.display().to_string())),
+        );
+    }
+    if let Some(path) = &args.hdb {
+        spec.slots.push(
+            SlotAttachment::new("ide0-slave", ATA_DISK_ID.0)
+                .with_param("image", ParamValue::String(path.display().to_string())),
+        );
+    }
+    if let Some(path) = &args.cdrom {
+        spec.slots.push(
+            SlotAttachment::new("ide1-master", ATAPI_CDROM_ID.0)
+                .with_param("image", ParamValue::String(path.display().to_string()))
+                .with_param("read_only", ParamValue::Bool(true)),
+        );
+    }
 
     let mut resources = BuildResources::with_rom(Arc::from(rom_bytes));
     if let Some(nvram_path) = &args.nvram
