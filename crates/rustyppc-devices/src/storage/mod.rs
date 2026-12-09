@@ -1,7 +1,9 @@
-//! Bus-agnostic block storage backend contract ([`BlockBackend`]) and in-memory store.
+//! Bus-agnostic block storage backend contract ([`BlockBackend`]) and ATA/ATAPI storage devices.
 //!
 //! Shared by ATA/ATAPI, future SCSI, and floppy controllers without coupling hardware models
 //! to host filesystem I/O or container formats.
+
+pub mod ata;
 
 use std::fmt;
 
