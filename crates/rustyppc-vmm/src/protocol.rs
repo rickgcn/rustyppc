@@ -87,6 +87,11 @@ pub enum VmmEvent {
     PowerOff {
         vm_id: VmId,
     },
+    /// Asynchronous GDB RSP bytes (such as stop replies after `continue`) to forward to the client.
+    GdbOutput {
+        vm_id: VmId,
+        bytes: Vec<u8>,
+    },
     Faulted {
         vm_id: VmId,
         cpu: CpuId,

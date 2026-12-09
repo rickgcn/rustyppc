@@ -253,7 +253,13 @@ impl VmWorker {
             if let Ok(next) = self.state.on_fault() {
                 self.set_state(next);
             }
-            let _ = self.gdb.notify_stop(StopReason::Fault { cpu: out.cpu });
+            let gdb_reply = self.gdb.notify_stop(StopReason::Fault { cpu: out.cpu });
+            if !gdb_reply.is_empty() {
+                let _ = self.event_tx.send(VmmEvent::GdbOutput {
+                    vm_id: self.id,
+                    bytes: gdb_reply,
+                });
+            }
             let trace_dump = self.trace.dump_string();
             let _ = self.event_tx.send(VmmEvent::Faulted {
                 vm_id: self.id,
@@ -461,7 +467,13 @@ impl VmWorker {
                 if let Ok(paused) = self.state.on_pause() {
                     self.set_state(paused);
                 }
-                let _ = self.gdb.notify_stop(StopReason::Trap { cpu });
+                let gdb_reply = self.gdb.notify_stop(StopReason::Trap { cpu });
+                if !gdb_reply.is_empty() {
+                    let _ = self.event_tx.send(VmmEvent::GdbOutput {
+                        vm_id: self.id,
+                        bytes: gdb_reply,
+                    });
+                }
                 let _ = self.event_tx.send(VmmEvent::BreakpointHit {
                     vm_id: self.id,
                     cpu,
