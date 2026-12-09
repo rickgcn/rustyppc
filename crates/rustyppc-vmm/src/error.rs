@@ -7,6 +7,7 @@ use rustyppc_core::snapshot::SnapshotError;
 use rustyppc_machine::machine::BuildError;
 
 use crate::state::VmState;
+use crate::storage::StorageError;
 
 /// Structured error returned by VMM lifecycle, catalog, snapshot, and worker operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub enum VmmError {
     RootIdMismatch { expected: String, found: String },
     /// Referenced VM instance ID does not exist in this `Vmm` manager.
     VmNotFound(u64),
+    /// Host storage image open, lock, creation, or runtime media hot-swap failed.
+    Storage(String),
     /// Target VM worker thread has already exited.
     WorkerDisconnected,
 }
@@ -58,6 +61,7 @@ impl fmt::Display for VmmError {
                 "snapshot root id mismatch: target is '{expected}', snapshot is '{found}'"
             ),
             Self::VmNotFound(id) => write!(f, "VM instance {id} not found"),
+            Self::Storage(reason) => write!(f, "storage error: {reason}"),
             Self::WorkerDisconnected => f.write_str("VM worker thread disconnected"),
         }
     }
@@ -74,5 +78,11 @@ impl From<BuildError> for VmmError {
 impl From<SnapshotError> for VmmError {
     fn from(value: SnapshotError) -> Self {
         Self::Snapshot(value)
+    }
+}
+
+impl From<StorageError> for VmmError {
+    fn from(value: StorageError) -> Self {
+        Self::Storage(value.to_string())
     }
 }

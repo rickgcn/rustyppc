@@ -528,7 +528,8 @@ impl VmRuntime {
     pub fn new(wake: Arc<dyn WakeSink>) -> Self {
         let mut factory = MachineFactory::new();
         register_default_boards(&mut factory);
-        let devices = DeviceCatalog::new();
+        let mut devices = DeviceCatalog::new();
+        rustyppc_machine::catalog::register_default_devices(&mut devices);
         let vmm = Vmm::new(factory, devices);
         Self {
             vmm,
@@ -991,6 +992,10 @@ impl VmRuntime {
                         if let Some(gdb) = &mut vm.gdb {
                             gdb.send_async(&bytes);
                         }
+                    }
+                    VmmEvent::MediaEjected { slot_id, .. } => {
+                        summary.status_message =
+                            Some(format!("Guest ejected media in '{slot_id}'."));
                     }
                 }
             }

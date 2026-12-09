@@ -19,6 +19,7 @@ use clap::Parser;
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
 use rustyppc_machine::boards::register_default_boards;
 use rustyppc_machine::catalog::device::DeviceCatalog;
+use rustyppc_machine::catalog::register_default_devices;
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
 use rustyppc_machine::spec::MachineSpec;
 use rustyppc_vmm::manager::Vmm;
@@ -42,7 +43,8 @@ fn main() -> ExitCode {
 fn create_vmm() -> Vmm {
     let mut factory = MachineFactory::new();
     register_default_boards(&mut factory);
-    let devices = DeviceCatalog::new();
+    let mut devices = DeviceCatalog::new();
+    register_default_devices(&mut devices);
     Vmm::new(factory, devices)
 }
 
@@ -182,6 +184,9 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
                 }) => {
                     eprintln!("[vmm] FAULT: {reason}\n{trace_dump}");
                     break Err(reason);
+                }
+                Ok(VmmEvent::MediaEjected { slot_id, .. }) => {
+                    eprintln!("[vmm] guest ejected media from slot '{slot_id}'");
                 }
                 Ok(VmmEvent::StateChanged { .. } | VmmEvent::Telemetry { .. }) => {}
                 Err(RecvTimeoutError::Timeout) => {}

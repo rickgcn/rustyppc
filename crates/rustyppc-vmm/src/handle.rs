@@ -1,5 +1,6 @@
 //! Thread-safe handle for controlling a single running or paused VM instance.
 
+use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
@@ -7,6 +8,8 @@ use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
 use rustyppc_debug::trace::{TraceChannel, TraceFilter};
 use rustyppc_devices::input::HostInputEvent;
+use rustyppc_devices::storage::BlockBackend;
+use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
 use rustyppc_machine::catalog::machine::MachineId;
 use rustyppc_machine::machine::StepOutcome;
 
@@ -14,6 +17,7 @@ use crate::display::{DisplayChannel, DisplayViewport};
 use crate::error::VmmError;
 use crate::protocol::{GdbFeedOutput, VmId, VmTelemetry};
 use crate::snapshot::SnapshotBlob;
+use crate::storage::RawFileBackend;
 use crate::worker::WorkerCommand;
 
 /// Control handle for one VM worker thread.
@@ -156,6 +160,36 @@ impl VmHandle {
     /// Exports the machine's current PRAM contents, if the board provides battery-backed PRAM.
     pub fn export_pram(&self) -> Result<Option<Vec<u8>>, VmmError> {
         self.call_plain(WorkerCommand::ExportPram)
+    }
+
+    /// Inserts a removable [`BlockBackend`] into the named storage slot at a safe instruction boundary.
+    pub fn insert_media(
+        &self,
+        slot_id: impl Into<String>,
+        backend: Box<dyn BlockBackend>,
+    ) -> Result<(), VmmError> {
+        let slot_id = slot_id.into();
+        self.call_result(|reply| WorkerCommand::InsertMedia {
+            slot_id,
+            backend,
+            reply,
+        })
+    }
+
+    /// Opens a read-only host optical disc image (`2048`-byte sectors) and inserts it into `slot_id`.
+    pub fn insert_media_image(
+        &self,
+        slot_id: impl Into<String>,
+        path: impl AsRef<Path>,
+    ) -> Result<(), VmmError> {
+        let backend = RawFileBackend::open(path, ATAPI_SECTOR_SIZE as u32, true)?;
+        self.insert_media(slot_id, Box::new(backend))
+    }
+
+    /// Ejects removable media from the named storage slot at a safe instruction boundary.
+    pub fn eject_media(&self, slot_id: impl Into<String>) -> Result<(), VmmError> {
+        let slot_id = slot_id.into();
+        self.call_result(|reply| WorkerCommand::EjectMedia { slot_id, reply })
     }
 
     /// Stops and joins the underlying VM worker thread idempotently.

@@ -614,3 +614,179 @@ fn periodic_telemetry_reports_live_rates_and_zeroes_when_paused() {
 
     vmm.destroy_vm(vm_id).unwrap();
 }
+
+#[test]
+fn gossamer_storage_locks_hotswap_and_guest_eject_event() {
+    use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
+    use rustyppc_machine::boards::gossamer::{GOSSAMER_ID, GOSSAMER_ROM_SIZE};
+    use rustyppc_machine::boards::register_default_boards;
+    use rustyppc_machine::catalog::device::ParamValue;
+    use rustyppc_machine::catalog::register_default_devices;
+    use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+    use rustyppc_machine::spec::SlotAttachment;
+    use rustyppc_vmm::storage::create_raw_disk_image;
+
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let hdd_path = tmp_dir.join(format!("rustyppc_vmm_test_hdd_{pid}.img"));
+    let iso_path = tmp_dir.join(format!("rustyppc_vmm_test_cd_{pid}.iso"));
+    let _ = std::fs::remove_file(&hdd_path);
+    let _ = std::fs::remove_file(&iso_path);
+
+    create_raw_disk_image(&hdd_path, 32 * 512).unwrap();
+    create_raw_disk_image(&iso_path, 4 * ATAPI_SECTOR_SIZE as u64).unwrap();
+
+    // Assemble a 4 MiB Gossamer ROM whose reset vector (0xFFF0_0100) maps Heathrow BAR0 = 0xF300_0000
+    // and issues an ATAPI PACKET START STOP UNIT (LoEj=1, Start=0) eject command on IDE1 Master.
+    fn addi(rt: u32, ra: u32, imm: i16) -> u32 {
+        (14 << 26) | (rt << 21) | (ra << 16) | (imm as u16 as u32)
+    }
+    fn addis(rt: u32, ra: u32, imm: i16) -> u32 {
+        (15 << 26) | (rt << 21) | (ra << 16) | (imm as u16 as u32)
+    }
+    fn ori(ra: u32, rs: u32, imm: u16) -> u32 {
+        (24 << 26) | (rs << 21) | (ra << 16) | u32::from(imm)
+    }
+    fn stw(rs: u32, ra: u32, d: i16) -> u32 {
+        (36 << 26) | (rs << 21) | (ra << 16) | (d as u16 as u32)
+    }
+    fn stb(rs: u32, ra: u32, d: i16) -> u32 {
+        (38 << 26) | (rs << 21) | (ra << 16) | (d as u16 as u32)
+    }
+    fn sth(rs: u32, ra: u32, d: i16) -> u32 {
+        (44 << 26) | (rs << 21) | (ra << 16) | (d as u16 as u32)
+    }
+
+    let insns = [
+        // r3 = 0xFEC0_0000 (Grackle CONFIG_ADDR), r4 = 0xFEE0_0000 (CONFIG_DATA)
+        addis(3, 0, -320),
+        addis(4, 0, -288),
+        // Heathrow (00:10.0) BAR0 (0x10): LE 0x8000_8010 -> BE 0x1080_0080
+        addis(5, 0, 0x1080),
+        ori(5, 5, 0x0080),
+        stw(5, 3, 0),
+        // Write BAR0 = 0xF300_0000 (LE -> BE 0x0000_00F3)
+        addi(5, 0, 0x00F3),
+        stw(5, 4, 0),
+        // Heathrow CMD (0x04): LE 0x8000_8004 -> BE 0x0480_0080
+        addis(5, 0, 0x0480),
+        ori(5, 5, 0x0080),
+        stw(5, 3, 0),
+        // Enable MEM + BUS_MASTER (LE 0x0006 -> BE 0x0600_0000)
+        addis(5, 0, 0x0600),
+        stw(5, 4, 0),
+        // r6 = 0xF302_1000 (Heathrow IDE1 base)
+        addis(6, 0, -3326),
+        ori(6, 6, 0x1000),
+        // First PACKET: TEST UNIT READY (clears UNIT ATTENTION raised by host insert_media_image)
+        addi(5, 0, 0x00),
+        stb(5, 6, 0x010),
+        stb(5, 6, 0x060),
+        addi(5, 0, 0x00FE),
+        stb(5, 6, 0x040),
+        addi(5, 0, 0x00FF),
+        stb(5, 6, 0x050),
+        addi(5, 0, 0x00A0),
+        stb(5, 6, 0x070),
+        addi(5, 0, 0x0000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        // Second PACKET: START STOP UNIT (LoEj=1, Start=0) ejects the disc
+        addi(5, 0, 0x00A0),
+        stb(5, 6, 0x070),
+        // Write 12-byte START STOP UNIT CDB: [0x1B, 0, 0, 0, 0x02, 0, 0, 0, 0, 0, 0, 0]
+        addi(5, 0, 0x1B00),
+        sth(5, 6, 0x000),
+        addi(5, 0, 0x0000),
+        sth(5, 6, 0x000),
+        addi(5, 0, 0x0200),
+        sth(5, 6, 0x000),
+        addi(5, 0, 0x0000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        sth(5, 6, 0x000),
+        // Spin forever once eject completes.
+        0x4800_0000,
+    ];
+    let mut rom_vec = vec![0u8; GOSSAMER_ROM_SIZE];
+    let reset_off = 0x30_0100usize;
+    for (i, &w) in insns.iter().enumerate() {
+        let pos = reset_off + i * 4;
+        rom_vec[pos..pos + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let rom = Arc::<[u8]>::from(rom_vec);
+
+    let mut factory = MachineFactory::new();
+    register_default_boards(&mut factory);
+    let mut devices = DeviceCatalog::new();
+    register_default_devices(&mut devices);
+    let mut vmm = Vmm::new(factory, devices);
+
+    let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+    spec.dimm_mib = vec![64, 0, 0];
+    spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+    spec.slots = vec![
+        SlotAttachment::new("ide0-master", ATA_DISK_ID.0)
+            .with_param("image", ParamValue::String(hdd_path.display().to_string())),
+        SlotAttachment::new("ide1-master", ATAPI_CDROM_ID.0)
+            .with_param("image", ParamValue::String(iso_path.display().to_string())),
+    ];
+
+    let (vm1, events1) = vmm
+        .create_vm(
+            &spec,
+            BuildResources::with_rom(Arc::clone(&rom)),
+            fast_options(),
+        )
+        .unwrap();
+
+    // A second VM attempting to mount the same writable HDD must fail with a lock error.
+    let dup_err = vmm
+        .create_vm(
+            &spec,
+            BuildResources::with_rom(Arc::clone(&rom)),
+            fast_options(),
+        )
+        .unwrap_err();
+    assert!(matches!(dup_err, VmmError::Storage(_)));
+
+    // A second VM sharing only the read-only CD-ROM ISO succeeds cleanly.
+    let mut cd_only_spec = spec.clone();
+    cd_only_spec.slots.retain(|s| s.slot_id == "ide1-master");
+    let (vm2, _events2) = vmm
+        .create_vm(
+            &cd_only_spec,
+            BuildResources::with_rom(Arc::clone(&rom)),
+            fast_options(),
+        )
+        .unwrap();
+    vmm.destroy_vm(vm2).unwrap();
+
+    // Runtime hot-swap API rejects fixed ATA disks and succeeds on ATAPI CD-ROM slots.
+    let h1 = vmm.vm(vm1).unwrap();
+    assert!(matches!(
+        h1.eject_media("ide0-master"),
+        Err(VmmError::Storage(_))
+    ));
+    h1.eject_media("ide1-master").unwrap();
+    h1.insert_media_image("ide1-master", &iso_path).unwrap();
+
+    // Running the synthetic Gossamer ROM executes ATAPI START STOP UNIT and emits MediaEjected!
+    h1.start().unwrap();
+    let ejected = wait_for_event(&events1, |e| matches!(e, VmmEvent::MediaEjected { .. }));
+    assert_eq!(
+        ejected,
+        VmmEvent::MediaEjected {
+            vm_id: vm1,
+            slot_id: "ide1-master".to_string(),
+        }
+    );
+
+    vmm.destroy_vm(vm1).unwrap();
+    let _ = std::fs::remove_file(&hdd_path);
+    let _ = std::fs::remove_file(&iso_path);
+}

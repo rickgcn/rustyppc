@@ -73,6 +73,8 @@ pub struct VmTelemetry {
     pub speed_percent: u32,
     /// Execution throughput in MIPS scaled by 10 (for example `185` represents `18.5 MIPS`).
     pub mips_x10: u32,
+    /// Cumulative completed storage I/O operations across attached block controllers.
+    pub storage_io_ops: u64,
 }
 
 /// Result returned by [`crate::handle::VmHandle::gdb_feed`].
@@ -109,6 +111,11 @@ pub enum VmmEvent {
     Telemetry {
         vm_id: VmId,
         telemetry: VmTelemetry,
+    },
+    /// Guest software ejected removable media from a storage slot (such as an ATAPI CD-ROM).
+    MediaEjected {
+        vm_id: VmId,
+        slot_id: String,
     },
     Faulted {
         vm_id: VmId,

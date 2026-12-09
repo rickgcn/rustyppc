@@ -15,6 +15,7 @@ use rustyppc_debug::gdb::{
 };
 use rustyppc_debug::trace::{TraceChannel, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 use rustyppc_devices::input::HostInputEvent;
+use rustyppc_devices::storage::BlockBackend;
 use rustyppc_machine::machine::{BatchOutcome, Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
 
@@ -57,6 +58,15 @@ pub(crate) enum WorkerCommand {
     Input(HostInputEvent),
     ExportNvram(SyncSender<Option<Vec<u8>>>),
     ExportPram(SyncSender<Option<Vec<u8>>>),
+    InsertMedia {
+        slot_id: String,
+        backend: Box<dyn BlockBackend>,
+        reply: SyncSender<Result<(), VmmError>>,
+    },
+    EjectMedia {
+        slot_id: String,
+        reply: SyncSender<Result<(), VmmError>>,
+    },
     Shutdown(SyncSender<()>),
 }
 
@@ -292,6 +302,7 @@ impl VmWorker {
             guest_fps_x10: self.guest_fps_x10,
             speed_percent: self.speed_percent,
             mips_x10: self.mips_x10,
+            storage_io_ops: self.machine.storage_io_ops(),
         }
     }
 
@@ -390,6 +401,19 @@ impl VmWorker {
                 cpu,
                 reason,
                 trace_dump,
+            });
+        }
+        for slot_id in self.machine.take_guest_ejected_slots() {
+            self.trace.record_text(
+                self.machine.now(),
+                None,
+                TraceSubsystem::STORAGE,
+                TraceLevel::Info,
+                format!("guest ejected media from slot '{slot_id}'"),
+            );
+            let _ = self.event_tx.send(VmmEvent::MediaEjected {
+                vm_id: self.id,
+                slot_id,
             });
         }
     }
@@ -520,6 +544,24 @@ impl VmWorker {
             }
             WorkerCommand::ExportPram(reply) => {
                 let _ = reply.send(self.machine.export_pram());
+            }
+            WorkerCommand::InsertMedia {
+                slot_id,
+                backend,
+                reply,
+            } => {
+                let res = self
+                    .machine
+                    .insert_media(&slot_id, backend)
+                    .map_err(VmmError::Storage);
+                let _ = reply.send(res);
+            }
+            WorkerCommand::EjectMedia { slot_id, reply } => {
+                let res = self
+                    .machine
+                    .eject_media(&slot_id)
+                    .map_err(VmmError::Storage);
+                let _ = reply.send(res);
             }
             WorkerCommand::Shutdown(reply) => {
                 let _ = reply.send(());

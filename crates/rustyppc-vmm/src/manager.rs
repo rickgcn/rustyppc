@@ -8,16 +8,21 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use rustyppc_debug::trace::{TraceChannel, TraceSink};
+use rustyppc_devices::storage::ata::ATA_SECTOR_SIZE;
+use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
 use rustyppc_devices::video::DisplaySink;
-use rustyppc_machine::catalog::device::DeviceCatalog;
+use rustyppc_machine::catalog::device::{DeviceCatalog, ParamValue};
 use rustyppc_machine::catalog::machine::MachineCatalog;
-use rustyppc_machine::machine::{BuildResources, MachineFactory};
+use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+use rustyppc_machine::machine::{BuildError, BuildResources, MachineFactory};
 use rustyppc_machine::spec::MachineSpec;
+use rustyppc_machine::validate::validate_spec;
 
 use crate::display::DisplayChannel;
 use crate::error::VmmError;
 use crate::handle::VmHandle;
 use crate::protocol::{VmId, VmOptions, VmmEvent};
+use crate::storage::RawFileBackend;
 use crate::worker::spawn_worker;
 
 /// Board-agnostic Hypervisor manager coordinating multiple isolated VM instances.
@@ -69,6 +74,36 @@ impl Vmm {
         mut resources: BuildResources,
         options: VmOptions,
     ) -> Result<(VmId, Receiver<VmmEvent>), VmmError> {
+        validate_spec(spec, self.factory.catalog(), &self.devices)
+            .map_err(BuildError::Validation)?;
+
+        for attach in &spec.slots {
+            if resources.block_backends.contains_key(&attach.slot_id) {
+                continue;
+            }
+            let (sector_size, default_ro) = if attach.device_id == ATA_DISK_ID.0 {
+                (ATA_SECTOR_SIZE as u32, false)
+            } else if attach.device_id == ATAPI_CDROM_ID.0 {
+                (ATAPI_SECTOR_SIZE as u32, true)
+            } else {
+                continue;
+            };
+            let Some(ParamValue::String(image_path)) = attach.params.get("image") else {
+                continue;
+            };
+            if image_path.is_empty() {
+                continue;
+            }
+            let read_only = match attach.params.get("read_only") {
+                Some(ParamValue::Bool(flag)) => *flag,
+                _ => default_ro,
+            };
+            let backend = RawFileBackend::open(image_path, sector_size, read_only)?;
+            resources
+                .block_backends
+                .insert(attach.slot_id.clone(), Box::new(backend));
+        }
+
         let display = if resources.display.is_none() {
             let channel = DisplayChannel::new();
             let sink: Arc<dyn DisplaySink> = Arc::new(channel.clone());
