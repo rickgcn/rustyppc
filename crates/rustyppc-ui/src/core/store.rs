@@ -9,8 +9,9 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustyppc_machine::catalog::device::ParamValue;
+use rustyppc_machine::catalog::device::{BusKind, ParamValue};
 use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
+use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
 use serde::{Deserialize, Serialize};
 
@@ -326,6 +327,43 @@ impl Default for VmProfile {
 impl VmProfile {
     /// Builds a [`MachineSpec`] suitable for `rustyppc-machine` static validation and VM assembly.
     pub fn to_machine_spec(&self, rom_size_bytes: Option<usize>) -> MachineSpec {
+        self.to_machine_spec_in_dir(rom_size_bytes, None)
+    }
+
+    /// Builds a [`MachineSpec`] resolving relative storage paths against `vm_dir` when provided.
+    ///
+    /// Empty-image `storage.ata-disk` entries are omitted so newly created VMs can boot firmware
+    /// before a disk image is attached; `storage.atapi-cdrom` drives are always included so
+    /// runtime hot-swap works on an initially empty tray.
+    pub fn to_machine_spec_in_dir(
+        &self,
+        rom_size_bytes: Option<usize>,
+        vm_dir: Option<&Path>,
+    ) -> MachineSpec {
+        let mut slots = Vec::with_capacity(self.hardware.slots.len());
+        for stored in &self.hardware.slots {
+            let mut att = stored.to_slot_attachment();
+            let raw_img = match att.params.get("image") {
+                Some(ParamValue::String(s)) => s.trim().to_owned(),
+                _ => String::new(),
+            };
+            if att.device_id == ATA_DISK_ID.0 && raw_img.is_empty() {
+                continue;
+            }
+            if !raw_img.is_empty() {
+                let resolved = match vm_dir {
+                    Some(dir) => resolve_profile_path(&raw_img, dir)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or(raw_img),
+                    None => raw_img,
+                };
+                att.params
+                    .insert("image".to_owned(), ParamValue::String(resolved));
+            } else {
+                att.params.remove("image");
+            }
+            slots.push(att);
+        }
         MachineSpec {
             schema_version: CURRENT_SCHEMA_VERSION,
             machine_id: self.hardware.machine_id.clone(),
@@ -333,27 +371,130 @@ impl VmProfile {
             cpu_count: self.hardware.cpu_count,
             dimm_mib: self.hardware.dimm_mib.clone(),
             rom_size_bytes,
-            slots: self
-                .hardware
-                .slots
-                .iter()
-                .map(StoredSlotAttachment::to_slot_attachment)
-                .collect(),
+            slots,
         }
     }
 
     /// Resolves `firmware.rom_path` relative to `vm_dir` when it is a relative path.
     pub fn resolved_rom_path(&self, vm_dir: &Path) -> Option<PathBuf> {
-        let trimmed = self.firmware.rom_path.trim();
-        if trimmed.is_empty() {
-            return None;
+        resolve_profile_path(&self.firmware.rom_path, vm_dir)
+    }
+
+    /// Looks up the stored slot attachment for `slot_id`.
+    pub fn slot_attachment(&self, slot_id: &str) -> Option<&StoredSlotAttachment> {
+        self.hardware.slots.iter().find(|s| s.slot_id == slot_id)
+    }
+
+    /// Returns the raw configured `image` path string for `slot_id` (empty if unset).
+    pub fn storage_image_raw(&self, slot_id: &str) -> &str {
+        self.slot_attachment(slot_id)
+            .and_then(|s| match s.params.get("image") {
+                Some(StoredParamValue::Text(p)) => Some(p.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+    }
+
+    /// Resolves the configured `image` path for `slot_id` against `vm_dir`.
+    pub fn resolved_slot_image(&self, slot_id: &str, vm_dir: &Path) -> Option<PathBuf> {
+        resolve_profile_path(self.storage_image_raw(slot_id), vm_dir)
+    }
+
+    /// Returns the configured `read_only` flag for `slot_id` (falling back to `default`).
+    pub fn storage_read_only(&self, slot_id: &str, default: bool) -> bool {
+        self.slot_attachment(slot_id)
+            .and_then(|s| match s.params.get("read_only") {
+                Some(StoredParamValue::Bool(b)) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(default)
+    }
+
+    /// Sets, updates, or clears (`device_id = None`) a storage slot attachment.
+    pub fn set_storage_slot(
+        &mut self,
+        slot_id: &str,
+        device_id: Option<&str>,
+        image: String,
+        read_only: bool,
+    ) {
+        self.hardware.slots.retain(|s| s.slot_id != slot_id);
+        if let Some(dev) = device_id {
+            let mut params = BTreeMap::new();
+            params.insert("image".to_owned(), StoredParamValue::Text(image));
+            params.insert("read_only".to_owned(), StoredParamValue::Bool(read_only));
+            self.hardware.slots.push(StoredSlotAttachment {
+                slot_id: slot_id.to_owned(),
+                device_id: dev.to_owned(),
+                params,
+            });
         }
-        let path = PathBuf::from(trimmed);
-        if path.is_relative() {
-            Some(vm_dir.join(path))
-        } else {
-            Some(path)
+    }
+
+    /// Updates only the `image` parameter of an existing storage slot attachment.
+    pub fn set_storage_image(&mut self, slot_id: &str, image: String) {
+        if let Some(slot) = self
+            .hardware
+            .slots
+            .iter_mut()
+            .find(|s| s.slot_id == slot_id)
+        {
+            slot.params
+                .insert("image".to_owned(), StoredParamValue::Text(image));
         }
+    }
+
+    /// Returns the first configured ATAPI CD-ROM slot ID on this VM, if any.
+    pub fn first_cdrom_slot(&self) -> Option<&str> {
+        self.hardware
+            .slots
+            .iter()
+            .find(|s| s.device_id == ATAPI_CDROM_ID.0)
+            .map(|s| s.slot_id.as_str())
+    }
+}
+
+/// Builds the default IDE storage layout for `desc` (`ide0-master` HDD + `ide1-master` CD-ROM).
+pub fn default_storage_slots(desc: &MachineDescriptor) -> Vec<StoredSlotAttachment> {
+    let mut out = Vec::new();
+    if let Some(slot) = desc.find_slot("ide0-master")
+        && slot.bus == BusKind::IDE
+    {
+        let mut params = BTreeMap::new();
+        params.insert("image".to_owned(), StoredParamValue::Text(String::new()));
+        params.insert("read_only".to_owned(), StoredParamValue::Bool(false));
+        out.push(StoredSlotAttachment {
+            slot_id: slot.id.to_owned(),
+            device_id: ATA_DISK_ID.0.to_owned(),
+            params,
+        });
+    }
+    if let Some(slot) = desc.find_slot("ide1-master")
+        && slot.bus == BusKind::IDE
+    {
+        let mut params = BTreeMap::new();
+        params.insert("image".to_owned(), StoredParamValue::Text(String::new()));
+        params.insert("read_only".to_owned(), StoredParamValue::Bool(true));
+        out.push(StoredSlotAttachment {
+            slot_id: slot.id.to_owned(),
+            device_id: ATAPI_CDROM_ID.0.to_owned(),
+            params,
+        });
+    }
+    out
+}
+
+/// Resolves a profile-stored path relative to `vm_dir` when it is non-empty and relative.
+pub fn resolve_profile_path(raw: &str, vm_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_relative() {
+        Some(vm_dir.join(path))
+    } else {
+        Some(path)
     }
 }
 

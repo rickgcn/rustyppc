@@ -479,6 +479,8 @@ pub struct LiveVm {
     boot_chord_release_after_frames: Option<u64>,
     adb_activity_until: Option<Instant>,
     serial_activity_until: Option<Instant>,
+    ide_activity_until: Option<Instant>,
+    last_storage_io_ops: u64,
     persisted: bool,
     pub trace_channel: TraceChannel,
     trace_wake_armed: Arc<AtomicBool>,
@@ -493,6 +495,10 @@ impl LiveVm {
 
     pub fn serial_led_active(&self, now: Instant) -> bool {
         self.serial_activity_until.is_some_and(|until| now < until)
+    }
+
+    pub fn ide_led_active(&self, now: Instant) -> bool {
+        self.ide_activity_until.is_some_and(|until| now < until)
     }
 
     pub fn refresh_serial_cache(&mut self) -> bool {
@@ -515,6 +521,8 @@ pub struct PollSummary {
     pub changed: bool,
     pub faulted_slug: Option<String>,
     pub status_message: Option<String>,
+    /// `(slug, slot_id)` pairs whose removable media was ejected by guest software.
+    pub ejected_media: Vec<(String, String)>,
 }
 
 /// Coordinates the shared [`Vmm`] control plane and all concurrently active [`LiveVm`] instances.
@@ -664,7 +672,7 @@ impl VmRuntime {
             }
         };
 
-        let spec = profile.to_machine_spec(rom_size);
+        let spec = profile.to_machine_spec_in_dir(rom_size, Some(&vm_dir));
         let options = VmOptions {
             idle_policy: if profile.debug.fast_idle {
                 IdlePolicy::InstantFastForward
@@ -733,6 +741,8 @@ impl VmRuntime {
                 boot_chord_release_after_frames: release_after,
                 adb_activity_until: None,
                 serial_activity_until: None,
+                ide_activity_until: None,
+                last_storage_io_ops: telemetry.storage_io_ops,
                 persisted: false,
                 trace_channel,
                 trace_wake_armed,
@@ -887,6 +897,39 @@ impl VmRuntime {
         Ok(())
     }
 
+    /// Inserts a read-only optical disc image into a running or paused VM's storage slot.
+    pub fn insert_media_image(
+        &mut self,
+        slug: &str,
+        slot_id: &str,
+        path: &Path,
+    ) -> Result<(), String> {
+        let vm = self
+            .live
+            .get(slug)
+            .ok_or_else(|| "VM is not active.".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle not found.".to_owned())?;
+        handle
+            .insert_media_image(slot_id, path)
+            .map_err(|e| format!("{e}"))
+    }
+
+    /// Ejects removable media from a running or paused VM's storage slot.
+    pub fn eject_media(&mut self, slug: &str, slot_id: &str) -> Result<(), String> {
+        let vm = self
+            .live
+            .get(slug)
+            .ok_or_else(|| "VM is not active.".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle not found.".to_owned())?;
+        handle.eject_media(slot_id).map_err(|e| format!("{e}"))
+    }
+
     /// Starts or stops the per-VM TCP GDB RSP listener.
     pub fn toggle_gdb(&mut self, slug: &str, port: u16) -> Result<bool, String> {
         let vm = self
@@ -965,6 +1008,10 @@ impl VmRuntime {
                         }
                     }
                     VmmEvent::Telemetry { telemetry, .. } => {
+                        if telemetry.storage_io_ops > vm.last_storage_io_ops {
+                            vm.last_storage_io_ops = telemetry.storage_io_ops;
+                            vm.ide_activity_until = Some(now + LED_PULSE_DURATION);
+                        }
                         vm.telemetry = telemetry;
                         if let Some(target) = vm.boot_chord_release_after_frames
                             && vm.telemetry.presented_frames >= target
@@ -994,6 +1041,7 @@ impl VmRuntime {
                         }
                     }
                     VmmEvent::MediaEjected { slot_id, .. } => {
+                        summary.ejected_media.push((slug.clone(), slot_id.clone()));
                         summary.status_message =
                             Some(format!("Guest ejected media in '{slot_id}'."));
                     }
