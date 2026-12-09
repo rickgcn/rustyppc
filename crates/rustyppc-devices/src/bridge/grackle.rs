@@ -6,6 +6,7 @@
 //! `PCI_MEM`, `PCI_LOW_MEM`, and `PCI_IO`) with 60x big-endian to PCI little-endian
 //! byte-invariant lane conversion.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustyppc_core::addr::AddrRange;
@@ -172,6 +173,7 @@ impl PciDevice for GrackleHostBridge {
 
 struct GrackleState {
     config_addr: u32,
+    last_tick_now: VirtTime,
     pci_bus: PciBus,
 }
 
@@ -185,8 +187,26 @@ impl GrackleState {
         debug_assert!(attached);
         Self {
             config_addr: 0,
+            last_tick_now: VirtTime::ZERO,
             pci_bus,
         }
+    }
+
+    fn sync_before_access(&mut self, clock_ns: &AtomicU64) -> VirtTime {
+        let now = VirtTime::from_nanos(clock_ns.load(Ordering::Relaxed));
+        if now > self.last_tick_now {
+            self.pci_bus.tick(now);
+            self.last_tick_now = now;
+        }
+        now
+    }
+
+    fn refresh_deadline(&self, now: VirtTime, next_deadline_ns: &AtomicU64) {
+        let deadline = self
+            .pci_bus
+            .next_deadline(now)
+            .map_or(u64::MAX, VirtTime::as_nanos);
+        next_deadline_ns.store(deadline, Ordering::Release);
     }
 
     fn host_read_u32(&self, offset: u8) -> u32 {
@@ -279,6 +299,9 @@ impl GrackleState {
 
     fn reset(&mut self, hard: bool) {
         self.config_addr = 0;
+        if hard {
+            self.last_tick_now = VirtTime::ZERO;
+        }
         self.pci_bus.reset(hard);
     }
 }
@@ -287,23 +310,50 @@ impl GrackleState {
 #[derive(Clone)]
 pub struct Grackle {
     state: Arc<Mutex<GrackleState>>,
+    clock_ns: Arc<AtomicU64>,
+    next_deadline_ns: Arc<AtomicU64>,
 }
 
 impl Grackle {
     pub fn new(revision_id: u8) -> Self {
         Self {
             state: Arc::new(Mutex::new(GrackleState::new(revision_id))),
+            clock_ns: Arc::new(AtomicU64::new(0)),
+            next_deadline_ns: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 
     /// Attaches a PCI device at `addr` (slot `00:00.0` is reserved for the host bridge itself).
     pub fn attach_device(&self, addr: PciAddress, device: Box<dyn PciDevice>) -> bool {
-        self.state.lock().unwrap().pci_bus.attach(addr, device)
+        let mut st = self.state.lock().unwrap();
+        let attached = st.pci_bus.attach(addr, device);
+        if attached {
+            let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+            st.refresh_deadline(now, &self.next_deadline_ns);
+        }
+        attached
     }
 
-    /// Advances all devices attached to Grackle's PCI bus up to virtual timestamp `now`.
+    /// Publishes the board's current virtual timestamp lock-free so lazy MMIO accesses observe
+    /// exact time without taking the bridge lock on every CPU instruction.
+    pub fn set_now(&self, now: VirtTime) {
+        self.clock_ns.store(now.as_nanos(), Ordering::Relaxed);
+    }
+
+    /// Lock-free check returning `true` when at least one attached PCI device has a deadline due
+    /// at or before `now`.
+    pub fn is_tick_due(&self, now: VirtTime) -> bool {
+        now.as_nanos() >= self.next_deadline_ns.load(Ordering::Acquire)
+    }
+
+    /// Advances all devices attached to Grackle's PCI bus up to virtual timestamp `now` and
+    /// refreshes the lock-free next-deadline cache.
     pub fn tick(&self, now: VirtTime) {
-        self.state.lock().unwrap().pci_bus.tick(now);
+        self.clock_ns.store(now.as_nanos(), Ordering::Relaxed);
+        let mut st = self.state.lock().unwrap();
+        st.pci_bus.tick(now);
+        st.last_tick_now = now;
+        st.refresh_deadline(now, &self.next_deadline_ns);
     }
 
     /// Returns the earliest event deadline across all devices on Grackle's PCI bus.
@@ -334,38 +384,23 @@ impl Grackle {
     ///
     /// Owns snapshot serialization and reset propagation for the entire Grackle bridge and PCI bus.
     pub fn config_addr_window(&self) -> GrackleWindow {
-        GrackleWindow {
-            state: Arc::clone(&self.state),
-            kind: WindowKind::ConfigAddr,
-        }
+        self.window(WindowKind::ConfigAddr)
     }
 
     pub fn config_data_window(&self) -> GrackleWindow {
-        GrackleWindow {
-            state: Arc::clone(&self.state),
-            kind: WindowKind::ConfigData,
-        }
+        self.window(WindowKind::ConfigData)
     }
 
     pub fn pci_mem_window(&self) -> GrackleWindow {
-        GrackleWindow {
-            state: Arc::clone(&self.state),
-            kind: WindowKind::PciMem,
-        }
+        self.window(WindowKind::PciMem)
     }
 
     pub fn pci_low_mem_window(&self) -> GrackleWindow {
-        GrackleWindow {
-            state: Arc::clone(&self.state),
-            kind: WindowKind::PciLowMem,
-        }
+        self.window(WindowKind::PciLowMem)
     }
 
     pub fn pci_io_window(&self) -> GrackleWindow {
-        GrackleWindow {
-            state: Arc::clone(&self.state),
-            kind: WindowKind::PciIo,
-        }
+        self.window(WindowKind::PciIo)
     }
 
     /// Low-priority fallback window for unpopulated RAM and reserved 60x address holes.
@@ -373,9 +408,15 @@ impl Grackle {
     /// Floats high (`0xFFFF_FFFF`) and ignores writes when `PICR1[TEA_EN]` is clear, or raises
     /// [`BusFault::TransferError`] when `PICR1[TEA_EN]` is set (`MPC106UM §3.2, §9`).
     pub fn unmapped_window(&self) -> GrackleWindow {
+        self.window(WindowKind::Unmapped)
+    }
+
+    fn window(&self, kind: WindowKind) -> GrackleWindow {
         GrackleWindow {
             state: Arc::clone(&self.state),
-            kind: WindowKind::Unmapped,
+            clock_ns: Arc::clone(&self.clock_ns),
+            next_deadline_ns: Arc::clone(&self.next_deadline_ns),
+            kind,
         }
     }
 }
@@ -393,6 +434,8 @@ enum WindowKind {
 /// Physical address-space window adapter for [`Grackle`].
 pub struct GrackleWindow {
     state: Arc<Mutex<GrackleState>>,
+    clock_ns: Arc<AtomicU64>,
+    next_deadline_ns: Arc<AtomicU64>,
     kind: WindowKind,
 }
 
@@ -432,7 +475,11 @@ impl Snapshotable for GrackleWindow {
         let mut st = self.state.lock().unwrap();
         st.config_addr = reader.read_u32()?;
         let bus_ver = reader.read_u32()?;
-        st.pci_bus.load_state(bus_ver, reader)
+        st.pci_bus.load_state(bus_ver, reader)?;
+        let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+        st.last_tick_now = now;
+        st.refresh_deadline(now, &self.next_deadline_ns);
+        Ok(())
     }
 }
 
@@ -464,16 +511,25 @@ impl MmioDevice for GrackleWindow {
                 Ok(endian::swap_for_size(u64::from(pci_val), size))
             }
             WindowKind::PciMem => {
+                let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = (PCI_MEM_BASE + offset) as u32;
-                st.read_pci_mem(pci_addr, size)
+                let res = st.read_pci_mem(pci_addr, size);
+                st.refresh_deadline(now, &self.next_deadline_ns);
+                res
             }
             WindowKind::PciLowMem => {
+                let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = offset as u32;
-                st.read_pci_mem(pci_addr, size)
+                let res = st.read_pci_mem(pci_addr, size);
+                st.refresh_deadline(now, &self.next_deadline_ns);
+                res
             }
             WindowKind::PciIo => {
+                let now = st.sync_before_access(&self.clock_ns);
                 let pci_io_addr = offset as u32;
-                st.read_pci_io(pci_io_addr, size)
+                let res = st.read_pci_io(pci_io_addr, size);
+                st.refresh_deadline(now, &self.next_deadline_ns);
+                res
             }
             WindowKind::Unmapped => st.master_abort_read(size),
         }
@@ -507,16 +563,25 @@ impl MmioDevice for GrackleWindow {
                 Ok(())
             }
             WindowKind::PciMem => {
+                let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = (PCI_MEM_BASE + offset) as u32;
-                st.write_pci_mem(pci_addr, size, value)
+                let res = st.write_pci_mem(pci_addr, size, value);
+                st.refresh_deadline(now, &self.next_deadline_ns);
+                res
             }
             WindowKind::PciLowMem => {
+                let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = offset as u32;
-                st.write_pci_mem(pci_addr, size, value)
+                let res = st.write_pci_mem(pci_addr, size, value);
+                st.refresh_deadline(now, &self.next_deadline_ns);
+                res
             }
             WindowKind::PciIo => {
+                let now = st.sync_before_access(&self.clock_ns);
                 let pci_io_addr = offset as u32;
-                st.write_pci_io(pci_io_addr, size, value)
+                let res = st.write_pci_io(pci_io_addr, size, value);
+                st.refresh_deadline(now, &self.next_deadline_ns);
+                res
             }
             WindowKind::Unmapped => st.master_abort_write(),
         }
@@ -524,7 +589,13 @@ impl MmioDevice for GrackleWindow {
 
     fn reset(&mut self, hard: bool) {
         if self.kind == WindowKind::ConfigAddr {
-            self.state.lock().unwrap().reset(hard);
+            let mut st = self.state.lock().unwrap();
+            if hard {
+                self.clock_ns.store(0, Ordering::Relaxed);
+            }
+            st.reset(hard);
+            let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+            st.refresh_deadline(now, &self.next_deadline_ns);
         }
     }
 }
