@@ -14,6 +14,7 @@ use rustyppc_core::time::VirtTime;
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::serial::SerialBackend;
+use rustyppc_devices::video::DisplaySink;
 
 use crate::catalog::device::DeviceCatalog;
 use crate::catalog::machine::{MachineCatalog, MachineDescriptor, MachineId};
@@ -42,6 +43,8 @@ pub struct BuildResources {
     pub initial_rtc_mac_secs: Option<u32>,
     /// Indexed host serial backends (`0` = primary port, `1` = secondary port).
     pub serial_ports: BTreeMap<usize, Box<dyn SerialBackend>>,
+    /// Optional host display consumer for the board's primary video controller.
+    pub display: Option<Arc<dyn DisplaySink>>,
 }
 
 impl BuildResources {
@@ -69,6 +72,11 @@ impl BuildResources {
 
     pub fn with_serial(mut self, port_index: usize, backend: Box<dyn SerialBackend>) -> Self {
         self.serial_ports.insert(port_index, backend);
+        self
+    }
+
+    pub fn with_display(mut self, display: Arc<dyn DisplaySink>) -> Self {
+        self.display = Some(display);
         self
     }
 }
