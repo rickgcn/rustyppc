@@ -43,6 +43,7 @@ pub mod line {
     pub const AUDIO: IrqId = IrqId(17);
     pub const VIA_CUDA: IrqId = IrqId(18);
     pub const SWIM3: IrqId = IrqId(19);
+    pub const ATI_VIDEO: IrqId = IrqId(22);
     pub const PCI_SLOT_A: IrqId = IrqId(23);
     pub const PCI_SLOT_B: IrqId = IrqId(24);
     pub const PCI_SLOT_C: IrqId = IrqId(25);

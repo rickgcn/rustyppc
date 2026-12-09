@@ -12,3 +12,4 @@ pub mod macio;
 pub mod pci;
 pub mod pmu;
 pub mod serial;
+pub mod video;

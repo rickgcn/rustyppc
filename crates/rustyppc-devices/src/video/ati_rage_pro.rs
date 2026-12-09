@@ -1,0 +1,1681 @@
+//! ATI 3D RAGE PRO (`Mach64 GT-C`, `0x1002:0x4750`) PCI display controller
+//! (`G3DEVNOTE §2–3`, `ATI RAGE PRO Programmer's Guide`, `RRG-G03300`).
+//!
+//! Exposes the standard three PCI Base Address Registers:
+//! - `BAR0` (16 MiB Memory32): Dual-endian linear aperture (`0..8 MiB` lower aperture +
+//!   `8..16 MiB` upper aperture, each controlled by `LOWER_APER_ENDIAN` / `UPPER_APER_ENDIAN` in
+//!   `MEM_CNTL`, with Block 1 and Block 0 MMIO registers mapped at `0x007F_F800..0x0080_0000`).
+//! - `BAR1` (256 B I/O): Block-decoded I/O register alias (`0x00..=0xFF` -> Block 0 dwords
+//!   `0x00..=0x3F`).
+//! - `BAR2` (4 KiB Memory32): Auxiliary MMIO register aperture (`0x000..0x3FF` Block 1,
+//!   `0x400..0x7FF` Block 0).
+//!
+//! `VBlank` deadlines are armed only while `CRTC_ENABLE` or `CRTC_VBLANK_INT_EN` is set, and are
+//! derived dynamically from the internal `PLL` pixel clock and `CRTC_H_TOTAL`/`CRTC_V_TOTAL`
+//! (clamped to `50..=100 Hz`, defaulting to `60 Hz` when unconfigured).
+//!
+//! # Unimplemented Hardware Scope
+//!
+//! - **Full 2D/3D Mach64 draw engine**: Only solid-color rectangle fill and screen-to-screen
+//!   `BitBLT` with scissor clipping and basic ROPs are executed on `DST_HEIGHT_WIDTH`; lines,
+//!   monochrome host expansion, trajectory polygons, and 3D texture/Z-buffer pipelines are not
+//!   emulated.
+//! - **Legacy VGA I/O & planar modes**: Non-extended VGA CRTC/Sequencer/Attribute registers and
+//!   planar memory modes are not implemented; Apple Open Firmware and Mac OS operate in linear
+//!   extended accelerator mode (`CRTC_EXT_DISP_EN = 1`).
+//! - **DDC1/DDC2B+ I2C EDID & multimedia overlay**: `I2C_CNTL_0/1` and video scaler/capture
+//!   Block 1 registers retain written values without emulating hardware overlay blending or an
+//!   attached EDID EEPROM.
+
+use std::sync::Arc;
+
+use rustyppc_core::bus::{BusFault, BusResult};
+use rustyppc_core::endian::AccessSize;
+use rustyppc_core::irq::{IrqId, IrqSink};
+use rustyppc_core::snapshot::{
+    SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
+};
+use rustyppc_core::time::VirtTime;
+
+use crate::pci::{BarKind, BarSpec, PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
+use crate::video::{DisplaySink, FrameBuffer, NullDisplay};
+
+/// Standard PCI slot for the onboard ATI 3D RAGE PRO on Gossamer (`00:12.0`).
+pub const ATI_RAGE_PRO_PCI_ADDR: PciAddress = PciAddress {
+    bus: 0,
+    device: 18,
+    function: 0,
+};
+
+/// ATI PCI Vendor ID (`0x1002`).
+pub const ATI_VENDOR_ID: u16 = 0x1002;
+/// ATI 3D RAGE PRO (PQFP, PCI) Device ID (`"GP"` = `0x4750`).
+pub const ATI_RAGE_PRO_DEVICE_ID: u16 = 0x4750;
+/// UMC `R3B/D/P-A4` ASIC revision ID (`RRG-G03300 Table 4-5`).
+pub const ATI_RAGE_PRO_REVISION_ID: u8 = 0x5C;
+
+/// `BAR0` dual-endian linear aperture size (16 MiB).
+pub const BAR0_APERTURE_SIZE: u32 = 0x0100_0000;
+/// `BAR1` block-decoded I/O register aperture size (256 B).
+pub const BAR1_IO_SIZE: u32 = 0x0000_0100;
+/// `BAR2` dedicated auxiliary MMIO register aperture size (4 KiB).
+pub const BAR2_MMIO_SIZE: u32 = 0x0000_1000;
+
+const LOWER_APERTURE_LIMIT: u64 = 0x0080_0000;
+const APERTURE_MMIO_OFFSET: u64 = 0x007F_F800;
+const BLOCK1_SIZE: u64 = 0x0400;
+
+const DEFAULT_XTAL_HZ: u64 = 29_498_928;
+const DEFAULT_FRAME_NS: u64 = 16_666_667; // 60 Hz
+const MIN_FRAME_NS: u64 = 10_000_000; // 100 Hz ceiling
+const MAX_FRAME_NS: u64 = 20_000_000; // 50 Hz floor
+
+// Block 0 DWORD register indices (`RRG-G03300 Chapter 3`).
+mod reg0 {
+    pub const CRTC_H_TOTAL_DISP: usize = 0x00;
+    pub const CRTC_H_SYNC_STRT_WID: usize = 0x01;
+    pub const CRTC_V_TOTAL_DISP: usize = 0x02;
+    pub const CRTC_V_SYNC_STRT_WID: usize = 0x03;
+    pub const CRTC_VLINE_CRNT_VLINE: usize = 0x04;
+    pub const CRTC_OFF_PITCH: usize = 0x05;
+    pub const CRTC_INT_CNTL: usize = 0x06;
+    pub const CRTC_GEN_CNTL: usize = 0x07;
+    pub const CUR_CLR0: usize = 0x18;
+    pub const CUR_CLR1: usize = 0x19;
+    pub const CUR_OFFSET: usize = 0x1A;
+    pub const CUR_HORZ_VERT_POSN: usize = 0x1B;
+    pub const CUR_HORZ_VERT_OFF: usize = 0x1C;
+    pub const CLOCK_CNTL: usize = 0x24;
+    pub const CONFIG_STAT1: usize = 0x25;
+    pub const MEM_CNTL: usize = 0x2C;
+    pub const DAC_REGS: usize = 0x30;
+    pub const DAC_CNTL: usize = 0x31;
+    pub const GEN_TEST_CNTL: usize = 0x34;
+    pub const CONFIG_CNTL: usize = 0x37;
+    pub const CONFIG_CHIP_ID: usize = 0x38;
+    pub const CONFIG_STAT0: usize = 0x39;
+    #[cfg(test)]
+    pub const SCRATCH_REG1: usize = 0x21;
+
+    // 2D GUI Draw Engine registers (`0_40h..=0_CEh`).
+    pub const DST_OFF_PITCH: usize = 0x40;
+    pub const DST_X: usize = 0x41;
+    pub const DST_Y: usize = 0x42;
+    pub const DST_Y_X: usize = 0x43;
+    pub const DST_WIDTH: usize = 0x44;
+    pub const DST_HEIGHT: usize = 0x45;
+    pub const DST_HEIGHT_WIDTH: usize = 0x46;
+    pub const DST_CNTL: usize = 0x4C;
+    pub const SRC_OFF_PITCH: usize = 0x60;
+    pub const SRC_X: usize = 0x61;
+    pub const SRC_Y: usize = 0x62;
+    pub const SRC_Y_X: usize = 0x63;
+    pub const SRC_WIDTH1: usize = 0x64;
+    pub const SRC_HEIGHT1: usize = 0x65;
+    pub const SRC_HEIGHT1_WIDTH1: usize = 0x66;
+    pub const SC_LEFT: usize = 0xA8;
+    pub const SC_RIGHT: usize = 0xA9;
+    pub const SC_LEFT_RIGHT: usize = 0xAA;
+    pub const SC_TOP: usize = 0xAB;
+    pub const SC_BOTTOM: usize = 0xAC;
+    pub const SC_TOP_BOTTOM: usize = 0xAD;
+    pub const DP_BKGD_CLR: usize = 0xB0;
+    pub const DP_FRGD_CLR: usize = 0xB1;
+    pub const DP_WRITE_MASK: usize = 0xB2;
+    pub const DP_PIX_WIDTH: usize = 0xB4;
+    pub const DP_MIX: usize = 0xB5;
+    pub const DP_SRC: usize = 0xB6;
+    pub const FIFO_STAT: usize = 0xC4;
+    pub const GUI_STAT: usize = 0xCE;
+}
+
+// Internal PLL register addresses accessed indirectly via `CLOCK_CNTL` (`RRG-G03300 §4.2.5`).
+mod pll {
+    pub const REF_DIV: usize = 2;
+    pub const GEN_CNTL: usize = 3;
+    pub const MCLK_FB_DIV: usize = 4;
+    pub const VCLK_CNTL: usize = 5;
+    pub const VCLK_POST_DIV: usize = 6;
+    pub const VCLK0_FB_DIV: usize = 7;
+    pub const VCLK1_FB_DIV: usize = 8;
+    pub const VCLK2_FB_DIV: usize = 9;
+    pub const VCLK3_FB_DIV: usize = 10;
+    pub const EXT_CNTL: usize = 11;
+    pub const DLL_CNTL: usize = 12;
+}
+
+// `CRTC_INT_CNTL` bits (`RRG-G03300 p.108`).
+const CRTC_VBLANK: u32 = 1 << 0;
+const CRTC_VBLANK_INT_EN: u32 = 1 << 1;
+const CRTC_VBLANK_INT: u32 = 1 << 2;
+const CRTC_VLINE_INT_EN: u32 = 1 << 3;
+const CRTC_VLINE_INT: u32 = 1 << 4;
+
+// `CRTC_GEN_CNTL` bits (`RRG-G03300 p.111`).
+const CRTC_DISPLAY_DIS: u32 = 1 << 6;
+#[cfg(test)]
+const CRTC_EXT_DISP_EN: u32 = 1 << 24;
+const CRTC_ENABLE: u32 = 1 << 25;
+
+// `DAC_CNTL` bits (`RRG-G03300 p.148`).
+const DAC_8BIT_EN: u32 = 1 << 8;
+const DAC_DIRECT: u32 = 1 << 10;
+const DAC_TYPE_24BIT_GAMMA: u32 = 1 << 16;
+
+// `GEN_TEST_CNTL` bits (`RRG-G03300 p.85`).
+const GEN_CUR_ENABLE: u32 = 1 << 7;
+
+/// Supported onboard + SO-DIMM SGRAM capacities for Gossamer ATI 3D RAGE PRO (`G3DEVNOTE §1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RageProVramSize {
+    Mib2 = 2,
+    Mib4 = 4,
+    Mib6 = 6,
+}
+
+impl RageProVramSize {
+    pub const fn bytes(self) -> usize {
+        (self as usize) * 1024 * 1024
+    }
+
+    /// Encodes `MEM_SIZE` bits `[3:0]` in `MEM_CNTL` (`RRG-G03300 p.80`).
+    pub const fn mem_cntl_code(self) -> u32 {
+        match self {
+            Self::Mib2 => 3,
+            Self::Mib4 => 7,
+            Self::Mib6 => 9,
+        }
+    }
+
+    pub const fn from_mib(mib: usize) -> Option<Self> {
+        match mib {
+            2 => Some(Self::Mib2),
+            4 => Some(Self::Mib4),
+            6 => Some(Self::Mib6),
+            _ => None,
+        }
+    }
+}
+
+/// Initialization parameters for constructing an [`AtiRagePro`] PCI device.
+pub struct AtiRageProConfig {
+    pub vram_size: RageProVramSize,
+    pub irq_sink: Option<Arc<dyn IrqSink>>,
+    pub irq_id: IrqId,
+    pub display: Arc<dyn DisplaySink>,
+    /// Reference crystal frequency (`XTALIN`) in Hz used for PLL pixel-clock computation.
+    pub xtal_hz: u64,
+}
+
+impl Default for AtiRageProConfig {
+    fn default() -> Self {
+        Self {
+            vram_size: RageProVramSize::Mib6,
+            irq_sink: None,
+            irq_id: IrqId(22),
+            display: Arc::new(NullDisplay),
+            xtal_hz: DEFAULT_XTAL_HZ,
+        }
+    }
+}
+
+/// ATI 3D RAGE PRO (`0x1002:0x4750`) PCI display controller.
+pub struct AtiRagePro {
+    config: PciConfigSpace,
+    vram_size: RageProVramSize,
+    vram: Vec<u8>,
+    regs0: [u32; 256],
+    regs1: [u32; 256],
+    pll_regs: [u8; 64],
+    palette: [[u8; 3]; 256],
+    dac_w_index: u8,
+    dac_w_comp: u8,
+    dac_r_index: u8,
+    dac_r_comp: u8,
+    dac_mask: u8,
+    xtal_hz: u64,
+    irq_sink: Option<Arc<dyn IrqSink>>,
+    irq_id: IrqId,
+    irq_asserted: bool,
+    display: Arc<dyn DisplaySink>,
+    frame: FrameBuffer,
+    dirty: bool,
+    now: VirtTime,
+    frame_start: VirtTime,
+    next_vblank: Option<VirtTime>,
+}
+
+impl AtiRagePro {
+    pub fn new(cfg: AtiRageProConfig) -> Self {
+        let header = PciHeaderInit {
+            vendor_id: ATI_VENDOR_ID,
+            device_id: ATI_RAGE_PRO_DEVICE_ID,
+            revision_id: ATI_RAGE_PRO_REVISION_ID,
+            prog_if: 0x00,
+            subclass: 0x00,
+            class_code: 0x03,
+            header_type: 0x00,
+            subsystem_vendor_id: ATI_VENDOR_ID,
+            subsystem_id: ATI_RAGE_PRO_DEVICE_ID,
+            interrupt_pin: 0x01,
+        };
+        let bars = [
+            BarSpec {
+                index: 0,
+                kind: BarKind::Memory32 {
+                    prefetchable: false,
+                },
+                size: BAR0_APERTURE_SIZE,
+            },
+            BarSpec {
+                index: 1,
+                kind: BarKind::Io,
+                size: BAR1_IO_SIZE,
+            },
+            BarSpec {
+                index: 2,
+                kind: BarKind::Memory32 {
+                    prefetchable: false,
+                },
+                size: BAR2_MMIO_SIZE,
+            },
+        ];
+        let config = PciConfigSpace::new(header, &bars, None);
+        let mut dev = Self {
+            config,
+            vram_size: cfg.vram_size,
+            vram: vec![0; cfg.vram_size.bytes()],
+            regs0: [0; 256],
+            regs1: [0; 256],
+            pll_regs: [0; 64],
+            palette: [[0; 3]; 256],
+            dac_w_index: 0,
+            dac_w_comp: 0,
+            dac_r_index: 0,
+            dac_r_comp: 0,
+            dac_mask: 0xFF,
+            xtal_hz: cfg.xtal_hz.max(1_000_000),
+            irq_sink: cfg.irq_sink,
+            irq_id: cfg.irq_id,
+            irq_asserted: false,
+            display: cfg.display,
+            frame: FrameBuffer::new(0, 0),
+            dirty: false,
+            now: VirtTime::ZERO,
+            frame_start: VirtTime::ZERO,
+            next_vblank: None,
+        };
+        dev.reset_registers();
+        dev
+    }
+
+    pub fn vram(&self) -> &[u8] {
+        &self.vram
+    }
+
+    /// Returns the currently active extended display dimensions `(width, height)`, or `None` if
+    /// `CRTC_ENABLE` is clear or dimensions are invalid.
+    pub fn active_resolution(&self) -> Option<(u32, u32)> {
+        let gen_cntl = self.regs0[reg0::CRTC_GEN_CNTL];
+        if (gen_cntl & CRTC_ENABLE) == 0 {
+            return None;
+        }
+        let h_disp = (((self.regs0[reg0::CRTC_H_TOTAL_DISP] >> 16) & 0x01FF) + 1) * 8;
+        let v_disp = ((self.regs0[reg0::CRTC_V_TOTAL_DISP] >> 16) & 0x07FF) + 1;
+        if !(64..=2048).contains(&h_disp) || !(64..=2048).contains(&v_disp) {
+            return None;
+        }
+        Some((h_disp, v_disp))
+    }
+
+    /// Computes the `VBlank` frame period in nanoseconds from the programmed `PLL` pixel clock and
+    /// `CRTC` totals (`RRG-G03300 §4.2.5`), clamped to `50..=100 Hz` with a `60 Hz` fallback.
+    pub fn frame_period_ns(&self) -> u64 {
+        let h_total_px = u64::from(((self.regs0[reg0::CRTC_H_TOTAL_DISP] & 0x01FF) + 1) * 8);
+        let v_total_lines = u64::from((self.regs0[reg0::CRTC_V_TOTAL_DISP] & 0x07FF) + 1);
+        if h_total_px < 128 || v_total_lines < 128 {
+            return DEFAULT_FRAME_NS;
+        }
+
+        // Only compute from VPLL when VCLK_SRC_SEL == 3 (PLLVCLK).
+        if (self.pll_regs[pll::VCLK_CNTL] & 0x03) != 0x03 {
+            return DEFAULT_FRAME_NS;
+        }
+        let clk_sel = (self.regs0[reg0::CLOCK_CNTL] & 0x03) as usize;
+        let ref_div = u64::from(self.pll_regs[pll::REF_DIV]);
+        let fb_div = u64::from(self.pll_regs[pll::VCLK0_FB_DIV + clk_sel]);
+        if ref_div == 0 || fb_div == 0 {
+            return DEFAULT_FRAME_NS;
+        }
+
+        let post_code = ((self.pll_regs[pll::VCLK_POST_DIV] >> (clk_sel * 2)) & 0x03) as usize;
+        let alt_post = (self.pll_regs[pll::EXT_CNTL] >> (4 + clk_sel)) & 0x01;
+        let post_div: u64 = if alt_post == 0 {
+            [1, 2, 4, 8][post_code]
+        } else {
+            [3, 6, 12, 1][post_code]
+        };
+
+        let numerator = u128::from(self.xtal_hz) * 2 * u128::from(fb_div);
+        let denom = u128::from(ref_div) * u128::from(post_div);
+        let vclk_hz = numerator / denom;
+        if vclk_hz == 0 {
+            return DEFAULT_FRAME_NS;
+        }
+
+        let frame_ns =
+            (u128::from(h_total_px) * u128::from(v_total_lines) * 1_000_000_000u128) / vclk_hz;
+        frame_ns.clamp(u128::from(MIN_FRAME_NS), u128::from(MAX_FRAME_NS)) as u64
+    }
+
+    fn reset_registers(&mut self) {
+        self.regs0.fill(0);
+        self.regs1.fill(0);
+        self.pll_regs.fill(0);
+        for (i, rgb) in self.palette.iter_mut().enumerate() {
+            let v = i as u8;
+            *rgb = [v, v, v];
+        }
+        self.dac_w_index = 0;
+        self.dac_w_comp = 0;
+        self.dac_r_index = 0;
+        self.dac_r_comp = 0;
+        self.dac_mask = 0xFF;
+
+        // Hardware power-on register defaults (`RRG-G03300 Chapter 4`).
+        self.regs0[reg0::CONFIG_CHIP_ID] =
+            (u32::from(ATI_RAGE_PRO_REVISION_ID) << 24) | u32::from(ATI_RAGE_PRO_DEVICE_ID);
+        self.regs0[reg0::CONFIG_CNTL] = 0x0000_0002; // 2x8 MiB linear aperture
+        self.regs0[reg0::CONFIG_STAT0] = 0x0000_0005; // SGRAM memory type (5)
+        self.regs0[reg0::CONFIG_STAT1] =
+            (u32::from(ATI_RAGE_PRO_DEVICE_ID) << 16) | u32::from(ATI_VENDOR_ID);
+        self.regs0[reg0::MEM_CNTL] = (1 << 28) | self.vram_size.mem_cntl_code();
+        self.regs0[reg0::DAC_CNTL] = DAC_TYPE_24BIT_GAMMA | DAC_8BIT_EN;
+        self.regs0[reg0::DP_WRITE_MASK] = 0xFFFF_FFFF;
+        self.regs0[reg0::DST_CNTL] = 0x0000_0003; // left-to-right, top-to-bottom
+        self.regs0[reg0::SC_RIGHT] = 0x1FFF;
+        self.regs0[reg0::SC_BOTTOM] = 0x3FFF;
+        self.regs0[reg0::SC_LEFT_RIGHT] = 0x1FFF_0000;
+        self.regs0[reg0::SC_TOP_BOTTOM] = 0x3FFF_0000;
+
+        // Standard PLL power-on defaults (`RRG-G03300 pp.128-132`).
+        self.pll_regs[pll::REF_DIV] = 0x2D;
+        self.pll_regs[pll::GEN_CNTL] = 0xCF;
+        self.pll_regs[pll::MCLK_FB_DIV] = 0xF6;
+        self.pll_regs[pll::VCLK_CNTL] = 0x04;
+        self.pll_regs[pll::VCLK_POST_DIV] = 0x00;
+        self.pll_regs[pll::VCLK0_FB_DIV] = 0xFD;
+        self.pll_regs[pll::VCLK1_FB_DIV] = 0x8E;
+        self.pll_regs[pll::VCLK2_FB_DIV] = 0x9E;
+        self.pll_regs[pll::VCLK3_FB_DIV] = 0x65;
+        self.pll_regs[pll::EXT_CNTL] = 0x05;
+        self.pll_regs[pll::DLL_CNTL] = 0x40;
+
+        self.dirty = false;
+        self.frame_start = self.now;
+        self.next_vblank = None;
+        self.update_irq_line();
+    }
+
+    fn vblank_timer_needed(&self) -> bool {
+        let crtc_en = (self.regs0[reg0::CRTC_GEN_CNTL] & CRTC_ENABLE) != 0;
+        let vbl_irq_en = (self.regs0[reg0::CRTC_INT_CNTL] & CRTC_VBLANK_INT_EN) != 0;
+        crtc_en || vbl_irq_en
+    }
+
+    fn sync_vblank_schedule(&mut self) {
+        if self.vblank_timer_needed() {
+            if self.next_vblank.is_none() {
+                self.frame_start = self.now;
+                self.next_vblank = Some(self.now.saturating_add(self.frame_period_ns()));
+            }
+        } else {
+            self.next_vblank = None;
+        }
+    }
+
+    fn update_irq_line(&mut self) {
+        let int_cntl = self.regs0[reg0::CRTC_INT_CNTL];
+        let vblank_active =
+            (int_cntl & CRTC_VBLANK_INT_EN) != 0 && (int_cntl & CRTC_VBLANK_INT) != 0;
+        let vline_active = (int_cntl & CRTC_VLINE_INT_EN) != 0 && (int_cntl & CRTC_VLINE_INT) != 0;
+        let want = vblank_active || vline_active;
+        if want != self.irq_asserted {
+            self.irq_asserted = want;
+            if let Some(sink) = &self.irq_sink {
+                sink.set_level(self.irq_id, want);
+            }
+        }
+    }
+
+    fn current_scanline(&self) -> (u32, bool) {
+        let v_total = (self.regs0[reg0::CRTC_V_TOTAL_DISP] & 0x07FF) + 1;
+        let v_disp = ((self.regs0[reg0::CRTC_V_TOTAL_DISP] >> 16) & 0x07FF) + 1;
+        if v_total <= 1 || !self.vblank_timer_needed() {
+            return (0, false);
+        }
+        let period = self.frame_period_ns().max(1);
+        let elapsed = self.now.checked_sub(self.frame_start).unwrap_or(0) % period;
+        let line = ((u128::from(elapsed) * u128::from(v_total)) / u128::from(period)) as u32;
+        (line.min(v_total - 1), line >= v_disp)
+    }
+
+    fn aperture_xor_mask(&self, upper_half: bool) -> usize {
+        let mode = if upper_half {
+            (self.regs0[reg0::MEM_CNTL] >> 26) & 0x03
+        } else {
+            (self.regs0[reg0::MEM_CNTL] >> 24) & 0x03
+        };
+        match mode {
+            1 => 1, // Big-endian 16-bpp halfword byte swap
+            2 => 3, // Big-endian 32-bpp dword byte reversal
+            _ => 0, // Little-endian (no swap)
+        }
+    }
+
+    fn read_vram(&self, offset: usize, size: AccessSize, upper_half: bool) -> u64 {
+        let xor_mask = self.aperture_xor_mask(upper_half);
+        let mut bytes = [0u8; 8];
+        for (i, slot) in bytes.iter_mut().enumerate().take(size.byte_len()) {
+            let idx = (offset + i) ^ xor_mask;
+            *slot = self.vram.get(idx).copied().unwrap_or(0);
+        }
+        u64::from_le_bytes(bytes) & size.mask()
+    }
+
+    fn write_vram(&mut self, offset: usize, size: AccessSize, value: u64, upper_half: bool) {
+        let xor_mask = self.aperture_xor_mask(upper_half);
+        let bytes = value.to_le_bytes();
+        let mut touched = false;
+        for (i, &b) in bytes.iter().enumerate().take(size.byte_len()) {
+            let idx = (offset + i) ^ xor_mask;
+            if let Some(slot) = self.vram.get_mut(idx) {
+                if *slot != b {
+                    *slot = b;
+                }
+                touched = true;
+            }
+        }
+        if touched {
+            self.dirty = true;
+        }
+    }
+
+    fn read_reg0_dword(&self, idx: usize) -> u32 {
+        match idx {
+            reg0::CRTC_VLINE_CRNT_VLINE => {
+                let (crnt, _) = self.current_scanline();
+                (self.regs0[idx] & 0x07FF) | ((crnt & 0x07FF) << 16)
+            }
+            reg0::CRTC_INT_CNTL => {
+                let (_, in_vblank) = self.current_scanline();
+                let base = self.regs0[idx] & !CRTC_VBLANK;
+                if in_vblank { base | CRTC_VBLANK } else { base }
+            }
+            reg0::CLOCK_CNTL => {
+                let pll_addr = ((self.regs0[idx] >> 10) & 0x3F) as usize;
+                let pll_val = u32::from(self.pll_regs[pll_addr]);
+                (self.regs0[idx] & !0x00FF_0000) | (pll_val << 16)
+            }
+            reg0::CONFIG_CNTL => {
+                let bar0_base = self.config.read(0x10, AccessSize::U32) & !0x0F;
+                let ap_loc = ((bar0_base >> 22) & 0x03FF) << 4;
+                (self.regs0[idx] & !0x0000_3FF3) | ap_loc | 0x02
+            }
+            reg0::CONFIG_CHIP_ID => {
+                (u32::from(ATI_RAGE_PRO_REVISION_ID) << 24) | u32::from(ATI_RAGE_PRO_DEVICE_ID)
+            }
+            reg0::FIFO_STAT | reg0::GUI_STAT => 0,
+            _ => self.regs0[idx],
+        }
+    }
+
+    fn write_reg0_dword(&mut self, idx: usize, val: u32, byte_mask: u32) {
+        match idx {
+            reg0::CONFIG_CHIP_ID | reg0::FIFO_STAT | reg0::GUI_STAT => {}
+            reg0::CRTC_INT_CNTL => {
+                // Bits 2 and 4 are W1C acknowledge flags; bit 0 is read-only VBLANK status.
+                let w1c = val & byte_mask & (CRTC_VBLANK_INT | CRTC_VLINE_INT);
+                let rw_mask = byte_mask & !(CRTC_VBLANK | CRTC_VBLANK_INT | CRTC_VLINE_INT);
+                self.regs0[idx] = (self.regs0[idx] & !rw_mask & !w1c) | (val & rw_mask);
+                self.update_irq_line();
+                self.sync_vblank_schedule();
+            }
+            reg0::CLOCK_CNTL => {
+                let prev = self.regs0[idx];
+                let next = (prev & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                let pll_wr_en = (next & (1 << 9)) != 0;
+                // Commit PLL_DATA whenever byte 2 (bits 23:16) is written with PLL_WR_EN set.
+                if pll_wr_en && (byte_mask & 0x00FF_0000) != 0 {
+                    let pll_addr = ((next >> 10) & 0x3F) as usize;
+                    self.pll_regs[pll_addr] = ((next >> 16) & 0xFF) as u8;
+                }
+            }
+            reg0::CONFIG_CNTL => {
+                // CFG_MEM_AP_SIZE and CFG_MEM_AP_LOC are read-only on PCI (`RRG-G03300 p.90`).
+                let rw_mask = byte_mask & !0x0000_3FF3;
+                self.regs0[idx] = (self.regs0[idx] & !rw_mask) | (val & rw_mask);
+            }
+            reg0::CRTC_GEN_CNTL => {
+                self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.dirty = true;
+                self.sync_vblank_schedule();
+            }
+            reg0::CRTC_H_TOTAL_DISP
+            | reg0::CRTC_H_SYNC_STRT_WID
+            | reg0::CRTC_V_TOTAL_DISP
+            | reg0::CRTC_V_SYNC_STRT_WID
+            | reg0::CRTC_OFF_PITCH
+            | reg0::CUR_CLR0
+            | reg0::CUR_CLR1
+            | reg0::CUR_OFFSET
+            | reg0::CUR_HORZ_VERT_POSN
+            | reg0::CUR_HORZ_VERT_OFF
+            | reg0::GEN_TEST_CNTL
+            | reg0::DAC_CNTL => {
+                self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.dirty = true;
+            }
+            reg0::DST_X => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_Y_X] =
+                    (self.regs0[reg0::DST_Y_X] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::DST_Y => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_Y_X] =
+                    (self.regs0[reg0::DST_Y_X] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
+            reg0::DST_Y_X => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_X] = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::DST_Y] = next & 0xFFFF;
+            }
+            reg0::DST_WIDTH => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_HEIGHT_WIDTH] =
+                    (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::DST_HEIGHT => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_HEIGHT_WIDTH] =
+                    (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0xFFFF_0000) | (next & 0xFFFF);
+                self.execute_2d_rect();
+            }
+            reg0::DST_HEIGHT_WIDTH => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_WIDTH] = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::DST_HEIGHT] = next & 0xFFFF;
+                self.execute_2d_rect();
+            }
+            reg0::SRC_X => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_Y_X] =
+                    (self.regs0[reg0::SRC_Y_X] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::SRC_Y => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_Y_X] =
+                    (self.regs0[reg0::SRC_Y_X] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
+            reg0::SRC_Y_X => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_X] = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::SRC_Y] = next & 0xFFFF;
+            }
+            reg0::SRC_HEIGHT1_WIDTH1 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_WIDTH1] = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::SRC_HEIGHT1] = next & 0xFFFF;
+            }
+            reg0::SC_LEFT => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SC_LEFT_RIGHT] =
+                    (self.regs0[reg0::SC_LEFT_RIGHT] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
+            reg0::SC_RIGHT => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SC_LEFT_RIGHT] =
+                    (self.regs0[reg0::SC_LEFT_RIGHT] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::SC_LEFT_RIGHT => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SC_LEFT] = next & 0xFFFF;
+                self.regs0[reg0::SC_RIGHT] = (next >> 16) & 0xFFFF;
+            }
+            reg0::SC_TOP => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SC_TOP_BOTTOM] =
+                    (self.regs0[reg0::SC_TOP_BOTTOM] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
+            reg0::SC_BOTTOM => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SC_TOP_BOTTOM] =
+                    (self.regs0[reg0::SC_TOP_BOTTOM] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::SC_TOP_BOTTOM => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SC_TOP] = next & 0xFFFF;
+                self.regs0[reg0::SC_BOTTOM] = (next >> 16) & 0xFFFF;
+            }
+            _ => {
+                self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+            }
+        }
+    }
+
+    fn read_dac_byte(&mut self, lane: usize) -> u8 {
+        match lane {
+            0 => self.dac_w_index,
+            1 => {
+                let raw = self.palette[self.dac_r_index as usize][self.dac_r_comp as usize];
+                let out = if (self.regs0[reg0::DAC_CNTL] & DAC_8BIT_EN) != 0 {
+                    raw
+                } else {
+                    raw >> 2
+                };
+                self.dac_r_comp += 1;
+                if self.dac_r_comp >= 3 {
+                    self.dac_r_comp = 0;
+                    self.dac_r_index = self.dac_r_index.wrapping_add(1);
+                }
+                out
+            }
+            2 => self.dac_mask,
+            3 => self.dac_r_index,
+            _ => 0,
+        }
+    }
+
+    fn write_dac_byte(&mut self, lane: usize, byte: u8) {
+        match lane {
+            0 => {
+                self.dac_w_index = byte;
+                self.dac_w_comp = 0;
+            }
+            1 => {
+                let scaled = if (self.regs0[reg0::DAC_CNTL] & DAC_8BIT_EN) != 0 {
+                    byte
+                } else {
+                    let v6 = byte & 0x3F;
+                    (v6 << 2) | (v6 >> 4)
+                };
+                self.palette[self.dac_w_index as usize][self.dac_w_comp as usize] = scaled;
+                self.dac_w_comp += 1;
+                if self.dac_w_comp >= 3 {
+                    self.dac_w_comp = 0;
+                    self.dac_w_index = self.dac_w_index.wrapping_add(1);
+                }
+                self.dirty = true;
+            }
+            2 => {
+                self.dac_mask = byte;
+                self.dirty = true;
+            }
+            3 => {
+                self.dac_r_index = byte;
+                self.dac_r_comp = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn read_mmio_block(&mut self, block1: bool, rel: u64, size: AccessSize) -> BusResult<u64> {
+        let dword_idx = ((rel >> 2) & 0xFF) as usize;
+        let lane = (rel & 3) as usize;
+        let bytes = size.byte_len();
+        if lane + bytes > 4 {
+            return Err(BusFault::TransferError);
+        }
+        if !block1 && dword_idx == reg0::DAC_REGS {
+            let mut out = 0u64;
+            for i in 0..bytes {
+                out |= u64::from(self.read_dac_byte(lane + i)) << (i * 8);
+            }
+            return Ok(out);
+        }
+        let word = if block1 {
+            self.regs1[dword_idx]
+        } else {
+            self.read_reg0_dword(dword_idx)
+        };
+        Ok(u64::from(word >> (lane * 8)) & size.mask())
+    }
+
+    fn write_mmio_block(
+        &mut self,
+        block1: bool,
+        rel: u64,
+        size: AccessSize,
+        value: u64,
+    ) -> BusResult<()> {
+        let dword_idx = ((rel >> 2) & 0xFF) as usize;
+        let lane = (rel & 3) as usize;
+        let bytes = size.byte_len();
+        if lane + bytes > 4 {
+            return Err(BusFault::TransferError);
+        }
+        if !block1 && dword_idx == reg0::DAC_REGS {
+            for i in 0..bytes {
+                let b = ((value >> (i * 8)) & 0xFF) as u8;
+                self.write_dac_byte(lane + i, b);
+            }
+            return Ok(());
+        }
+        let shift = (lane * 8) as u32;
+        let mask = (size.mask() as u32) << shift;
+        let shifted = ((value as u32) << shift) & mask;
+        if block1 {
+            self.regs1[dword_idx] = (self.regs1[dword_idx] & !mask) | shifted;
+        } else {
+            self.write_reg0_dword(dword_idx, shifted, mask);
+        }
+        Ok(())
+    }
+
+    /// Minimal 2D GUI engine execution triggered by `DST_HEIGHT_WIDTH` / `DST_HEIGHT` writes:
+    /// supports solid-color rectangle fills (`DP_SRC = 0/1`) and screen-to-screen `BitBLT`
+    /// (`DP_SRC = 3`) with scissor clipping, trajectory direction, and standard ROPs.
+    fn execute_2d_rect(&mut self) {
+        let width = ((self.regs0[reg0::DST_HEIGHT_WIDTH] >> 16) & 0x1FFF) as i32;
+        let height = (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0x3FFF) as i32;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+
+        let dst_bpp = match self.regs0[reg0::DP_PIX_WIDTH] & 0x0F {
+            1 => 1usize,     // 4bpp -> treat conservatively if ever hit; skip below
+            2 => 1usize,     // 8bpp
+            3 | 4 => 2usize, // 15/16bpp
+            5 => 3usize,     // 24bpp
+            6 => 4usize,     // 32bpp
+            _ => return,
+        };
+        if (self.regs0[reg0::DP_PIX_WIDTH] & 0x0F) == 1 {
+            return;
+        }
+
+        let dst_base = ((self.regs0[reg0::DST_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
+        let dst_pitch = (((self.regs0[reg0::DST_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
+        let src_base = ((self.regs0[reg0::SRC_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
+        let src_pitch = (((self.regs0[reg0::SRC_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
+        if dst_pitch <= 0 {
+            return;
+        }
+
+        let dst_x0 = sign_extend_14(self.regs0[reg0::DST_Y_X] >> 16);
+        let dst_y0 = sign_extend_15(self.regs0[reg0::DST_Y_X]);
+        let src_x0 = sign_extend_14(self.regs0[reg0::SRC_Y_X] >> 16);
+        let src_y0 = sign_extend_15(self.regs0[reg0::SRC_Y_X]);
+
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let x_dir: i32 = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
+        let y_dir: i32 = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+
+        let sc_left = sign_extend_14(self.regs0[reg0::SC_LEFT]);
+        let sc_right = sign_extend_14(self.regs0[reg0::SC_RIGHT]);
+        let sc_top = sign_extend_15(self.regs0[reg0::SC_TOP]);
+        let sc_bottom = sign_extend_15(self.regs0[reg0::SC_BOTTOM]);
+
+        let frgd_src = (self.regs0[reg0::DP_SRC] >> 8) & 0x07;
+        let frgd_mix = ((self.regs0[reg0::DP_MIX] >> 16) & 0x1F) as u8;
+        let frgd_clr = self.regs0[reg0::DP_FRGD_CLR];
+        let bkgd_clr = self.regs0[reg0::DP_BKGD_CLR];
+        let write_mask = self.regs0[reg0::DP_WRITE_MASK];
+
+        if !matches!(frgd_src, 0 | 1 | 3) {
+            return;
+        }
+        if frgd_src == 3 && src_pitch <= 0 {
+            return;
+        }
+
+        for row in 0..height {
+            let dy = dst_y0 + row * y_dir;
+            if dy < sc_top || dy > sc_bottom || dy < 0 {
+                continue;
+            }
+            let sy = src_y0 + row * y_dir;
+            for col in 0..width {
+                let dx = dst_x0 + col * x_dir;
+                if dx < sc_left || dx > sc_right || dx < 0 {
+                    continue;
+                }
+                let dst_addr =
+                    dst_base + (dy as usize * dst_pitch as usize + dx as usize) * dst_bpp;
+                if dst_addr + dst_bpp > self.vram.len() {
+                    continue;
+                }
+                let src_pixel = match frgd_src {
+                    0 => bkgd_clr,
+                    1 => frgd_clr,
+                    3 => {
+                        let sx = src_x0 + col * x_dir;
+                        if sx < 0 || sy < 0 {
+                            continue;
+                        }
+                        let src_addr =
+                            src_base + (sy as usize * src_pitch as usize + sx as usize) * dst_bpp;
+                        if src_addr + dst_bpp > self.vram.len() {
+                            continue;
+                        }
+                        read_vram_pixel(&self.vram, src_addr, dst_bpp)
+                    }
+                    _ => continue,
+                };
+                let dst_pixel = read_vram_pixel(&self.vram, dst_addr, dst_bpp);
+                let mixed = apply_mach64_rop(frgd_mix, src_pixel, dst_pixel);
+                let final_pixel = (dst_pixel & !write_mask) | (mixed & write_mask);
+                write_vram_pixel(&mut self.vram, dst_addr, dst_bpp, final_pixel);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Rasterizes the active VRAM framebuffer, CLUT palette, and hardware cursor into `self.frame`.
+    pub fn rasterize_frame(&mut self) -> Option<&FrameBuffer> {
+        let (width, height) = self.active_resolution()?;
+        self.frame.resize(width, height);
+
+        let gen_cntl = self.regs0[reg0::CRTC_GEN_CNTL];
+        if (gen_cntl & CRTC_DISPLAY_DIS) != 0 {
+            // Blanked display: opaque black.
+            for px in self.frame.pixels.as_chunks_mut::<4>().0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 0xFF;
+            }
+            return Some(&self.frame);
+        }
+
+        let pix_width = (gen_cntl >> 8) & 0x07;
+        let off_pitch = self.regs0[reg0::CRTC_OFF_PITCH];
+        let base_bytes = ((off_pitch & 0x000F_FFFF) as usize) * 8;
+        let pitch_pixels = (((off_pitch >> 22) & 0x03FF) as usize) * 8;
+        let stride_pixels = if pitch_pixels == 0 {
+            width as usize
+        } else {
+            pitch_pixels
+        };
+        let dac_direct = (self.regs0[reg0::DAC_CNTL] & DAC_DIRECT) != 0;
+        let dac_mask = self.dac_mask;
+        let byte_pix_order_lsn = (gen_cntl & (1 << 11)) != 0;
+
+        for y in 0..height as usize {
+            let row_out =
+                &mut self.frame.pixels[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+            let row_px_base = y * stride_pixels;
+            for x in 0..width as usize {
+                let dst = &mut row_out[x * 4..x * 4 + 4];
+                let (r, g, b) = match pix_width {
+                    1 => {
+                        // 4 bpp indexed
+                        let px_idx = row_px_base + x;
+                        let byte = self
+                            .vram
+                            .get(base_bytes + (px_idx >> 1))
+                            .copied()
+                            .unwrap_or(0);
+                        let nibble = if byte_pix_order_lsn {
+                            if (px_idx & 1) == 0 {
+                                byte & 0x0F
+                            } else {
+                                byte >> 4
+                            }
+                        } else if (px_idx & 1) == 0 {
+                            byte >> 4
+                        } else {
+                            byte & 0x0F
+                        };
+                        let rgb = self.palette[(nibble & dac_mask) as usize];
+                        (rgb[0], rgb[1], rgb[2])
+                    }
+                    2 => {
+                        // 8 bpp CLUT or RGB332 direct
+                        let val = self
+                            .vram
+                            .get(base_bytes + row_px_base + x)
+                            .copied()
+                            .unwrap_or(0);
+                        if dac_direct {
+                            let r = expand_3bit((val >> 5) & 0x07);
+                            let g = expand_3bit((val >> 2) & 0x07);
+                            let b = expand_2bit(val & 0x03);
+                            (r, g, b)
+                        } else {
+                            let rgb = self.palette[(val & dac_mask) as usize];
+                            (rgb[0], rgb[1], rgb[2])
+                        }
+                    }
+                    3 => {
+                        // 15 bpp (xRGB1555, LE in VRAM)
+                        let addr = base_bytes + (row_px_base + x) * 2;
+                        let raw = read_vram_u16(&self.vram, addr);
+                        (
+                            expand_5bit(((raw >> 10) & 0x1F) as u8),
+                            expand_5bit(((raw >> 5) & 0x1F) as u8),
+                            expand_5bit((raw & 0x1F) as u8),
+                        )
+                    }
+                    4 => {
+                        // 16 bpp (RGB565, LE in VRAM)
+                        let addr = base_bytes + (row_px_base + x) * 2;
+                        let raw = read_vram_u16(&self.vram, addr);
+                        (
+                            expand_5bit(((raw >> 11) & 0x1F) as u8),
+                            expand_6bit(((raw >> 5) & 0x3F) as u8),
+                            expand_5bit((raw & 0x1F) as u8),
+                        )
+                    }
+                    5 => {
+                        // 24 bpp (BGR888 in VRAM)
+                        let addr = base_bytes + (row_px_base + x) * 3;
+                        let b = self.vram.get(addr).copied().unwrap_or(0);
+                        let g = self.vram.get(addr + 1).copied().unwrap_or(0);
+                        let r = self.vram.get(addr + 2).copied().unwrap_or(0);
+                        (r, g, b)
+                    }
+                    6 => {
+                        // 32 bpp (BGRx8888 / xRGB8888 LE in VRAM)
+                        let addr = base_bytes + (row_px_base + x) * 4;
+                        let b = self.vram.get(addr).copied().unwrap_or(0);
+                        let g = self.vram.get(addr + 1).copied().unwrap_or(0);
+                        let r = self.vram.get(addr + 2).copied().unwrap_or(0);
+                        (r, g, b)
+                    }
+                    _ => (0, 0, 0),
+                };
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = 0xFF;
+            }
+        }
+
+        if (self.regs0[reg0::GEN_TEST_CNTL] & GEN_CUR_ENABLE) != 0 {
+            self.overlay_hardware_cursor(width as usize, height as usize);
+        }
+
+        Some(&self.frame)
+    }
+
+    fn overlay_hardware_cursor(&mut self, width: usize, height: usize) {
+        let pos = self.regs0[reg0::CUR_HORZ_VERT_POSN];
+        let cur_x = (pos & 0x07FF) as usize;
+        let cur_y = ((pos >> 16) & 0x07FF) as usize;
+
+        let off = self.regs0[reg0::CUR_HORZ_VERT_OFF];
+        let horz_off = (off & 0x3F) as usize;
+        let vert_off = ((off >> 16) & 0x3F) as usize;
+        let vis_w = 64 - horz_off;
+        let vis_h = 64 - vert_off;
+
+        let cur_base = ((self.regs0[reg0::CUR_OFFSET] & 0x000F_FFFF) as usize) * 8;
+        let clr0 = decode_cursor_color(self.regs0[reg0::CUR_CLR0]);
+        let clr1 = decode_cursor_color(self.regs0[reg0::CUR_CLR1]);
+
+        for row in 0..vis_h {
+            let sy = cur_y + row;
+            if sy >= height {
+                break;
+            }
+            // Cursor bitmap pitch is fixed at 64 pixels = 16 bytes per row (`Programmer's Guide p.107`).
+            let row_addr = cur_base + row * 16;
+            for col in 0..vis_w {
+                let sx = cur_x + col;
+                if sx >= width {
+                    break;
+                }
+                let src_px = horz_off + col;
+                let byte = self
+                    .vram
+                    .get(row_addr + (src_px >> 2))
+                    .copied()
+                    .unwrap_or(0xAA);
+                let code = (byte >> ((src_px & 3) * 2)) & 0x03;
+                let dst = &mut self.frame.pixels[(sy * width + sx) * 4..(sy * width + sx) * 4 + 4];
+                match code {
+                    0 => {
+                        dst[0] = clr0[0];
+                        dst[1] = clr0[1];
+                        dst[2] = clr0[2];
+                    }
+                    1 => {
+                        dst[0] = clr1[0];
+                        dst[1] = clr1[1];
+                        dst[2] = clr1[2];
+                    }
+                    2 => {} // Transparent
+                    _ => {
+                        // Complement
+                        dst[0] = !dst[0];
+                        dst[1] = !dst[1];
+                        dst[2] = !dst[2];
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PciDevice for AtiRagePro {
+    fn config(&self) -> &PciConfigSpace {
+        &self.config
+    }
+
+    fn config_mut(&mut self) -> &mut PciConfigSpace {
+        &mut self.config
+    }
+
+    fn read_bar(&mut self, bar_index: u8, offset: u64, size: AccessSize) -> BusResult<u64> {
+        match bar_index {
+            0 => {
+                if offset >= u64::from(BAR0_APERTURE_SIZE) {
+                    return Err(BusFault::Unmapped);
+                }
+                let in_upper = offset >= LOWER_APERTURE_LIMIT;
+                let half_off = if in_upper {
+                    offset - LOWER_APERTURE_LIMIT
+                } else {
+                    offset
+                };
+                if half_off >= APERTURE_MMIO_OFFSET {
+                    let mmio_rel = half_off - APERTURE_MMIO_OFFSET;
+                    if mmio_rel < BLOCK1_SIZE {
+                        self.read_mmio_block(true, mmio_rel, size)
+                    } else {
+                        self.read_mmio_block(false, mmio_rel - BLOCK1_SIZE, size)
+                    }
+                } else {
+                    Ok(self.read_vram(half_off as usize, size, in_upper))
+                }
+            }
+            1 => {
+                if offset >= u64::from(BAR1_IO_SIZE) {
+                    return Err(BusFault::Unmapped);
+                }
+                self.read_mmio_block(false, offset, size)
+            }
+            2 => {
+                if offset >= u64::from(BAR2_MMIO_SIZE) {
+                    return Err(BusFault::Unmapped);
+                }
+                if offset < BLOCK1_SIZE {
+                    self.read_mmio_block(true, offset, size)
+                } else if offset < BLOCK1_SIZE * 2 {
+                    self.read_mmio_block(false, offset - BLOCK1_SIZE, size)
+                } else {
+                    Ok(0)
+                }
+            }
+            _ => Err(BusFault::Unmapped),
+        }
+    }
+
+    fn write_bar(
+        &mut self,
+        bar_index: u8,
+        offset: u64,
+        size: AccessSize,
+        value: u64,
+    ) -> BusResult<()> {
+        match bar_index {
+            0 => {
+                if offset >= u64::from(BAR0_APERTURE_SIZE) {
+                    return Err(BusFault::Unmapped);
+                }
+                let in_upper = offset >= LOWER_APERTURE_LIMIT;
+                let half_off = if in_upper {
+                    offset - LOWER_APERTURE_LIMIT
+                } else {
+                    offset
+                };
+                if half_off >= APERTURE_MMIO_OFFSET {
+                    let mmio_rel = half_off - APERTURE_MMIO_OFFSET;
+                    if mmio_rel < BLOCK1_SIZE {
+                        self.write_mmio_block(true, mmio_rel, size, value)
+                    } else {
+                        self.write_mmio_block(false, mmio_rel - BLOCK1_SIZE, size, value)
+                    }
+                } else {
+                    self.write_vram(half_off as usize, size, value, in_upper);
+                    Ok(())
+                }
+            }
+            1 => {
+                if offset >= u64::from(BAR1_IO_SIZE) {
+                    return Err(BusFault::Unmapped);
+                }
+                self.write_mmio_block(false, offset, size, value)
+            }
+            2 => {
+                if offset >= u64::from(BAR2_MMIO_SIZE) {
+                    return Err(BusFault::Unmapped);
+                }
+                if offset < BLOCK1_SIZE {
+                    self.write_mmio_block(true, offset, size, value)
+                } else if offset < BLOCK1_SIZE * 2 {
+                    self.write_mmio_block(false, offset - BLOCK1_SIZE, size, value)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(BusFault::Unmapped),
+        }
+    }
+
+    fn reset(&mut self, hard: bool) {
+        self.config.reset();
+        if hard {
+            self.now = VirtTime::ZERO;
+            self.vram.fill(0);
+        }
+        self.reset_registers();
+    }
+
+    fn tick(&mut self, now: VirtTime) {
+        self.now = now;
+        let Some(deadline) = self.next_vblank else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+
+        let period = self.frame_period_ns();
+        self.frame_start = now;
+        if self.vblank_timer_needed() {
+            self.next_vblank = Some(now.saturating_add(period));
+        } else {
+            self.next_vblank = None;
+        }
+
+        // Latch VBlank interrupt status and assert PCI IRQ if enabled.
+        self.regs0[reg0::CRTC_INT_CNTL] |= CRTC_VBLANK_INT;
+        self.update_irq_line();
+
+        // Only rasterize & present when a host viewer is attached and display state changed.
+        if self.display.is_connected() && self.dirty {
+            let sink = Arc::clone(&self.display);
+            if let Some(frame) = self.rasterize_frame() {
+                sink.present(frame);
+            }
+            self.dirty = false;
+        }
+    }
+
+    fn next_deadline(&self, _now: VirtTime) -> Option<VirtTime> {
+        self.next_vblank
+    }
+}
+
+impl Snapshotable for AtiRagePro {
+    fn snapshot_id(&self) -> &'static str {
+        "video.ati_rage_pro"
+    }
+
+    fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+        writer.write_u32(self.config.snapshot_version())?;
+        self.config.save_state(writer)?;
+        writer.write_u32(self.vram_size as u32)?;
+        writer.write_bytes(&self.vram)?;
+        for &r in &self.regs0 {
+            writer.write_u32(r)?;
+        }
+        for &r in &self.regs1 {
+            writer.write_u32(r)?;
+        }
+        writer.write_bytes(&self.pll_regs)?;
+        let mut flat_pal = [0u8; 256 * 3];
+        for (i, rgb) in self.palette.iter().enumerate() {
+            flat_pal[i * 3..i * 3 + 3].copy_from_slice(rgb);
+        }
+        writer.write_bytes(&flat_pal)?;
+        writer.write_u8(self.dac_w_index)?;
+        writer.write_u8(self.dac_w_comp)?;
+        writer.write_u8(self.dac_r_index)?;
+        writer.write_u8(self.dac_r_comp)?;
+        writer.write_u8(self.dac_mask)?;
+        writer.write_bool(self.irq_asserted)?;
+        writer.write_u64(self.now.as_nanos())?;
+        writer.write_u64(self.frame_start.as_nanos())?;
+        match self.next_vblank {
+            Some(t) => {
+                writer.write_bool(true)?;
+                writer.write_u64(t.as_nanos())?;
+            }
+            None => writer.write_bool(false)?,
+        }
+        Ok(())
+    }
+
+    fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
+        if version != self.snapshot_version() {
+            return Err(SnapshotError::VersionMismatch {
+                id: self.snapshot_id(),
+                expected: self.snapshot_version(),
+                found: version,
+            });
+        }
+        let cfg_ver = reader.read_u32()?;
+        self.config.load_state(cfg_ver, reader)?;
+        let vram_mib = reader.read_u32()? as usize;
+        if vram_mib != self.vram_size as usize {
+            return Err(SnapshotError::CorruptData(
+                "ati_rage_pro vram size mismatch",
+            ));
+        }
+        let vram = reader.read_bytes()?;
+        if vram.len() != self.vram.len() {
+            return Err(SnapshotError::CorruptData(
+                "ati_rage_pro vram length mismatch",
+            ));
+        }
+        self.vram.copy_from_slice(&vram);
+        for slot in &mut self.regs0 {
+            *slot = reader.read_u32()?;
+        }
+        for slot in &mut self.regs1 {
+            *slot = reader.read_u32()?;
+        }
+        let pll = reader.read_bytes()?;
+        if pll.len() != self.pll_regs.len() {
+            return Err(SnapshotError::CorruptData(
+                "ati_rage_pro pll length mismatch",
+            ));
+        }
+        self.pll_regs.copy_from_slice(&pll);
+        let flat_pal = reader.read_bytes()?;
+        if flat_pal.len() != 256 * 3 {
+            return Err(SnapshotError::CorruptData(
+                "ati_rage_pro palette length mismatch",
+            ));
+        }
+        for (i, rgb) in self.palette.iter_mut().enumerate() {
+            rgb.copy_from_slice(&flat_pal[i * 3..i * 3 + 3]);
+        }
+        self.dac_w_index = reader.read_u8()?;
+        self.dac_w_comp = reader.read_u8()?.min(2);
+        self.dac_r_index = reader.read_u8()?;
+        self.dac_r_comp = reader.read_u8()?.min(2);
+        self.dac_mask = reader.read_u8()?;
+        let irq_was = reader.read_bool()?;
+        self.now = VirtTime::from_nanos(reader.read_u64()?);
+        self.frame_start = VirtTime::from_nanos(reader.read_u64()?);
+        self.next_vblank = if reader.read_bool()? {
+            Some(VirtTime::from_nanos(reader.read_u64()?))
+        } else {
+            None
+        };
+        self.irq_asserted = !irq_was;
+        self.update_irq_line();
+        self.dirty = true;
+        Ok(())
+    }
+}
+
+#[inline]
+fn expand_2bit(v: u8) -> u8 {
+    (v << 6) | (v << 4) | (v << 2) | v
+}
+
+#[inline]
+fn expand_3bit(v: u8) -> u8 {
+    (v << 5) | (v << 2) | (v >> 1)
+}
+
+#[inline]
+fn expand_5bit(v: u8) -> u8 {
+    (v << 3) | (v >> 2)
+}
+
+#[inline]
+fn expand_6bit(v: u8) -> u8 {
+    (v << 2) | (v >> 4)
+}
+
+#[inline]
+fn decode_cursor_color(reg: u32) -> [u8; 3] {
+    [
+        ((reg >> 24) & 0xFF) as u8,
+        ((reg >> 16) & 0xFF) as u8,
+        ((reg >> 8) & 0xFF) as u8,
+    ]
+}
+
+#[inline]
+fn read_vram_u16(vram: &[u8], addr: usize) -> u16 {
+    let b0 = vram.get(addr).copied().unwrap_or(0);
+    let b1 = vram.get(addr + 1).copied().unwrap_or(0);
+    u16::from_le_bytes([b0, b1])
+}
+
+#[inline]
+fn read_vram_pixel(vram: &[u8], addr: usize, bpp: usize) -> u32 {
+    match bpp {
+        1 => u32::from(vram[addr]),
+        2 => u32::from(u16::from_le_bytes([vram[addr], vram[addr + 1]])),
+        3 => {
+            u32::from(vram[addr])
+                | (u32::from(vram[addr + 1]) << 8)
+                | (u32::from(vram[addr + 2]) << 16)
+        }
+        4 => u32::from_le_bytes([vram[addr], vram[addr + 1], vram[addr + 2], vram[addr + 3]]),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn write_vram_pixel(vram: &mut [u8], addr: usize, bpp: usize, pixel: u32) {
+    let bytes = pixel.to_le_bytes();
+    vram[addr..addr + bpp].copy_from_slice(&bytes[..bpp]);
+}
+
+#[inline]
+fn sign_extend_14(v: u32) -> i32 {
+    let raw = (v & 0x3FFF) as i32;
+    if (raw & 0x2000) != 0 {
+        raw | !0x3FFF
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn sign_extend_15(v: u32) -> i32 {
+    let raw = (v & 0x7FFF) as i32;
+    if (raw & 0x4000) != 0 {
+        raw | !0x7FFF
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn apply_mach64_rop(mix: u8, src: u32, dst: u32) -> u32 {
+    match mix {
+        0x00 => !dst,
+        0x01 => 0,
+        0x02 => 0xFFFF_FFFF,
+        0x03 => dst,
+        0x04 => !src,
+        0x05 => src ^ dst,
+        0x06 => !(src ^ dst),
+        0x07 => src,
+        0x08 => !(src | dst),
+        0x09 => !dst | src,
+        0x0A => !src | dst,
+        0x0B => src | dst,
+        0x0C => src & dst,
+        0x0D => !src & dst,
+        0x0E => src & !dst,
+        0x0F => !(src & dst),
+        _ => src,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::irq::heathrow::{HeathrowIrq, line};
+
+    #[derive(Default)]
+    struct CaptureDisplay {
+        frames: Mutex<Vec<FrameBuffer>>,
+    }
+
+    impl DisplaySink for CaptureDisplay {
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn present(&self, frame: &FrameBuffer) {
+            self.frames.lock().unwrap().push(frame.clone());
+        }
+    }
+
+    fn mmio0(idx: usize) -> u64 {
+        APERTURE_MMIO_OFFSET + BLOCK1_SIZE + (idx as u64) * 4
+    }
+
+    #[test]
+    fn pci_config_mem_size_and_scratch_probe_match_rage_pro_spec() {
+        for (size, expected_code) in [
+            (RageProVramSize::Mib2, 3u32),
+            (RageProVramSize::Mib4, 7u32),
+            (RageProVramSize::Mib6, 9u32),
+        ] {
+            let mut gpu = AtiRagePro::new(AtiRageProConfig {
+                vram_size: size,
+                ..AtiRageProConfig::default()
+            });
+            assert_eq!(gpu.config().read(0x00, AccessSize::U32), 0x4750_1002);
+            assert_eq!(
+                gpu.read_bar(0, mmio0(reg0::CONFIG_CHIP_ID), AccessSize::U32)
+                    .unwrap(),
+                0x5C00_4750
+            );
+            assert_eq!(
+                gpu.read_bar(0, mmio0(reg0::MEM_CNTL), AccessSize::U32)
+                    .unwrap()
+                    & 0x0F,
+                u64::from(expected_code)
+            );
+
+            // Standard Mach64 SCRATCH_REG1 probe via BAR2 auxiliary MMIO (`Programmer's Guide §3.3.3`).
+            let scratch1_bar2 = BLOCK1_SIZE + (reg0::SCRATCH_REG1 as u64) * 4;
+            gpu.write_bar(2, scratch1_bar2, AccessSize::U32, 0x5555_5555)
+                .unwrap();
+            assert_eq!(
+                gpu.read_bar(1, (reg0::SCRATCH_REG1 as u64) * 4, AccessSize::U32)
+                    .unwrap(),
+                0x5555_5555
+            );
+            gpu.write_bar(2, scratch1_bar2, AccessSize::U32, 0xAAAA_AAAA)
+                .unwrap();
+            assert_eq!(
+                gpu.read_bar(0, mmio0(reg0::SCRATCH_REG1), AccessSize::U32)
+                    .unwrap(),
+                0xAAAA_AAAA
+            );
+        }
+    }
+
+    #[test]
+    fn dual_endian_aperture_clut_cursor_dynamic_vblank_and_2d_fill_work() {
+        let irq = Arc::new(HeathrowIrq::new());
+        let display = Arc::new(CaptureDisplay::default());
+        let mut gpu = AtiRagePro::new(AtiRageProConfig {
+            vram_size: RageProVramSize::Mib6,
+            irq_sink: Some(irq.clone()),
+            irq_id: line::ATI_VIDEO,
+            display: display.clone(),
+            xtal_hz: 14_318_180,
+        });
+
+        // Unconfigured CRTC schedules no VBlank timer (zero idle overhead).
+        assert_eq!(gpu.next_deadline(VirtTime::ZERO), None);
+
+        // Configure 640x480 @ ~60 Hz (`H_TOTAL=800 -> 99`, `H_DISP=640 -> 79`, `V_TOTAL=525 -> 524`, `V_DISP=480 -> 479`).
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_H_TOTAL_DISP),
+            AccessSize::U32,
+            (79 << 16) | 99,
+        )
+        .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_V_TOTAL_DISP),
+            AccessSize::U32,
+            (479 << 16) | 524,
+        )
+        .unwrap();
+        // Program PLL for ~25.175 MHz pixel clock: 14.31818 * 2 * 44 / (5 * 10?) -> 14.31818 * 2 * 56 / (16 * 4) = 25.0568 MHz.
+        for &(addr, val) in &[
+            (pll::REF_DIV, 16u8),
+            (pll::VCLK_CNTL, 0x03u8),     // VCLK_SRC_SEL = PLLVCLK
+            (pll::VCLK_POST_DIV, 0x02u8), // VCLK0 post_div = 4
+            (pll::VCLK0_FB_DIV, 56u8),    // ~25.06 MHz -> ~59.66 Hz (~16.76 ms)
+            (pll::EXT_CNTL, 0x00u8),
+        ] {
+            let cmd = (u32::from(val) << 16) | ((addr as u32) << 10) | (1 << 9);
+            gpu.write_bar(0, mmio0(reg0::CLOCK_CNTL), AccessSize::U32, u64::from(cmd))
+                .unwrap();
+        }
+        let period = gpu.frame_period_ns();
+        assert!(
+            (16_500_000..=17_000_000).contains(&period),
+            "period={period}"
+        );
+
+        // Configure 8bpp CLUT mode, pitch = 640 (`80 * 8`), enable CRTC + VBlank IRQ.
+        gpu.write_bar(0, mmio0(reg0::CRTC_OFF_PITCH), AccessSize::U32, 80 << 22)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_INT_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_VBLANK_INT_EN),
+        )
+        .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_GEN_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_ENABLE | CRTC_EXT_DISP_EN | (2 << 8)),
+        )
+        .unwrap();
+
+        // Program palette entry 7 -> RGB(0x11, 0x88, 0xEE) in 8-bit DAC mode.
+        let dac_base = mmio0(reg0::DAC_REGS);
+        gpu.write_bar(0, dac_base, AccessSize::U8, 7).unwrap();
+        gpu.write_bar(0, dac_base + 1, AccessSize::U8, 0x11)
+            .unwrap();
+        gpu.write_bar(0, dac_base + 1, AccessSize::U8, 0x88)
+            .unwrap();
+        gpu.write_bar(0, dac_base + 1, AccessSize::U8, 0xEE)
+            .unwrap();
+
+        // Use minimal 2D RECT_FILL to fill a 10x10 rectangle at (2, 3) with palette index 7.
+        gpu.write_bar(0, mmio0(reg0::DST_OFF_PITCH), AccessSize::U32, 80 << 22)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_PIX_WIDTH), AccessSize::U32, 2)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_SRC), AccessSize::U32, 1 << 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_MIX), AccessSize::U32, 0x07 << 16)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_FRGD_CLR), AccessSize::U32, 7)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_Y_X), AccessSize::U32, (2 << 16) | 3)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DST_HEIGHT_WIDTH),
+            AccessSize::U32,
+            (10 << 16) | 10,
+        )
+        .unwrap();
+
+        // Enable 64x64 hardware cursor at (4, 5) with pixel (0,0) = Color 0 (0xFF, 0x00, 0x80).
+        let cur_qword_off = 0x10000u32; // byte 0x80000 in VRAM
+        gpu.write_bar(
+            0,
+            u64::from(cur_qword_off) * 8,
+            AccessSize::U8,
+            0b10_10_10_00,
+        )
+        .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CUR_OFFSET),
+            AccessSize::U32,
+            u64::from(cur_qword_off),
+        )
+        .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CUR_CLR0), AccessSize::U32, 0xFF00_8000)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CUR_HORZ_VERT_POSN),
+            AccessSize::U32,
+            (5 << 16) | 4,
+        )
+        .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CUR_HORZ_VERT_OFF), AccessSize::U32, 0)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::GEN_TEST_CNTL),
+            AccessSize::U32,
+            u64::from(GEN_CUR_ENABLE),
+        )
+        .unwrap();
+
+        // Advance to VBlank deadline -> frame presented and Heathrow IRQ 22 asserted.
+        let vbl = gpu.next_deadline(VirtTime::ZERO).expect("vblank scheduled");
+        gpu.tick(vbl);
+        assert_ne!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::ATI_VIDEO.0),
+            0
+        );
+        let frames = display.frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        let fb = &frames[0];
+        assert_eq!((fb.width, fb.height), (640, 480));
+        // Inside filled rect (3, 4): palette 7 = (0x11, 0x88, 0xEE, 0xFF).
+        let p_rect = (4 * 640 + 3) * 4;
+        assert_eq!(&fb.pixels[p_rect..p_rect + 4], &[0x11, 0x88, 0xEE, 0xFF]);
+        // Cursor pixel at (4, 5): Color 0 = (0xFF, 0x00, 0x80, 0xFF).
+        let p_cur = (5 * 640 + 4) * 4;
+        assert_eq!(&fb.pixels[p_cur..p_cur + 4], &[0xFF, 0x00, 0x80, 0xFF]);
+        drop(frames);
+
+        // Acknowledge VBlank interrupt via W1C -> IRQ 22 deasserts.
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_INT_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_VBLANK_INT_EN | CRTC_VBLANK_INT),
+        )
+        .unwrap();
+        assert_eq!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::ATI_VIDEO.0),
+            0
+        );
+
+        // Verify BE 32bpp Upper Aperture swap: PPC BE store 0x00112233 arrives via Grackle as
+        // PCI LE 0x33221100; UPPER_APER_ENDIAN = 2 reverses bytes to LE [0x33, 0x22, 0x11, 0x00].
+        gpu.write_bar(
+            0,
+            mmio0(reg0::MEM_CNTL),
+            AccessSize::U32,
+            (2 << 26) | (1 << 28) | 9,
+        )
+        .unwrap();
+        gpu.write_bar(0, LOWER_APERTURE_LIMIT, AccessSize::U32, 0x3322_1100)
+            .unwrap();
+        assert_eq!(&gpu.vram()[0..4], &[0x33, 0x22, 0x11, 0x00]);
+    }
+}
