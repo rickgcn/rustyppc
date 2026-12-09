@@ -10,6 +10,7 @@ use rustyppc_devices::input::HostInputEvent;
 use rustyppc_machine::catalog::machine::MachineId;
 use rustyppc_machine::machine::StepOutcome;
 
+use crate::display::{DisplayChannel, DisplayViewport};
 use crate::error::VmmError;
 use crate::protocol::{GdbFeedOutput, VmId, VmTelemetry};
 use crate::snapshot::SnapshotBlob;
@@ -22,6 +23,7 @@ use crate::worker::WorkerCommand;
 pub struct VmHandle {
     id: VmId,
     machine_id: MachineId,
+    display: Option<DisplayChannel>,
     cmd_tx: Option<Sender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
 }
@@ -30,12 +32,14 @@ impl VmHandle {
     pub(crate) fn new(
         id: VmId,
         machine_id: MachineId,
+        display: Option<DisplayChannel>,
         cmd_tx: Sender<WorkerCommand>,
         join: JoinHandle<()>,
     ) -> Self {
         Self {
             id,
             machine_id,
+            display,
             cmd_tx: Some(cmd_tx),
             join: Some(join),
         }
@@ -47,6 +51,12 @@ impl VmHandle {
 
     pub fn machine_id(&self) -> MachineId {
         self.machine_id
+    }
+
+    /// Attaches a double-buffered frontend [`DisplayViewport`] to this VM's VMM-managed display
+    /// channel, or returns `None` if the VM was created with an externally supplied `DisplaySink`.
+    pub fn attach_display(&self) -> Option<DisplayViewport> {
+        self.display.as_ref().map(DisplayChannel::attach_viewport)
     }
 
     pub fn start(&self) -> Result<(), VmmError> {

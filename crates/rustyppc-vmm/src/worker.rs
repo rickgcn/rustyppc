@@ -2,10 +2,11 @@
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
+use rustyppc_core::time::VirtTime;
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
 use rustyppc_debug::breakpoint::BreakpointSet;
 use rustyppc_debug::gdb::{DebugTarget, GdbAction, GdbSession, StopReason};
@@ -15,6 +16,7 @@ use rustyppc_devices::input::HostInputEvent;
 use rustyppc_machine::machine::{Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
 
+use crate::display::DisplayChannel;
 use crate::error::VmmError;
 use crate::protocol::{GdbFeedOutput, IdlePolicy, VmId, VmOptions, VmTelemetry, VmmEvent};
 use crate::snapshot::{SnapshotBlob, decode_machine, encode_machine};
@@ -109,6 +111,7 @@ impl DebugTarget for WorkerDebugTarget<'_> {
 struct VmWorker {
     id: VmId,
     machine: Box<dyn Machine>,
+    display: Option<DisplayChannel>,
     state: VmState,
     options: VmOptions,
     trace: TraceRing,
@@ -117,6 +120,13 @@ struct VmWorker {
     retired_steps: u64,
     total_cycles: u64,
     idle_fast_forwards: u64,
+    last_sample_wall: Instant,
+    last_sample_virt: VirtTime,
+    last_sample_steps: u64,
+    last_sample_frames: u64,
+    guest_fps_x10: u32,
+    speed_percent: u32,
+    mips_x10: u32,
     /// Skips execution-breakpoint check for one step when resuming from a breakpoint hit.
     skip_bp_once: bool,
     event_tx: Sender<VmmEvent>,
@@ -126,13 +136,17 @@ impl VmWorker {
     fn new(
         id: VmId,
         machine: Box<dyn Machine>,
+        display: Option<DisplayChannel>,
         options: VmOptions,
         event_tx: Sender<VmmEvent>,
     ) -> Self {
         let trace = TraceRing::new(options.trace_capacity, options.trace_filter);
+        let init_virt = machine.now();
+        let init_frames = display.as_ref().map_or(0, DisplayChannel::presented_frames);
         Self {
             id,
             machine,
+            display,
             state: VmState::Stopped,
             options,
             trace,
@@ -141,15 +155,85 @@ impl VmWorker {
             retired_steps: 0,
             total_cycles: 0,
             idle_fast_forwards: 0,
+            last_sample_wall: Instant::now(),
+            last_sample_virt: init_virt,
+            last_sample_steps: 0,
+            last_sample_frames: init_frames,
+            guest_fps_x10: 0,
+            speed_percent: 0,
+            mips_x10: 0,
             skip_bp_once: false,
             event_tx,
         }
+    }
+
+    fn display_presented_frames(&self) -> u64 {
+        self.display
+            .as_ref()
+            .map_or(0, DisplayChannel::presented_frames)
+    }
+
+    fn reset_rate_window(&mut self, clear_rates: bool) {
+        self.last_sample_wall = Instant::now();
+        self.last_sample_virt = self.machine.now();
+        self.last_sample_steps = self.retired_steps;
+        self.last_sample_frames = self.display_presented_frames();
+        if clear_rates {
+            self.guest_fps_x10 = 0;
+            self.speed_percent = 0;
+            self.mips_x10 = 0;
+        }
+    }
+
+    fn update_rates(&mut self, elapsed: Duration) {
+        let elapsed_ns = elapsed.as_nanos().max(1);
+        let cur_virt = self.machine.now();
+        let cur_frames = self.display_presented_frames();
+        let virt_delta = cur_virt.checked_sub(self.last_sample_virt).unwrap_or(0);
+        let steps_delta = self.retired_steps.saturating_sub(self.last_sample_steps);
+        let frames_delta = cur_frames.saturating_sub(self.last_sample_frames);
+
+        self.speed_percent =
+            ((u128::from(virt_delta) * 100) / elapsed_ns).min(u128::from(u32::MAX)) as u32;
+        self.mips_x10 =
+            ((u128::from(steps_delta) * 10_000) / elapsed_ns).min(u128::from(u32::MAX)) as u32;
+        self.guest_fps_x10 = ((u128::from(frames_delta) * 10_000_000_000) / elapsed_ns)
+            .min(u128::from(u32::MAX)) as u32;
+
+        self.last_sample_wall = Instant::now();
+        self.last_sample_virt = cur_virt;
+        self.last_sample_steps = self.retired_steps;
+        self.last_sample_frames = cur_frames;
+    }
+
+    fn maybe_emit_telemetry(&mut self) {
+        let Some(interval) = self.options.telemetry_interval else {
+            return;
+        };
+        if self.state != VmState::Running {
+            return;
+        }
+        let elapsed = self.last_sample_wall.elapsed();
+        if elapsed < interval {
+            return;
+        }
+        self.update_rates(elapsed);
+        let telemetry = self.telemetry();
+        let _ = self.event_tx.send(VmmEvent::Telemetry {
+            vm_id: self.id,
+            telemetry,
+        });
     }
 
     fn set_state(&mut self, next: VmState) {
         if self.state != next {
             let from = self.state;
             self.state = next;
+            if next == VmState::Running {
+                self.reset_rate_window(false);
+            } else {
+                self.reset_rate_window(true);
+            }
             self.trace.record_text(
                 self.machine.now(),
                 None,
@@ -172,6 +256,11 @@ impl VmWorker {
             retired_steps: self.retired_steps,
             total_cycles: self.total_cycles,
             idle_fast_forwards: self.idle_fast_forwards,
+            presented_frames: self.display_presented_frames(),
+            display_resolution: self.display.as_ref().and_then(DisplayChannel::resolution),
+            guest_fps_x10: self.guest_fps_x10,
+            speed_percent: self.speed_percent,
+            mips_x10: self.mips_x10,
         }
     }
 
@@ -356,6 +445,12 @@ impl VmWorker {
                 let _ = reply.send(res);
             }
             WorkerCommand::Telemetry(reply) => {
+                if self.state == VmState::Running {
+                    let elapsed = self.last_sample_wall.elapsed();
+                    if elapsed >= Duration::from_millis(50) {
+                        self.update_rates(elapsed);
+                    }
+                }
                 let _ = reply.send(self.telemetry());
             }
             WorkerCommand::DumpTrace(reply) => {
@@ -576,8 +671,11 @@ impl VmWorker {
                 break;
             }
 
-            if self.state == VmState::Running && self.run_slice(&cmd_rx) {
-                break;
+            if self.state == VmState::Running {
+                self.maybe_emit_telemetry();
+                if self.run_slice(&cmd_rx) {
+                    break;
+                }
             }
         }
     }
@@ -586,11 +684,12 @@ impl VmWorker {
 pub(crate) fn spawn_worker(
     id: VmId,
     machine: Box<dyn Machine>,
+    display: Option<DisplayChannel>,
     options: VmOptions,
 ) -> (Sender<WorkerCommand>, Receiver<VmmEvent>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    let worker = VmWorker::new(id, machine, options, event_tx);
+    let worker = VmWorker::new(id, machine, display, options, event_tx);
     let join = thread::Builder::new()
         .name(format!("rustyppc-{id}"))
         .spawn(move || worker.run(cmd_rx))

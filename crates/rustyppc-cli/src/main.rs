@@ -183,7 +183,7 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
                     eprintln!("[vmm] FAULT: {reason}\n{trace_dump}");
                     break Err(reason);
                 }
-                Ok(VmmEvent::StateChanged { .. }) => {}
+                Ok(VmmEvent::StateChanged { .. } | VmmEvent::Telemetry { .. }) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break Ok(()),
             }
