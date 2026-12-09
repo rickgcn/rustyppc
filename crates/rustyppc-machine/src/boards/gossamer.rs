@@ -14,8 +14,8 @@
 //! - **PCI expansion slots (`pci-slot-a/b/c`)**: Declared in [`GOSSAMER_DESCRIPTOR`] for
 //!   configuration validation; pluggable PCI device instantiation will be wired once optional
 //!   expansion cards are added to `rustyppc-devices`.
-//! - **Onboard audio, storage, and Ethernet cells**: Handled as zero-returning stubs inside
-//!   Heathrow until their respective device models land.
+//! - **Onboard audio, SCSI, floppy, and Ethernet cells**: Handled as stubs inside Heathrow until
+//!   their respective device models land.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,16 +48,21 @@ use rustyppc_devices::macio::nvram::HeathrowNvram;
 use rustyppc_devices::pmu::PowerSink;
 use rustyppc_devices::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE};
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
+use rustyppc_devices::storage::BlockBackend;
+use rustyppc_devices::storage::apple_ide::{AppleIdeChannel, IdeDevice};
+use rustyppc_devices::storage::ata::AtaDisk;
+use rustyppc_devices::storage::atapi::AtapiCdrom;
 use rustyppc_devices::video::NullDisplay;
 use rustyppc_devices::video::ati_rage_pro::{
     ATI_RAGE_PRO_PCI_ADDR, AtiRagePro, AtiRageProConfig, RageProVramSize,
 };
 
-use crate::catalog::device::BusKind;
+use crate::catalog::device::{BusKind, DeviceCategory};
 use crate::catalog::machine::{
     CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology, RomSpec,
     SlotDescriptor,
 };
+use crate::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use crate::machine::{
     BatchOutcome, BuildError, BuildResources, Machine, MachineBuilder, StepOutcome,
 };
@@ -98,7 +103,48 @@ const TIMEBASE_CLOCK: ClockDomain = match ClockDomain::new(50_000_000, 3) {
 };
 const GOSSAMER_PLL_4X: u8 = 0b1010;
 
-const GOSSAMER_SLOTS: [SlotDescriptor; 3] = [
+const IDE_SLOT_IDS: [[&str; 2]; 2] = [["ide0-master", "ide0-slave"], ["ide1-master", "ide1-slave"]];
+
+fn decode_ide_slot(slot_id: &str) -> Option<(usize, usize)> {
+    for (bus_id, devs) in IDE_SLOT_IDS.iter().enumerate() {
+        for (dev_id, &id) in devs.iter().enumerate() {
+            if slot_id == id {
+                return Some((bus_id, dev_id));
+            }
+        }
+    }
+    None
+}
+
+const GOSSAMER_SLOTS: [SlotDescriptor; 7] = [
+    SlotDescriptor {
+        id: IDE_SLOT_IDS[0][0],
+        label: "Internal IDE 0 Master",
+        bus: BusKind::IDE,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: IDE_SLOT_IDS[0][1],
+        label: "Internal IDE 0 Slave",
+        bus: BusKind::IDE,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: IDE_SLOT_IDS[1][0],
+        label: "Internal IDE 1 Master",
+        bus: BusKind::IDE,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: IDE_SLOT_IDS[1][1],
+        label: "Internal IDE 1 Slave",
+        bus: BusKind::IDE,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
     SlotDescriptor {
         id: "pci-slot-a",
         label: "PCI Slot A (32-bit, 33 MHz)",
@@ -433,6 +479,8 @@ pub struct GossamerBoard {
     power: Arc<PowerControl>,
     io_wake: Arc<AtomicBool>,
     adb_bus: Arc<Mutex<AdbBus>>,
+    ide_channels: [Arc<Mutex<AppleIdeChannel>>; 2],
+    has_removable_drive: bool,
     nvram: Arc<Mutex<HeathrowNvram>>,
     pram: Arc<Mutex<[u8; PRAM_SIZE]>>,
     trace: Arc<dyn TraceSink>,
@@ -777,6 +825,55 @@ impl Machine for GossamerBoard {
     fn export_pram(&self) -> Option<Vec<u8>> {
         Some(self.pram.lock().unwrap().to_vec())
     }
+
+    fn insert_media(
+        &mut self,
+        slot_id: &str,
+        backend: Box<dyn BlockBackend>,
+    ) -> Result<(), String> {
+        let Some((bus_id, dev_id)) = decode_ide_slot(slot_id) else {
+            return Err(format!("unknown storage slot '{slot_id}'"));
+        };
+        self.ide_channels[bus_id]
+            .lock()
+            .unwrap()
+            .insert_media(dev_id, backend)
+            .map_err(str::to_string)
+    }
+
+    fn eject_media(&mut self, slot_id: &str) -> Result<(), String> {
+        let Some((bus_id, dev_id)) = decode_ide_slot(slot_id) else {
+            return Err(format!("unknown storage slot '{slot_id}'"));
+        };
+        self.ide_channels[bus_id]
+            .lock()
+            .unwrap()
+            .eject_media(dev_id)
+            .map_err(str::to_string)
+    }
+
+    fn take_guest_ejected_slots(&mut self) -> Vec<String> {
+        if !self.has_removable_drive {
+            return Vec::new();
+        }
+        let mut ejected = Vec::new();
+        for (bus_id, ch) in self.ide_channels.iter().enumerate() {
+            let mut guard = ch.lock().unwrap();
+            for (dev_id, &slot_id) in IDE_SLOT_IDS[bus_id].iter().enumerate() {
+                if guard.take_guest_ejected(dev_id) {
+                    ejected.push(slot_id.to_string());
+                }
+            }
+        }
+        ejected
+    }
+
+    fn storage_io_ops(&self) -> u64 {
+        self.ide_channels
+            .iter()
+            .map(|ch| ch.lock().unwrap().total_io_ops())
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 /// [`MachineBuilder`] constructing [`GossamerBoard`] instances from validated [`MachineSpec`]s.
@@ -792,10 +889,43 @@ impl MachineBuilder for GossamerBuilder {
         spec: &MachineSpec,
         mut resources: BuildResources,
     ) -> Result<Box<dyn Machine>, BuildError> {
-        if !spec.slots.is_empty() {
-            return Err(BuildError::InvalidResource(
-                "PCI expansion slot devices are not yet wired on apple.gossamer-rev-bc".to_string(),
-            ));
+        let mut ide0_drives: [Option<IdeDevice>; 2] = [None, None];
+        let mut ide1_drives: [Option<IdeDevice>; 2] = [None, None];
+        let mut has_removable_drive = false;
+
+        for attach in &spec.slots {
+            let Some((bus_id, dev_id)) = decode_ide_slot(&attach.slot_id) else {
+                return Err(BuildError::InvalidResource(format!(
+                    "expansion slot '{}' is not yet wired on apple.gossamer-rev-bc",
+                    attach.slot_id
+                )));
+            };
+            let device = if attach.device_id == ATA_DISK_ID.0 {
+                let backend = resources
+                    .block_backends
+                    .remove(&attach.slot_id)
+                    .ok_or_else(|| {
+                        BuildError::InvalidResource(format!(
+                            "missing block backend for ATA disk in slot '{}'",
+                            attach.slot_id
+                        ))
+                    })?;
+                IdeDevice::Disk(AtaDisk::new(backend))
+            } else if attach.device_id == ATAPI_CDROM_ID.0 {
+                has_removable_drive = true;
+                let backend = resources.block_backends.remove(&attach.slot_id);
+                IdeDevice::Cdrom(AtapiCdrom::new(backend))
+            } else {
+                return Err(BuildError::InvalidResource(format!(
+                    "unsupported IDE device '{}' in slot '{}'",
+                    attach.device_id, attach.slot_id
+                )));
+            };
+            if bus_id == 0 {
+                ide0_drives[dev_id] = Some(device);
+            } else {
+                ide1_drives[dev_id] = Some(device);
+            }
         }
 
         let rom = resources
@@ -872,10 +1002,14 @@ impl MachineBuilder for GossamerBuilder {
             initial_pram: resources.pram.take(),
             i2c_bus,
             adb_bus: Arc::clone(&adb_bus),
-            ide0_drives: [None, None],
-            ide1_drives: [None, None],
+            ide0_drives,
+            ide1_drives,
             trace: Arc::clone(&trace),
         });
+        let ide_channels = [
+            heathrow.ide_channel(0).expect("Heathrow IDE0"),
+            heathrow.ide_channel(1).expect("Heathrow IDE1"),
+        ];
         let nvram = heathrow.nvram_handle();
         let pram = heathrow.pram_handle();
 
@@ -982,6 +1116,8 @@ impl MachineBuilder for GossamerBuilder {
             power,
             io_wake,
             adb_bus,
+            ide_channels,
+            has_removable_drive,
             nvram,
             pram,
             trace,
