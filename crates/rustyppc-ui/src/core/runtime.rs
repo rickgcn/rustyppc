@@ -114,13 +114,43 @@ impl SerialConsoleHandle {
         self.shared.tx_seq.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Formats buffered guest serial TX bytes as displayable text (normalizing CRLF/CR/BS).
+    /// Formats buffered guest serial TX bytes as displayable text (normalizing CRLF/CR/BS and
+    /// stripping ANSI/VT100 CSI escape sequences emitted by firmware consoles).
     pub fn output_text(&self) -> String {
+        #[derive(Clone, Copy)]
+        enum EscState {
+            Normal,
+            Esc,
+            Csi,
+        }
+
         let guard = self.shared.tx_log.lock().unwrap();
         let mut out = String::with_capacity(guard.len());
         let mut prev_cr = false;
+        let mut esc = EscState::Normal;
         for &b in guard.iter() {
+            match esc {
+                EscState::Esc => {
+                    if b == b'[' {
+                        esc = EscState::Csi;
+                    } else {
+                        esc = EscState::Normal;
+                    }
+                    continue;
+                }
+                EscState::Csi => {
+                    if (0x40..=0x7E).contains(&b) {
+                        esc = EscState::Normal;
+                    }
+                    continue;
+                }
+                EscState::Normal => {}
+            }
             match b {
+                0x1B => {
+                    esc = EscState::Esc;
+                    prev_cr = false;
+                }
                 b'\r' => {
                     out.push('\n');
                     prev_cr = true;
@@ -1041,7 +1071,7 @@ mod tests {
         let rx_flag = Arc::new(AtomicBool::new(false));
         backend.set_rx_notify(Arc::clone(&rx_flag));
 
-        for &b in b"0 > \r\n" {
+        for &b in b"0 > \x1b[4C\x1b[J\r\n" {
             backend.write_tx(b);
         }
         assert!(woke.load(Ordering::Acquire));

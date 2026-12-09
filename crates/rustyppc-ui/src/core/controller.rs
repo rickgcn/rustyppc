@@ -352,6 +352,11 @@ impl AppController {
         self.selected_slug.as_deref()
     }
 
+    pub fn selected_profile(&self) -> Option<&VmProfile> {
+        let slug = self.selected_slug.as_deref()?;
+        self.library.get(slug)
+    }
+
     pub fn search_query(&self) -> &str {
         &self.search_query
     }
