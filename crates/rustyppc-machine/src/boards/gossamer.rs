@@ -20,8 +20,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rustyppc_core::addr::AddrRange;
-use rustyppc_core::bus::{BusFault, BusResult, MmioDevice};
+use rustyppc_core::addr::{AddrRange, PhysAddr};
+use rustyppc_core::bus::{BusFault, BusResult, MemoryBus, MmioDevice};
 use rustyppc_core::endian::{self, AccessSize};
 use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::{
@@ -58,7 +58,9 @@ use crate::catalog::machine::{
     CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology, RomSpec,
     SlotDescriptor,
 };
-use crate::machine::{BuildError, BuildResources, Machine, MachineBuilder, StepOutcome};
+use crate::machine::{
+    BatchOutcome, BuildError, BuildResources, Machine, MachineBuilder, StepOutcome,
+};
 use crate::runtime::address_space::AddressSpace;
 use crate::runtime::memory::GuestMemory;
 use crate::runtime::power::PowerControl;
@@ -191,10 +193,240 @@ impl MmioDevice for GossamerBoardId {
     fn reset(&mut self, _hard: bool) {}
 }
 
+/// Converts Gossamer 266.67 MHz (`800_000_000 / 3` Hz) core cycles to exact ceiling nanoseconds,
+/// matching `CPU_CLOCK.time_for_ticks(cycles)` without `u128` division on the hot path.
+#[inline(always)]
+const fn cpu_cycles_to_ns(cycles: u64) -> VirtTime {
+    const FAST_LIMIT: u64 = (u64::MAX - 3) / 15;
+    if cycles <= FAST_LIMIT {
+        VirtTime::from_nanos((cycles * 15 + 3) >> 2)
+    } else {
+        CPU_CLOCK.time_for_ticks(cycles)
+    }
+}
+
+/// Returns the earliest core cycle `c` for which `cpu_cycles_to_ns(c).as_nanos() >= deadline_ns`.
+#[inline]
+const fn deadline_ns_to_cpu_cycles(deadline_ns: u64) -> u64 {
+    if deadline_ns == 0 {
+        return 0;
+    }
+    if deadline_ns == u64::MAX {
+        return u64::MAX;
+    }
+    let cycles = ((deadline_ns as u128) * 4 + 11) / 15;
+    if cycles > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        cycles as u64
+    }
+}
+
+/// Direct RAM/ROM bus adapter used inside [`GossamerBoard::step_batch`].
+///
+/// Routes installed SDRAM and the 8 MiB `RCS0#` ROM window directly without scanning
+/// [`AddressSpace`]. Any other physical access synchronizes the board's exact pre-instruction
+/// virtual timestamp into [`HeathrowIrq`] and [`Grackle`] before forwarding to [`AddressSpace`]
+/// and sets `mmio_touched` so the batch loop refreshes device deadlines immediately.
+struct GossamerBus<'a> {
+    ram: &'a GuestMemory,
+    ram_len: u64,
+    rom: &'a [u8],
+    bus: &'a mut AddressSpace,
+    grackle: &'a Grackle,
+    irq: &'a HeathrowIrq,
+    now: VirtTime,
+    cpu_cycles: u64,
+    mmio_touched: bool,
+}
+
+impl GossamerBus<'_> {
+    #[cold]
+    #[inline(never)]
+    fn sync_mmio(&mut self) {
+        let target = cpu_cycles_to_ns(self.cpu_cycles);
+        if target > self.now {
+            self.now = target;
+        }
+        self.irq.set_now(self.now);
+        self.grackle.set_now(self.now);
+        self.mmio_touched = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u8_mmio(&mut self, addr: PhysAddr) -> BusResult<u8> {
+        self.sync_mmio();
+        self.bus.read_u8(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u16_mmio(&mut self, addr: PhysAddr) -> BusResult<u16> {
+        self.sync_mmio();
+        self.bus.read_u16(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u32_mmio(&mut self, addr: PhysAddr) -> BusResult<u32> {
+        self.sync_mmio();
+        self.bus.read_u32(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u64_mmio(&mut self, addr: PhysAddr) -> BusResult<u64> {
+        self.sync_mmio();
+        self.bus.read_u64(addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u8_mmio(&mut self, addr: PhysAddr, val: u8) -> BusResult<()> {
+        self.sync_mmio();
+        self.bus.write_u8(addr, val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u16_mmio(&mut self, addr: PhysAddr, val: u16) -> BusResult<()> {
+        self.sync_mmio();
+        self.bus.write_u16(addr, val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u32_mmio(&mut self, addr: PhysAddr, val: u32) -> BusResult<()> {
+        self.sync_mmio();
+        self.bus.write_u32(addr, val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u64_mmio(&mut self, addr: PhysAddr, val: u64) -> BusResult<()> {
+        self.sync_mmio();
+        self.bus.write_u64(addr, val)
+    }
+}
+
+impl MemoryBus for GossamerBus<'_> {
+    #[inline(always)]
+    fn read_u8(&mut self, addr: PhysAddr) -> BusResult<u8> {
+        let pa = addr.raw();
+        if pa < self.ram_len {
+            return self.ram.read_u8_at(pa as usize);
+        }
+        if (ROM_MIRROR_BASE..=0xFFFF_FFFF).contains(&pa) {
+            let off = (pa as usize) & (GOSSAMER_ROM_SIZE - 1);
+            if let Some(&b) = self.rom.get(off) {
+                return Ok(b);
+            }
+        }
+        self.read_u8_mmio(addr)
+    }
+
+    #[inline(always)]
+    fn read_u16(&mut self, addr: PhysAddr) -> BusResult<u16> {
+        let pa = addr.raw();
+        if pa.checked_add(2).is_some_and(|end| end <= self.ram_len) {
+            return self.ram.read_u16_be_at(pa as usize);
+        }
+        if pa >= ROM_MIRROR_BASE && pa.checked_add(2).is_some_and(|end| end <= 0x1_0000_0000) {
+            let off = (pa as usize) & (GOSSAMER_ROM_SIZE - 1);
+            if let Some(s) = self.rom.get(off..).and_then(|t| t.get(..2)) {
+                return Ok(u16::from_be_bytes([s[0], s[1]]));
+            }
+        }
+        self.read_u16_mmio(addr)
+    }
+
+    #[inline(always)]
+    fn read_u32(&mut self, addr: PhysAddr) -> BusResult<u32> {
+        let pa = addr.raw();
+        if pa.checked_add(4).is_some_and(|end| end <= self.ram_len) {
+            return self.ram.read_u32_be_at(pa as usize);
+        }
+        if pa >= ROM_MIRROR_BASE && pa.checked_add(4).is_some_and(|end| end <= 0x1_0000_0000) {
+            let off = (pa as usize) & (GOSSAMER_ROM_SIZE - 1);
+            if let Some(s) = self.rom.get(off..).and_then(|t| t.get(..4)) {
+                return Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
+            }
+        }
+        self.read_u32_mmio(addr)
+    }
+
+    #[inline(always)]
+    fn read_u64(&mut self, addr: PhysAddr) -> BusResult<u64> {
+        let pa = addr.raw();
+        if pa.checked_add(8).is_some_and(|end| end <= self.ram_len) {
+            return self.ram.read_u64_be_at(pa as usize);
+        }
+        if pa >= ROM_MIRROR_BASE && pa.checked_add(8).is_some_and(|end| end <= 0x1_0000_0000) {
+            let off = (pa as usize) & (GOSSAMER_ROM_SIZE - 1);
+            if let Some(s) = self.rom.get(off..).and_then(|t| t.get(..8)) {
+                return Ok(u64::from_be_bytes([
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ]));
+            }
+        }
+        self.read_u64_mmio(addr)
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, addr: PhysAddr, val: u8) -> BusResult<()> {
+        let pa = addr.raw();
+        if pa < self.ram_len {
+            return self.ram.write_u8_at(pa as usize, val);
+        }
+        if (ROM_MIRROR_BASE..=0xFFFF_FFFF).contains(&pa) {
+            return Ok(());
+        }
+        self.write_u8_mmio(addr, val)
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, addr: PhysAddr, val: u16) -> BusResult<()> {
+        let pa = addr.raw();
+        if pa.checked_add(2).is_some_and(|end| end <= self.ram_len) {
+            return self.ram.write_u16_be_at(pa as usize, val);
+        }
+        if pa >= ROM_MIRROR_BASE && pa.checked_add(2).is_some_and(|end| end <= 0x1_0000_0000) {
+            return Ok(());
+        }
+        self.write_u16_mmio(addr, val)
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, addr: PhysAddr, val: u32) -> BusResult<()> {
+        let pa = addr.raw();
+        if pa.checked_add(4).is_some_and(|end| end <= self.ram_len) {
+            return self.ram.write_u32_be_at(pa as usize, val);
+        }
+        if pa >= ROM_MIRROR_BASE && pa.checked_add(4).is_some_and(|end| end <= 0x1_0000_0000) {
+            return Ok(());
+        }
+        self.write_u32_mmio(addr, val)
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, addr: PhysAddr, val: u64) -> BusResult<()> {
+        let pa = addr.raw();
+        if pa.checked_add(8).is_some_and(|end| end <= self.ram_len) {
+            return self.ram.write_u64_be_at(pa as usize, val);
+        }
+        if pa >= ROM_MIRROR_BASE && pa.checked_add(8).is_some_and(|end| end <= 0x1_0000_0000) {
+            return Ok(());
+        }
+        self.write_u64_mmio(addr, val)
+    }
+}
+
 /// Executable Power Macintosh G3 (Beige) board instance.
 pub struct GossamerBoard {
     cpu: Cpu,
     ram: Arc<GuestMemory>,
+    rom: Arc<[u8]>,
     bus: AddressSpace,
     grackle: Grackle,
     irq: Arc<HeathrowIrq>,
@@ -331,7 +563,7 @@ impl Machine for GossamerBoard {
     }
 
     fn step_one(&mut self) -> StepOutcome {
-        let status = self.cpu.step(&mut self.bus, self.irq.as_ref());
+        let status = self.cpu.step(&mut self.bus, &*self.irq);
         let step_cycles = match status {
             StepStatus::Retired { cycles } => u64::from(cycles.max(1)),
             StepStatus::Idle => 1,
@@ -339,7 +571,7 @@ impl Machine for GossamerBoard {
         };
         if step_cycles > 0 {
             self.cpu_cycles = self.cpu_cycles.saturating_add(step_cycles);
-            let target = CPU_CLOCK.time_for_ticks(self.cpu_cycles);
+            let target = cpu_cycles_to_ns(self.cpu_cycles);
             if target > self.now {
                 self.now = target;
             }
@@ -350,6 +582,143 @@ impl Machine for GossamerBoard {
             cpu: CpuId(0),
             status,
             power,
+        }
+    }
+
+    fn step_batch(&mut self, max_steps: u32) -> BatchOutcome {
+        if max_steps == 0 {
+            return BatchOutcome {
+                cpu: CpuId(0),
+                steps_retired: 0,
+                cycles_retired: 0,
+                last_status: StepStatus::Idle,
+                power: None,
+            };
+        }
+
+        // Drain asynchronous host I/O notifications once at batch entry.
+        if self.io_wake.load(Ordering::Acquire) && self.io_wake.swap(false, Ordering::AcqRel) {
+            self.irq.set_now(self.now);
+            self.grackle.set_now(self.now);
+            self.grackle.tick(self.now);
+        }
+
+        let mut next_event_cycle = deadline_ns_to_cpu_cycles(self.grackle.next_deadline_ns());
+        if self.grackle.is_tick_due(self.now) {
+            self.irq.set_now(self.now);
+            self.grackle.tick(self.now);
+            next_event_cycle = deadline_ns_to_cpu_cycles(self.grackle.next_deadline_ns());
+        }
+
+        let mut steps_retired = 0u32;
+        let mut cycles_retired = 0u64;
+        let mut last_status = StepStatus::Idle;
+        let mut remaining = max_steps;
+
+        let Cpu::Ppc32(core) = &mut self.cpu;
+        let ram_len = self.ram.len() as u64;
+        let mut gbus = GossamerBus {
+            ram: &self.ram,
+            ram_len,
+            rom: &self.rom,
+            bus: &mut self.bus,
+            grackle: &self.grackle,
+            irq: &self.irq,
+            now: self.now,
+            cpu_cycles: self.cpu_cycles,
+            mmio_touched: false,
+        };
+
+        while remaining > 0 {
+            let cycles_to_event = next_event_cycle.saturating_sub(gbus.cpu_cycles).max(1);
+            let chunk = u64::from(remaining).min(cycles_to_event) as u32;
+
+            let mut stop_batch = false;
+            for _ in 0..chunk {
+                let pre_now = gbus.now.max(cpu_cycles_to_ns(gbus.cpu_cycles));
+                core.set_now(pre_now);
+
+                let status = core.step(&mut gbus, &*self.irq);
+                last_status = status;
+
+                let step_cycles = match status {
+                    StepStatus::Retired { cycles } => {
+                        steps_retired = steps_retired.saturating_add(1);
+                        cycles_retired = cycles_retired.saturating_add(u64::from(cycles));
+                        u64::from(cycles.max(1))
+                    }
+                    StepStatus::Idle => {
+                        stop_batch = true;
+                        1
+                    }
+                    StepStatus::Checkstop => {
+                        stop_batch = true;
+                        0
+                    }
+                };
+
+                if step_cycles > 0 {
+                    gbus.cpu_cycles = gbus.cpu_cycles.saturating_add(step_cycles);
+                    let tb_tick = gbus.cpu_cycles >> 4;
+                    if tb_tick > self.last_tb_tick {
+                        let delta = tb_tick - self.last_tb_tick;
+                        self.last_tb_tick = tb_tick;
+                        core.tick_timebase(delta);
+                    }
+                }
+
+                remaining -= 1;
+
+                if stop_batch || gbus.mmio_touched || gbus.cpu_cycles >= next_event_cycle {
+                    break;
+                }
+            }
+
+            let target = cpu_cycles_to_ns(gbus.cpu_cycles);
+            if target > gbus.now {
+                gbus.now = target;
+            }
+
+            if gbus.mmio_touched || stop_batch || gbus.cpu_cycles >= next_event_cycle {
+                gbus.mmio_touched = false;
+                let now = gbus.now;
+                core.set_now(now);
+                self.irq.set_now(now);
+                self.grackle.set_now(now);
+                if self.grackle.is_tick_due(now) {
+                    self.grackle.tick(now);
+                }
+                if let Some(power) = self.power.take() {
+                    self.now = gbus.now;
+                    self.cpu_cycles = gbus.cpu_cycles;
+                    return BatchOutcome {
+                        cpu: CpuId(0),
+                        steps_retired,
+                        cycles_retired,
+                        last_status,
+                        power: Some(power),
+                    };
+                }
+                if stop_batch {
+                    break;
+                }
+                next_event_cycle = deadline_ns_to_cpu_cycles(self.grackle.next_deadline_ns());
+            }
+        }
+
+        self.now = gbus.now;
+        self.cpu_cycles = gbus.cpu_cycles;
+        let now = self.now;
+        core.set_now(now);
+        self.irq.set_now(now);
+        self.grackle.set_now(now);
+
+        BatchOutcome {
+            cpu: CpuId(0),
+            steps_retired,
+            cycles_retired,
+            last_status,
+            power: self.power.take(),
         }
     }
 
@@ -580,7 +949,7 @@ impl MachineBuilder for GossamerBuilder {
         bus.map_rom(
             AddrRange::new(ROM_MAIN_BASE, rom_len_u64).expect("valid ROM main range"),
             20,
-            rom,
+            Arc::clone(&rom),
             false,
         );
 
@@ -603,6 +972,7 @@ impl MachineBuilder for GossamerBuilder {
         let board = GossamerBoard {
             cpu,
             ram,
+            rom,
             bus,
             grackle,
             irq,
@@ -636,5 +1006,98 @@ mod tests {
                 "missing PC100 SPD profile for allowed DIMM size {size_mib} MiB"
             );
         }
+    }
+
+    #[test]
+    fn fast_clock_math_matches_clock_domain_and_deadline_boundaries() {
+        for cycles in 0..4096u64 {
+            assert_eq!(cpu_cycles_to_ns(cycles), CPU_CLOCK.time_for_ticks(cycles));
+        }
+        for cycles in [1_000_000u64, 1_000_000_000, 100_000_000_000] {
+            assert_eq!(cpu_cycles_to_ns(cycles), CPU_CLOCK.time_for_ticks(cycles));
+        }
+        for deadline_ns in 1..4096u64 {
+            let c = deadline_ns_to_cpu_cycles(deadline_ns);
+            assert!(cpu_cycles_to_ns(c).as_nanos() >= deadline_ns);
+            assert!(cpu_cycles_to_ns(c - 1).as_nanos() < deadline_ns);
+        }
+        assert_eq!(deadline_ns_to_cpu_cycles(0), 0);
+        assert_eq!(deadline_ns_to_cpu_cycles(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn step_batch_is_bit_identical_to_step_one_across_ram_rom_tb_and_mmio() {
+        let mut rom_bytes = vec![0u8; GOSSAMER_ROM_SIZE];
+        // Synthetic reset vector at 0xFFF0_0100 (offset 0x0030_0100 inside 4 MiB ROM):
+        //   0x00: lis   r3, 0xFF00       ; Board ID MMIO base
+        //   0x04: lhz   r4, 4(r3)        ; MMIO read -> 0x300C
+        //   0x08: li    r5, 0x1000       ; RAM cursor
+        //   0x0C: li    r6, 200          ; loop counter
+        //   0x10: mtctr r6
+        //   loop (0x14):
+        //   0x14: mftb  r7               ; read TBL (depends on exact 16:1 TB cadence)
+        //   0x18: add   r4, r4, r7
+        //   0x1C: stwu  r4, 4(r5)        ; RAM store
+        //   0x20: lwz   r8, 0(r5)        ; RAM load
+        //   0x24: add   r4, r4, r8
+        //   0x28: bdnz  -20              ; branch back to 0x14
+        //   0x2C: b     0                ; spin forever
+        let enc_spr = |spr_num: u16| -> u32 {
+            let lo = u32::from(spr_num & 0x1F);
+            let hi = u32::from((spr_num >> 5) & 0x1F);
+            (lo << 5) | hi
+        };
+        let prog: [u32; 12] = [
+            (15 << 26) | (3 << 21) | 0xFF00,
+            (40 << 26) | (4 << 21) | (3 << 16) | 4,
+            (14 << 26) | (5 << 21) | 0x1000,
+            (14 << 26) | (6 << 21) | 200,
+            (31 << 26) | (6 << 21) | (enc_spr(9) << 11) | (467 << 1),
+            (31 << 26) | (7 << 21) | (enc_spr(268) << 11) | (371 << 1),
+            (31 << 26) | (4 << 21) | (4 << 16) | (7 << 11) | (266 << 1),
+            (37 << 26) | (4 << 21) | (5 << 16) | 4,
+            (32 << 26) | (8 << 21) | (5 << 16),
+            (31 << 26) | (4 << 21) | (4 << 16) | (8 << 11) | (266 << 1),
+            (16 << 26) | (16 << 21) | ((-20i16 as u16 as u32) & 0xFFFC),
+            (18 << 26),
+        ];
+        let base = 0x0030_0100usize;
+        for (i, word) in prog.iter().enumerate() {
+            rom_bytes[base + i * 4..base + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let rom: Arc<[u8]> = Arc::from(rom_bytes);
+
+        let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+        spec.dimm_mib = vec![32];
+
+        let mut m_single = GossamerBuilder
+            .build(&spec, BuildResources::with_rom(Arc::clone(&rom)))
+            .unwrap();
+        let mut m_batch = GossamerBuilder
+            .build(&spec, BuildResources::with_rom(rom))
+            .unwrap();
+
+        let total_steps = 1500u32;
+        for _ in 0..total_steps {
+            let out = m_single.step_one();
+            assert!(matches!(out.status, StepStatus::Retired { .. }));
+        }
+        let mut remaining = total_steps;
+        while remaining > 0 {
+            let batch = m_batch.step_batch(remaining.min(384));
+            assert!(matches!(batch.last_status, StepStatus::Retired { .. }));
+            remaining -= batch.steps_retired;
+        }
+
+        assert_eq!(m_single.now(), m_batch.now());
+        let Cpu::Ppc32(c1) = m_single.cpu(CpuId(0)).unwrap();
+        let Cpu::Ppc32(c2) = m_batch.cpu(CpuId(0)).unwrap();
+        assert_eq!(c1.state().pc, c2.state().pc);
+        assert_eq!(c1.state().gpr, c2.state().gpr);
+        assert_eq!(c1.state().cr, c2.state().cr);
+        assert_eq!(c1.state().ctr, c2.state().ctr);
+        assert_eq!(c1.state().tb, c2.state().tb);
+        assert_eq!(c1.state().dec, c2.state().dec);
+        assert_eq!(c1.state().cycles, c2.state().cycles);
     }
 }

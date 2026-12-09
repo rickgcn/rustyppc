@@ -35,6 +35,16 @@ pub struct StepOutcome {
     pub power: Option<PowerRequest>,
 }
 
+/// Summary of executing up to `max_steps` architectural steps in a single [`Machine::step_batch`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub cpu: CpuId,
+    pub steps_retired: u32,
+    pub cycles_retired: u64,
+    pub last_status: StepStatus,
+    pub power: Option<PowerRequest>,
+}
+
 /// External host-supplied resources passed into [`MachineBuilder::build`] alongside [`MachineSpec`].
 #[derive(Default)]
 pub struct BuildResources {
@@ -138,6 +148,40 @@ pub trait Machine: Snapshotable + Send {
 
     /// Executes one architectural step, advances clocks and due timers, and polls power requests.
     fn step_one(&mut self) -> StepOutcome;
+
+    /// Executes up to `max_steps` architectural steps in a tight downcount-to-next-event batch,
+    /// stopping early on [`StepStatus::Idle`], [`StepStatus::Checkstop`], or any [`PowerRequest`].
+    fn step_batch(&mut self, max_steps: u32) -> BatchOutcome {
+        let mut steps_retired = 0u32;
+        let mut cycles_retired = 0u64;
+        let mut cpu = CpuId(0);
+        let mut last_status = StepStatus::Idle;
+        for _ in 0..max_steps {
+            let out = self.step_one();
+            cpu = out.cpu;
+            last_status = out.status;
+            if let StepStatus::Retired { cycles } = out.status {
+                steps_retired = steps_retired.saturating_add(1);
+                cycles_retired = cycles_retired.saturating_add(u64::from(cycles));
+            }
+            if out.power.is_some() || !matches!(out.status, StepStatus::Retired { .. }) {
+                return BatchOutcome {
+                    cpu,
+                    steps_retired,
+                    cycles_retired,
+                    last_status,
+                    power: out.power,
+                };
+            }
+        }
+        BatchOutcome {
+            cpu,
+            steps_retired,
+            cycles_retired,
+            last_status,
+            power: None,
+        }
+    }
 
     /// Fast-forwards virtual time during low-power idle, ticking timebases and firing due timers.
     fn advance_idle(&mut self, target: VirtTime);
