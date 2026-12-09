@@ -124,7 +124,7 @@ pub const GOSSAMER_DESCRIPTOR: MachineDescriptor = MachineDescriptor {
     },
     memory: MemoryTopology {
         dimm_slots: 3,
-        allowed_dimm_mib: &[0, 16, 32, 64, 128, 256],
+        allowed_dimm_mib: &[0, 8, 16, 32, 64, 128, 256],
         min_total_mib: 32,
         max_total_mib: 768,
     },
