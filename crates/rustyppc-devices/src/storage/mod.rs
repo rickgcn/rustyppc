@@ -4,6 +4,7 @@
 //! to host filesystem I/O or container formats.
 
 pub mod ata;
+pub mod atapi;
 
 use std::fmt;
 
