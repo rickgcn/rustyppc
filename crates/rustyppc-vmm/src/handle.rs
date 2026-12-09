@@ -6,6 +6,7 @@ use std::thread::JoinHandle;
 use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
 use rustyppc_debug::trace::TraceFilter;
+use rustyppc_devices::input::HostInputEvent;
 use rustyppc_machine::catalog::machine::MachineId;
 use rustyppc_machine::machine::StepOutcome;
 
@@ -112,6 +113,26 @@ impl VmHandle {
             bytes: owned,
             reply,
         })
+    }
+
+    /// Enqueues a host keyboard or mouse event for delivery on the VM worker thread.
+    ///
+    /// Returns immediately without waiting for the worker slice so UI threads never block on
+    /// emulation; when the worker is parked idle it wakes promptly to process the event.
+    pub fn send_input(&self, event: HostInputEvent) -> Result<(), VmmError> {
+        let tx = self.cmd_tx.as_ref().ok_or(VmmError::WorkerDisconnected)?;
+        tx.send(WorkerCommand::Input(event))
+            .map_err(|_| VmmError::WorkerDisconnected)
+    }
+
+    /// Exports the machine's current NVRAM contents, if the board provides battery-backed NVRAM.
+    pub fn export_nvram(&self) -> Result<Option<Vec<u8>>, VmmError> {
+        self.call_plain(WorkerCommand::ExportNvram)
+    }
+
+    /// Exports the machine's current PRAM contents, if the board provides battery-backed PRAM.
+    pub fn export_pram(&self) -> Result<Option<Vec<u8>>, VmmError> {
+        self.call_plain(WorkerCommand::ExportPram)
     }
 
     /// Stops and joins the underlying VM worker thread idempotently.

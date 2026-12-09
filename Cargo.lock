@@ -186,6 +186,7 @@ dependencies = [
  "rustyppc-core",
  "rustyppc-cpu",
  "rustyppc-debug",
+ "rustyppc-devices",
  "rustyppc-machine",
 ]
 

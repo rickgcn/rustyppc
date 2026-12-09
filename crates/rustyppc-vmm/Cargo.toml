@@ -10,6 +10,7 @@ license.workspace = true
 rustyppc-core = { path = "../rustyppc-core" }
 rustyppc-cpu = { path = "../rustyppc-cpu" }
 rustyppc-debug = { path = "../rustyppc-debug" }
+rustyppc-devices = { path = "../rustyppc-devices" }
 rustyppc-machine = { path = "../rustyppc-machine" }
 
 [lints]

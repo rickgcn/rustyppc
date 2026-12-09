@@ -11,6 +11,7 @@ use rustyppc_debug::breakpoint::BreakpointSet;
 use rustyppc_debug::gdb::{DebugTarget, GdbAction, GdbSession, StopReason};
 use rustyppc_debug::inspect::{self, InspectError, WritePolicy};
 use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceRing, TraceSubsystem};
+use rustyppc_devices::input::HostInputEvent;
 use rustyppc_machine::machine::{Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
 
@@ -54,6 +55,9 @@ pub(crate) enum WorkerCommand {
         bytes: Vec<u8>,
         reply: SyncSender<Result<GdbFeedOutput, VmmError>>,
     },
+    Input(HostInputEvent),
+    ExportNvram(SyncSender<Option<Vec<u8>>>),
+    ExportPram(SyncSender<Option<Vec<u8>>>),
     Shutdown(SyncSender<()>),
 }
 
@@ -372,6 +376,15 @@ impl VmWorker {
             WorkerCommand::GdbFeed { bytes, reply } => {
                 let res = self.handle_gdb_feed(&bytes);
                 let _ = reply.send(res);
+            }
+            WorkerCommand::Input(event) => {
+                self.machine.inject_input(event);
+            }
+            WorkerCommand::ExportNvram(reply) => {
+                let _ = reply.send(self.machine.export_nvram());
+            }
+            WorkerCommand::ExportPram(reply) => {
+                let _ = reply.send(self.machine.export_pram());
             }
             WorkerCommand::Shutdown(reply) => {
                 let _ = reply.send(());

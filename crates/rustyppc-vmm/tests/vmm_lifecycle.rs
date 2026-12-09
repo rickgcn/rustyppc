@@ -496,3 +496,69 @@ fn multi_vm_concurrent_isolation() {
     }
     assert_eq!(vmm.vm_count(), 0);
 }
+
+#[test]
+fn gossamer_exports_nvram_pram_and_accepts_host_input_via_handle() {
+    use rustyppc_devices::input::{HostInputEvent, HostKey};
+    use rustyppc_machine::boards::gossamer::{GOSSAMER_ID, GOSSAMER_ROM_SIZE};
+    use rustyppc_machine::boards::register_default_boards;
+
+    let mut factory = MachineFactory::new();
+    register_default_boards(&mut factory);
+    let mut vmm = Vmm::new(factory, DeviceCatalog::new());
+
+    let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+    spec.dimm_mib = vec![64, 0, 0];
+    spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+
+    let mut initial_nvram = vec![0u8; 8192];
+    initial_nvram[0x1800] = 0x12;
+    initial_nvram[0x1801] = 0x75;
+    let mut initial_pram = vec![0u8; 256];
+    initial_pram[0x10] = 0xAB;
+
+    let rom = Arc::<[u8]>::from(vec![0u8; GOSSAMER_ROM_SIZE]);
+    let resources = BuildResources::with_rom(rom)
+        .with_nvram(initial_nvram.clone())
+        .with_pram(initial_pram.clone());
+
+    let (vm_id, events) = vmm.create_vm(&spec, resources, fast_options()).unwrap();
+    let handle = vmm.vm(vm_id).unwrap();
+
+    handle
+        .send_input(HostInputEvent::Key {
+            key: HostKey::LeftCommand,
+            pressed: true,
+        })
+        .unwrap();
+    assert_eq!(
+        handle.export_nvram().unwrap().as_deref(),
+        Some(initial_nvram.as_slice())
+    );
+    assert_eq!(
+        handle.export_pram().unwrap().as_deref(),
+        Some(initial_pram.as_slice())
+    );
+
+    // Hard reset preserves battery-backed NVRAM/PRAM; pause at reset vector for snapshot test.
+    handle.reset(true).unwrap();
+    assert_eq!(
+        handle.export_nvram().unwrap().as_deref(),
+        Some(initial_nvram.as_slice())
+    );
+    assert_eq!(
+        handle.export_pram().unwrap().as_deref(),
+        Some(initial_pram.as_slice())
+    );
+    assert!(
+        handle
+            .add_exec_breakpoint(EffAddr::from_u32(0xFFF0_0100), None)
+            .unwrap()
+    );
+    handle.start().unwrap();
+    let _ = wait_for_event(&events, |e| matches!(e, VmmEvent::BreakpointHit { .. }));
+    let snap = handle.save_snapshot().unwrap();
+    handle.restore_snapshot(snap).unwrap();
+
+    vmm.destroy_vm(vm_id).unwrap();
+}
