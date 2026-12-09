@@ -22,7 +22,9 @@
 //!   implemented here; `FCR` (`0x34..=0x3F`), `DBDMA` channels, `ESCC`, `VIA`, and `NVRAM` are
 //!   owned by sibling modules and the enclosing Heathrow ASIC.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rustyppc_core::bus::{BusFault, BusResult};
 use rustyppc_core::endian::AccessSize;
@@ -30,6 +32,8 @@ use rustyppc_core::irq::{CpuId, InterruptController, IrqId, IrqSink};
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
+use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 /// Standard Heathrow IRQ line assignments on Gossamer (`G3DEVNOTE`, Apple Heathrow).
 pub mod line {
@@ -137,10 +141,20 @@ impl IrqBank {
 }
 
 /// Lock-free 64-line Apple Heathrow interrupt controller.
-#[derive(Debug)]
 pub struct HeathrowIrq {
     low: IrqBank,
     high: IrqBank,
+    clock_ns: AtomicU64,
+    trace: OnceLock<Arc<dyn TraceSink>>,
+}
+
+impl fmt::Debug for HeathrowIrq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeathrowIrq")
+            .field("low", &self.low)
+            .field("high", &self.high)
+            .finish()
+    }
 }
 
 impl Default for HeathrowIrq {
@@ -158,7 +172,21 @@ impl HeathrowIrq {
         Self {
             low: IrqBank::new(level_mask_low),
             high: IrqBank::new(level_mask_high),
+            clock_ns: AtomicU64::new(0),
+            trace: OnceLock::new(),
         }
+    }
+
+    pub fn attach_trace(&self, trace: Arc<dyn TraceSink>) {
+        let _ = self.trace.set(trace);
+    }
+
+    pub fn set_now(&self, now: VirtTime) {
+        self.clock_ns.store(now.as_nanos(), Ordering::Relaxed);
+    }
+
+    fn now(&self) -> VirtTime {
+        VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed))
     }
 
     /// Reads a Heathrow interrupt register at BAR0 offset `0x10..=0x2F` (little-endian PCI value).
@@ -189,7 +217,19 @@ impl HeathrowIrq {
         match offset {
             0x10 | 0x1C | 0x20 | 0x2C => Ok(()), // Events and Levels are read-only.
             0x14 => {
-                self.high.mask.store(val, Ordering::Release);
+                let prev = self.high.mask.swap(val, Ordering::AcqRel);
+                if prev != val
+                    && let Some(trace) = self.trace.get()
+                    && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Debug)
+                {
+                    trace.record(
+                        self.now(),
+                        None,
+                        TraceSubsystem::IRQ,
+                        TraceLevel::Debug,
+                        TraceKind::Text(format!("high mask {prev:#010X} -> {val:#010X}")),
+                    );
+                }
                 Ok(())
             }
             0x18 => {
@@ -197,7 +237,19 @@ impl HeathrowIrq {
                 Ok(())
             }
             0x24 => {
-                self.low.mask.store(val, Ordering::Release);
+                let prev = self.low.mask.swap(val, Ordering::AcqRel);
+                if prev != val
+                    && let Some(trace) = self.trace.get()
+                    && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Debug)
+                {
+                    trace.record(
+                        self.now(),
+                        None,
+                        TraceSubsystem::IRQ,
+                        TraceLevel::Debug,
+                        TraceKind::Text(format!("low mask {prev:#010X} -> {val:#010X}")),
+                    );
+                }
                 Ok(())
             }
             0x28 => {
@@ -239,6 +291,17 @@ impl IrqSink for HeathrowIrq {
         } else if irq.0 < 64 {
             self.high.set_level(1u32 << (irq.0 - 32), high);
         }
+        if let Some(trace) = self.trace.get()
+            && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Trace)
+        {
+            trace.record(
+                self.now(),
+                None,
+                TraceSubsystem::IRQ,
+                TraceLevel::Trace,
+                TraceKind::Irq { irq, high },
+            );
+        }
     }
 
     fn pulse(&self, irq: IrqId) {
@@ -246,6 +309,17 @@ impl IrqSink for HeathrowIrq {
             self.low.pulse(1u32 << irq.0);
         } else if irq.0 < 64 {
             self.high.pulse(1u32 << (irq.0 - 32));
+        }
+        if let Some(trace) = self.trace.get()
+            && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Trace)
+        {
+            trace.record(
+                self.now(),
+                None,
+                TraceSubsystem::IRQ,
+                TraceLevel::Trace,
+                TraceKind::Irq { irq, high: true },
+            );
         }
     }
 }

@@ -16,6 +16,7 @@ use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
 use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::pci::bus::PciBus;
 use crate::pci::{PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
@@ -175,6 +176,7 @@ struct GrackleState {
     config_addr: u32,
     last_tick_now: VirtTime,
     pci_bus: PciBus,
+    trace: Arc<dyn TraceSink>,
 }
 
 impl GrackleState {
@@ -189,6 +191,7 @@ impl GrackleState {
             config_addr: 0,
             last_tick_now: VirtTime::ZERO,
             pci_bus,
+            trace: Arc::new(NullTrace),
         }
     }
 
@@ -221,39 +224,90 @@ impl GrackleState {
         (self.host_read_u32(0xA8) & PICR1_TEA_EN) != 0
     }
 
-    fn master_abort_read(&self, size: AccessSize) -> BusResult<u64> {
-        if self.tea_enabled() {
+    fn master_abort_read(&self, now: VirtTime, addr: u64, size: AccessSize) -> BusResult<u64> {
+        let tea = self.tea_enabled();
+        let lvl = if tea {
+            TraceLevel::Warn
+        } else {
+            TraceLevel::Debug
+        };
+        if self.trace.is_enabled(TraceSubsystem::BRIDGE, lvl) {
+            self.trace.record(
+                now,
+                None,
+                TraceSubsystem::BRIDGE,
+                lvl,
+                TraceKind::Text(format!(
+                    "master abort read[{}] {addr:#010X}{}",
+                    size.byte_len(),
+                    if tea { " (TEA#)" } else { "" }
+                )),
+            );
+        }
+        if tea {
             Err(BusFault::TransferError)
         } else {
             Ok(size.mask())
         }
     }
 
-    fn master_abort_write(&self) -> BusResult<()> {
-        if self.tea_enabled() {
+    fn master_abort_write(
+        &self,
+        now: VirtTime,
+        addr: u64,
+        size: AccessSize,
+        value: u64,
+    ) -> BusResult<()> {
+        let tea = self.tea_enabled();
+        let lvl = if tea {
+            TraceLevel::Warn
+        } else {
+            TraceLevel::Debug
+        };
+        if self.trace.is_enabled(TraceSubsystem::BRIDGE, lvl) {
+            self.trace.record(
+                now,
+                None,
+                TraceSubsystem::BRIDGE,
+                lvl,
+                TraceKind::Text(format!(
+                    "master abort write[{}] {addr:#010X} = {value:#X}{}",
+                    size.byte_len(),
+                    if tea { " (TEA#)" } else { "" }
+                )),
+            );
+        }
+        if tea {
             Err(BusFault::TransferError)
         } else {
             Ok(())
         }
     }
 
-    fn read_pci_mem(&mut self, pci_addr: u32, size: AccessSize) -> BusResult<u64> {
+    fn read_pci_mem(&mut self, now: VirtTime, pci_addr: u32, size: AccessSize) -> BusResult<u64> {
         if size == AccessSize::U64 {
-            let hi = self.read_pci_mem(pci_addr, AccessSize::U32)?;
-            let lo = self.read_pci_mem(pci_addr.wrapping_add(4), AccessSize::U32)?;
+            let hi = self.read_pci_mem(now, pci_addr, AccessSize::U32)?;
+            let lo = self.read_pci_mem(now, pci_addr.wrapping_add(4), AccessSize::U32)?;
             return Ok((hi << 32) | lo);
         }
         match self.pci_bus.read_memory(pci_addr, size) {
             Ok(pci_val) => Ok(endian::swap_for_size(pci_val, size)),
-            Err(BusFault::Unmapped) => self.master_abort_read(size),
+            Err(BusFault::Unmapped) => self.master_abort_read(now, u64::from(pci_addr), size),
             Err(err) => Err(err),
         }
     }
 
-    fn write_pci_mem(&mut self, pci_addr: u32, size: AccessSize, value: u64) -> BusResult<()> {
+    fn write_pci_mem(
+        &mut self,
+        now: VirtTime,
+        pci_addr: u32,
+        size: AccessSize,
+        value: u64,
+    ) -> BusResult<()> {
         if size == AccessSize::U64 {
-            self.write_pci_mem(pci_addr, AccessSize::U32, value >> 32)?;
+            self.write_pci_mem(now, pci_addr, AccessSize::U32, value >> 32)?;
             return self.write_pci_mem(
+                now,
                 pci_addr.wrapping_add(4),
                 AccessSize::U32,
                 value & 0xFFFF_FFFF,
@@ -262,28 +316,37 @@ impl GrackleState {
         let pci_val = endian::swap_for_size(value, size);
         match self.pci_bus.write_memory(pci_addr, size, pci_val) {
             Ok(()) => Ok(()),
-            Err(BusFault::Unmapped) => self.master_abort_write(),
+            Err(BusFault::Unmapped) => {
+                self.master_abort_write(now, u64::from(pci_addr), size, value)
+            }
             Err(err) => Err(err),
         }
     }
 
-    fn read_pci_io(&mut self, pci_io_addr: u32, size: AccessSize) -> BusResult<u64> {
+    fn read_pci_io(&mut self, now: VirtTime, pci_io_addr: u32, size: AccessSize) -> BusResult<u64> {
         if size == AccessSize::U64 {
-            let hi = self.read_pci_io(pci_io_addr, AccessSize::U32)?;
-            let lo = self.read_pci_io(pci_io_addr.wrapping_add(4), AccessSize::U32)?;
+            let hi = self.read_pci_io(now, pci_io_addr, AccessSize::U32)?;
+            let lo = self.read_pci_io(now, pci_io_addr.wrapping_add(4), AccessSize::U32)?;
             return Ok((hi << 32) | lo);
         }
         match self.pci_bus.read_io(pci_io_addr, size) {
             Ok(pci_val) => Ok(endian::swap_for_size(pci_val, size)),
-            Err(BusFault::Unmapped) => self.master_abort_read(size),
+            Err(BusFault::Unmapped) => self.master_abort_read(now, u64::from(pci_io_addr), size),
             Err(err) => Err(err),
         }
     }
 
-    fn write_pci_io(&mut self, pci_io_addr: u32, size: AccessSize, value: u64) -> BusResult<()> {
+    fn write_pci_io(
+        &mut self,
+        now: VirtTime,
+        pci_io_addr: u32,
+        size: AccessSize,
+        value: u64,
+    ) -> BusResult<()> {
         if size == AccessSize::U64 {
-            self.write_pci_io(pci_io_addr, AccessSize::U32, value >> 32)?;
+            self.write_pci_io(now, pci_io_addr, AccessSize::U32, value >> 32)?;
             return self.write_pci_io(
+                now,
                 pci_io_addr.wrapping_add(4),
                 AccessSize::U32,
                 value & 0xFFFF_FFFF,
@@ -292,7 +355,9 @@ impl GrackleState {
         let pci_val = endian::swap_for_size(value, size);
         match self.pci_bus.write_io(pci_io_addr, size, pci_val) {
             Ok(()) => Ok(()),
-            Err(BusFault::Unmapped) => self.master_abort_write(),
+            Err(BusFault::Unmapped) => {
+                self.master_abort_write(now, u64::from(pci_io_addr), size, value)
+            }
             Err(err) => Err(err),
         }
     }
@@ -321,6 +386,10 @@ impl Grackle {
             clock_ns: Arc::new(AtomicU64::new(0)),
             next_deadline_ns: Arc::new(AtomicU64::new(u64::MAX)),
         }
+    }
+
+    pub fn set_trace(&self, trace: Arc<dyn TraceSink>) {
+        self.state.lock().unwrap().trace = trace;
     }
 
     /// Attaches a PCI device at `addr` (slot `00:00.0` is reserved for the host bridge itself).
@@ -513,25 +582,28 @@ impl MmioDevice for GrackleWindow {
             WindowKind::PciMem => {
                 let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = (PCI_MEM_BASE + offset) as u32;
-                let res = st.read_pci_mem(pci_addr, size);
+                let res = st.read_pci_mem(now, pci_addr, size);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
             WindowKind::PciLowMem => {
                 let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = offset as u32;
-                let res = st.read_pci_mem(pci_addr, size);
+                let res = st.read_pci_mem(now, pci_addr, size);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
             WindowKind::PciIo => {
                 let now = st.sync_before_access(&self.clock_ns);
                 let pci_io_addr = offset as u32;
-                let res = st.read_pci_io(pci_io_addr, size);
+                let res = st.read_pci_io(now, pci_io_addr, size);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
-            WindowKind::Unmapped => st.master_abort_read(size),
+            WindowKind::Unmapped => {
+                let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+                st.master_abort_read(now, offset, size)
+            }
         }
     }
 
@@ -559,31 +631,86 @@ impl MmioDevice for GrackleWindow {
                 }
                 let reg = base_reg | ((offset as u8) & 3);
                 let pci_val = endian::swap_for_size(value, size) as u32;
+                let has_dev = st.pci_bus.device(addr).is_some();
                 st.pci_bus.write_config(addr, reg, size, pci_val);
+                if has_dev {
+                    let is_bar_assign = (0x10..=0x27).contains(&reg)
+                        && (reg & 3) == 0
+                        && size == AccessSize::U32
+                        && pci_val != 0
+                        && pci_val != 0xFFFF_FFFF
+                        && pci_val != 0xFFFF_FFFE;
+                    let is_cmd = reg == 0x04 && pci_val != 0;
+                    if (is_bar_assign || is_cmd)
+                        && st.trace.is_enabled(TraceSubsystem::PCI, TraceLevel::Info)
+                    {
+                        let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+                        let msg = if is_bar_assign {
+                            let bar_idx = (reg - 0x10) / 4;
+                            format!(
+                                "{:02X}:{:02X}.{} BAR{bar_idx} <- {pci_val:#010X}",
+                                addr.bus, addr.device, addr.function
+                            )
+                        } else {
+                            format!(
+                                "{:02X}:{:02X}.{} CMD <- {:#06X}",
+                                addr.bus,
+                                addr.device,
+                                addr.function,
+                                pci_val & 0xFFFF
+                            )
+                        };
+                        st.trace.record(
+                            now,
+                            None,
+                            TraceSubsystem::PCI,
+                            TraceLevel::Info,
+                            TraceKind::Text(msg),
+                        );
+                    } else if st.trace.is_enabled(TraceSubsystem::PCI, TraceLevel::Debug) {
+                        let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+                        st.trace.record(
+                            now,
+                            None,
+                            TraceSubsystem::PCI,
+                            TraceLevel::Debug,
+                            TraceKind::Text(format!(
+                                "{:02X}:{:02X}.{} cfg[{reg:#04X}] W[{}] <- {pci_val:#X}",
+                                addr.bus,
+                                addr.device,
+                                addr.function,
+                                size.byte_len()
+                            )),
+                        );
+                    }
+                }
                 Ok(())
             }
             WindowKind::PciMem => {
                 let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = (PCI_MEM_BASE + offset) as u32;
-                let res = st.write_pci_mem(pci_addr, size, value);
+                let res = st.write_pci_mem(now, pci_addr, size, value);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
             WindowKind::PciLowMem => {
                 let now = st.sync_before_access(&self.clock_ns);
                 let pci_addr = offset as u32;
-                let res = st.write_pci_mem(pci_addr, size, value);
+                let res = st.write_pci_mem(now, pci_addr, size, value);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
             WindowKind::PciIo => {
                 let now = st.sync_before_access(&self.clock_ns);
                 let pci_io_addr = offset as u32;
-                let res = st.write_pci_io(pci_io_addr, size, value);
+                let res = st.write_pci_io(now, pci_io_addr, size, value);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
-            WindowKind::Unmapped => st.master_abort_write(),
+            WindowKind::Unmapped => {
+                let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
+                st.master_abort_write(now, offset, size, value)
+            }
         }
     }
 

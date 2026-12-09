@@ -32,6 +32,7 @@ use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
 use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::adb::AdbBus;
 use crate::i2c::I2cBus;
@@ -161,6 +162,7 @@ pub struct Cuda {
     /// Active 7-bit `I2C` slave address for an in-flight streaming read (terminated when host
     /// deasserts `TIP#` high).
     i2c_stream_addr7: Option<u8>,
+    trace: Arc<dyn TraceSink>,
 }
 
 impl Cuda {
@@ -217,7 +219,12 @@ impl Cuda {
             i2c_bus,
             adb_bus,
             i2c_stream_addr7: None,
+            trace: Arc::new(NullTrace),
         }
+    }
+
+    pub fn set_trace(&mut self, trace: Arc<dyn TraceSink>) {
+        self.trace = trace;
     }
 
     pub fn i2c_bus(&self) -> &I2cBus {
@@ -515,8 +522,26 @@ impl Cuda {
                 let adb_cmd = packet.get(1).copied().unwrap_or(0);
                 let adb_data = if packet.len() > 2 { &packet[2..] } else { &[] };
                 self.out_buf.extend_from_slice(&[PKT_ADB, 0x00, adb_cmd]);
-                if let Some(reply) = self.adb_bus.lock().unwrap().execute(adb_cmd, adb_data) {
-                    self.out_buf.extend_from_slice(&reply);
+                let reply = self.adb_bus.lock().unwrap().execute(adb_cmd, adb_data);
+                if let Some(ref bytes) = reply {
+                    self.out_buf.extend_from_slice(bytes);
+                }
+                if self
+                    .trace
+                    .is_enabled(TraceSubsystem::PMU, TraceLevel::Debug)
+                {
+                    let reply_len = reply.as_ref().map_or(0, Vec::len);
+                    self.trace.record(
+                        now,
+                        None,
+                        TraceSubsystem::PMU,
+                        TraceLevel::Debug,
+                        TraceKind::Text(format!(
+                            "Cuda ADB cmd={adb_cmd:#04X} tx={}B rx={}B",
+                            adb_data.len(),
+                            reply_len
+                        )),
+                    );
                 }
             }
             PKT_CUDA => {
@@ -539,7 +564,22 @@ impl Cuda {
             }
             CMD_AUTOPOLL => {
                 if let Some(&en) = args.first() {
-                    self.autopoll = en != 0;
+                    let next = en != 0;
+                    if next != self.autopoll
+                        && self.trace.is_enabled(TraceSubsystem::PMU, TraceLevel::Info)
+                    {
+                        self.trace.record(
+                            now,
+                            None,
+                            TraceSubsystem::PMU,
+                            TraceLevel::Info,
+                            TraceKind::Text(format!(
+                                "Cuda ADB autopoll {}",
+                                if next { "enabled" } else { "disabled" }
+                            )),
+                        );
+                    }
+                    self.autopoll = next;
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
@@ -575,6 +615,15 @@ impl Cuda {
                     let target = u32::from_be_bytes([args[0], args[1], args[2], args[3]]);
                     let elapsed = (now.as_nanos() / 1_000_000_000) as u32;
                     self.rtc_base_secs = target.wrapping_sub(elapsed);
+                    if self.trace.is_enabled(TraceSubsystem::PMU, TraceLevel::Info) {
+                        self.trace.record(
+                            now,
+                            None,
+                            TraceSubsystem::PMU,
+                            TraceLevel::Info,
+                            TraceKind::Text(format!("Cuda RTC set to {target:#010X}")),
+                        );
+                    }
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
@@ -587,10 +636,28 @@ impl Cuda {
                 if args.len() >= 3 {
                     let idx = args[1] as usize;
                     self.pram.lock().unwrap()[idx] = args[2];
+                    if self.trace.is_enabled(TraceSubsystem::PMU, TraceLevel::Info) {
+                        self.trace.record(
+                            now,
+                            None,
+                            TraceSubsystem::PMU,
+                            TraceLevel::Info,
+                            TraceKind::Text(format!("Cuda PRAM[{idx:#04X}] <- {:#04X}", args[2])),
+                        );
+                    }
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
             CMD_POWERDOWN => {
+                if self.trace.is_enabled(TraceSubsystem::PMU, TraceLevel::Info) {
+                    self.trace.record(
+                        now,
+                        None,
+                        TraceSubsystem::PMU,
+                        TraceLevel::Info,
+                        TraceKind::Text("Cuda power-off requested".to_string()),
+                    );
+                }
                 if let Some(sink) = &self.power_sink {
                     sink.request(PowerSignal::PowerOff);
                 }
@@ -603,6 +670,15 @@ impl Cuda {
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
             CMD_RESET_SYSTEM => {
+                if self.trace.is_enabled(TraceSubsystem::PMU, TraceLevel::Info) {
+                    self.trace.record(
+                        now,
+                        None,
+                        TraceSubsystem::PMU,
+                        TraceLevel::Info,
+                        TraceKind::Text("Cuda system hard reset requested".to_string()),
+                    );
+                }
                 if let Some(sink) = &self.power_sink {
                     sink.request(PowerSignal::HardReset);
                 }
@@ -689,6 +765,25 @@ impl Cuda {
                     self.i2c_bus.write(write_addr7, &[subaddr])
                         && self.i2c_bus.read(read_addr7, &mut byte)
                 };
+                if self
+                    .trace
+                    .is_enabled(TraceSubsystem::PMU, TraceLevel::Debug)
+                {
+                    self.trace.record(
+                        now,
+                        None,
+                        TraceSubsystem::PMU,
+                        TraceLevel::Debug,
+                        TraceKind::Text(format!(
+                            "Cuda I2C combined addr={read_addr7:#04X} sub={subaddr:#04X} -> {}",
+                            if ok {
+                                format!("{:#04X}", byte[0])
+                            } else {
+                                "NACK".to_string()
+                            }
+                        )),
+                    );
+                }
                 if ok {
                     self.i2c_stream_addr7 = Some(read_addr7);
                     self.out_buf
@@ -907,6 +1002,10 @@ impl ViaCuda {
 
     pub fn cuda_mut(&mut self) -> &mut Cuda {
         &mut self.cuda
+    }
+
+    pub fn set_trace(&mut self, trace: Arc<dyn TraceSink>) {
+        self.cuda.set_trace(trace);
     }
 
     /// Reads `VIA1` register `register & 0xF` at `now`, advancing timers and pending Cuda shifts.

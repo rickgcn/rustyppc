@@ -36,6 +36,7 @@ use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
 use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::pci::{BarKind, BarSpec, PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
 use crate::video::{DisplaySink, FrameBuffer, NullDisplay};
@@ -205,6 +206,7 @@ pub struct AtiRageProConfig {
     pub display: Arc<dyn DisplaySink>,
     /// Reference crystal frequency (`XTALIN`) in Hz used for PLL pixel-clock computation.
     pub xtal_hz: u64,
+    pub trace: Arc<dyn TraceSink>,
 }
 
 impl Default for AtiRageProConfig {
@@ -215,6 +217,7 @@ impl Default for AtiRageProConfig {
             irq_id: IrqId(22),
             display: Arc::new(NullDisplay),
             xtal_hz: DEFAULT_XTAL_HZ,
+            trace: Arc::new(NullTrace),
         }
     }
 }
@@ -243,6 +246,8 @@ pub struct AtiRagePro {
     now: VirtTime,
     frame_start: VirtTime,
     next_vblank: Option<VirtTime>,
+    trace: Arc<dyn TraceSink>,
+    last_traced_mode: Option<(u32, u32, u32)>,
 }
 
 impl AtiRagePro {
@@ -304,6 +309,8 @@ impl AtiRagePro {
             now: VirtTime::ZERO,
             frame_start: VirtTime::ZERO,
             next_vblank: None,
+            trace: cfg.trace,
+            last_traced_mode: None,
         };
         dev.reset_registers();
         dev
@@ -381,6 +388,7 @@ impl AtiRagePro {
         self.dac_r_index = 0;
         self.dac_r_comp = 0;
         self.dac_mask = 0xFF;
+        self.last_traced_mode = None;
 
         // Hardware power-on register defaults (`RRG-G03300 Chapter 4`).
         self.regs0[reg0::CONFIG_CHIP_ID] =
@@ -561,10 +569,14 @@ impl AtiRagePro {
                 self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
                 self.dirty = true;
                 self.sync_vblank_schedule();
+                self.trace_mode_change();
             }
-            reg0::CRTC_H_TOTAL_DISP
-            | reg0::CRTC_H_SYNC_STRT_WID
-            | reg0::CRTC_V_TOTAL_DISP
+            reg0::CRTC_H_TOTAL_DISP | reg0::CRTC_V_TOTAL_DISP => {
+                self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.dirty = true;
+                self.trace_mode_change();
+            }
+            reg0::CRTC_H_SYNC_STRT_WID
             | reg0::CRTC_V_SYNC_STRT_WID
             | reg0::CRTC_OFF_PITCH
             | reg0::CUR_CLR0
@@ -887,6 +899,58 @@ impl AtiRagePro {
             }
         }
         self.dirty = true;
+        if self
+            .trace
+            .is_enabled(TraceSubsystem::VIDEO, TraceLevel::Debug)
+        {
+            let op = if frgd_src == 3 { "BitBLT" } else { "Fill" };
+            self.trace.record(
+                self.now,
+                None,
+                TraceSubsystem::VIDEO,
+                TraceLevel::Debug,
+                TraceKind::Text(format!(
+                    "ATI 2D {op} ({dst_x0},{dst_y0}) {width}x{height} bpp={} rop={frgd_mix:#04X}",
+                    dst_bpp * 8
+                )),
+            );
+        }
+    }
+
+    fn trace_mode_change(&mut self) {
+        let current_mode = self.active_resolution().map(|(w, h)| {
+            let bpp = match (self.regs0[reg0::CRTC_GEN_CNTL] >> 8) & 0x07 {
+                1 => 4,
+                2 => 8,
+                3 => 15,
+                4 => 16,
+                5 => 24,
+                6 => 32,
+                _ => 0,
+            };
+            (w, h, bpp)
+        });
+        if current_mode == self.last_traced_mode {
+            return;
+        }
+        self.last_traced_mode = current_mode;
+        if !self
+            .trace
+            .is_enabled(TraceSubsystem::VIDEO, TraceLevel::Info)
+        {
+            return;
+        }
+        let msg = match current_mode {
+            Some((w, h, bpp)) => format!("ATI Rage Pro CRTC active: {w}x{h} @ {bpp} bpp"),
+            None => "ATI Rage Pro CRTC disabled".to_string(),
+        };
+        self.trace.record(
+            self.now,
+            None,
+            TraceSubsystem::VIDEO,
+            TraceLevel::Info,
+            TraceKind::Text(msg),
+        );
     }
 
     /// Rasterizes the active VRAM framebuffer, CLUT palette, and hardware cursor into `self.frame`.
@@ -1211,6 +1275,18 @@ impl PciDevice for AtiRagePro {
         // Latch VBlank interrupt status and assert PCI IRQ if enabled.
         self.regs0[reg0::CRTC_INT_CNTL] |= CRTC_VBLANK_INT;
         self.update_irq_line();
+        if self
+            .trace
+            .is_enabled(TraceSubsystem::VIDEO, TraceLevel::Trace)
+        {
+            self.trace.record(
+                now,
+                None,
+                TraceSubsystem::VIDEO,
+                TraceLevel::Trace,
+                TraceKind::Text(format!("ATI VBlank (period={}us)", period / 1_000)),
+            );
+        }
 
         // Only rasterize & present when a host viewer is attached and display state changed.
         if self.display.is_connected() && self.dirty {
@@ -1511,6 +1587,7 @@ mod tests {
             irq_id: line::ATI_VIDEO,
             display: display.clone(),
             xtal_hz: 14_318_180,
+            ..AtiRageProConfig::default()
         });
 
         // Unconfigured CRTC schedules no VBlank timer (zero idle overhead).

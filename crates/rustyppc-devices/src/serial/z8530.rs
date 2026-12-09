@@ -36,6 +36,8 @@ use rustyppc_core::irq::{IrqId, IrqSink};
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
+use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::serial::{NullSerial, SerialBackend};
 
@@ -239,6 +241,8 @@ pub struct Z8530 {
     irq_sink: Option<Arc<dyn IrqSink>>,
     irq_a: IrqId,
     irq_b: IrqId,
+    now: VirtTime,
+    trace: Arc<dyn TraceSink>,
 }
 
 impl Z8530 {
@@ -256,7 +260,17 @@ impl Z8530 {
             irq_sink,
             irq_a,
             irq_b,
+            now: VirtTime::ZERO,
+            trace: Arc::new(NullTrace),
         }
+    }
+
+    pub fn set_trace(&mut self, trace: Arc<dyn TraceSink>) {
+        self.trace = trace;
+    }
+
+    pub fn set_now(&mut self, now: VirtTime) {
+        self.now = now;
     }
 
     pub fn new_null() -> Self {
@@ -386,18 +400,72 @@ impl Z8530 {
                 let reset_cmd = (value >> 6) & 0x03;
                 self.wr9 = value & 0x3F;
                 match reset_cmd {
-                    0b01 => self.channels[1].reset(), // Channel Reset B
-                    0b10 => self.channels[0].reset(), // Channel Reset A
+                    0b01 => {
+                        self.channels[1].reset();
+                        if self
+                            .trace
+                            .is_enabled(TraceSubsystem::SERIAL, TraceLevel::Info)
+                        {
+                            self.trace.record(
+                                self.now,
+                                None,
+                                TraceSubsystem::SERIAL,
+                                TraceLevel::Info,
+                                TraceKind::Text("SCC Channel B reset (WR9)".to_string()),
+                            );
+                        }
+                    }
+                    0b10 => {
+                        self.channels[0].reset();
+                        if self
+                            .trace
+                            .is_enabled(TraceSubsystem::SERIAL, TraceLevel::Info)
+                        {
+                            self.trace.record(
+                                self.now,
+                                None,
+                                TraceSubsystem::SERIAL,
+                                TraceLevel::Info,
+                                TraceKind::Text("SCC Channel A reset (WR9)".to_string()),
+                            );
+                        }
+                    }
                     0b11 => {
                         // Force Hardware Reset preserves MIE / Status High-Low / DLC in this write.
                         self.channels[0].reset();
                         self.channels[1].reset();
+                        if self
+                            .trace
+                            .is_enabled(TraceSubsystem::SERIAL, TraceLevel::Info)
+                        {
+                            self.trace.record(
+                                self.now,
+                                None,
+                                TraceSubsystem::SERIAL,
+                                TraceLevel::Info,
+                                TraceKind::Text("SCC force hardware reset (WR9)".to_string()),
+                            );
+                        }
                     }
                     _ => {}
                 }
             }
             r if r < 16 => {
                 self.channels[idx].wr[r as usize] = value;
+                if matches!(r, 4 | 12 | 13)
+                    && self
+                        .trace
+                        .is_enabled(TraceSubsystem::SERIAL, TraceLevel::Debug)
+                {
+                    let ch_label = if channel == Channel::A { 'A' } else { 'B' };
+                    self.trace.record(
+                        self.now,
+                        None,
+                        TraceSubsystem::SERIAL,
+                        TraceLevel::Debug,
+                        TraceKind::Text(format!("SCC ch{ch_label} WR{r} <- {value:#04X}")),
+                    );
+                }
                 if r == 1 {
                     self.channels[idx].pull_backend_rx();
                     if !self.channels[idx].rx_fifo.is_empty() && (value & WR1_RX_INT_MODE_MASK) != 0
@@ -414,6 +482,19 @@ impl Z8530 {
     pub fn read_data(&mut self, channel: Channel) -> u8 {
         let byte = self.channels[channel as usize].read_data();
         self.update_irqs();
+        if self
+            .trace
+            .is_enabled(TraceSubsystem::SERIAL, TraceLevel::Trace)
+        {
+            let ch_label = if channel == Channel::A { 'A' } else { 'B' };
+            self.trace.record(
+                self.now,
+                None,
+                TraceSubsystem::SERIAL,
+                TraceLevel::Trace,
+                TraceKind::Text(format!("SCC ch{ch_label} RX {byte:#04X}")),
+            );
+        }
         byte
     }
 
@@ -424,6 +505,19 @@ impl Z8530 {
     pub fn write_data(&mut self, channel: Channel, value: u8) {
         self.channels[channel as usize].write_data(value);
         self.update_irqs();
+        if self
+            .trace
+            .is_enabled(TraceSubsystem::SERIAL, TraceLevel::Trace)
+        {
+            let ch_label = if channel == Channel::A { 'A' } else { 'B' };
+            self.trace.record(
+                self.now,
+                None,
+                TraceSubsystem::SERIAL,
+                TraceLevel::Trace,
+                TraceKind::Text(format!("SCC ch{ch_label} TX {value:#04X}")),
+            );
+        }
     }
 
     fn rr3(&self) -> u8 {
