@@ -83,6 +83,8 @@ impl MappedRegion {
 pub struct AddressSpace {
     /// Kept sorted in descending `priority` order (tie-broken by ascending `id`).
     regions: Vec<MappedRegion>,
+    /// Unshadowed base-zero RAM window `(limit, backing)` for direct O(1) dispatch.
+    fast_ram: Option<(u64, Arc<GuestMemory>)>,
     next_id: u32,
 }
 
@@ -96,6 +98,7 @@ impl AddressSpace {
     pub fn new() -> Self {
         Self {
             regions: Vec::new(),
+            fast_ram: None,
             next_id: 1,
         }
     }
@@ -140,6 +143,7 @@ impl AddressSpace {
     pub fn unmap(&mut self, id: RegionId) -> bool {
         if let Some(idx) = self.regions.iter().position(|r| r.id == id) {
             self.regions.remove(idx);
+            self.rebuild_fast_ram();
             true
         } else {
             false
@@ -149,6 +153,7 @@ impl AddressSpace {
     pub fn set_enabled(&mut self, id: RegionId, enabled: bool) -> bool {
         if let Some(region) = self.regions.iter_mut().find(|r| r.id == id) {
             region.enabled = enabled;
+            self.rebuild_fast_ram();
             true
         } else {
             false
@@ -158,6 +163,7 @@ impl AddressSpace {
     pub fn remap(&mut self, id: RegionId, new_range: AddrRange) -> bool {
         if let Some(region) = self.regions.iter_mut().find(|r| r.id == id) {
             region.range = new_range;
+            self.rebuild_fast_ram();
             true
         } else {
             false
@@ -185,7 +191,40 @@ impl AddressSpace {
         });
         self.regions
             .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+        self.rebuild_fast_ram();
         id
+    }
+
+    /// Recomputes the unshadowed `[0, limit)` RAM window whenever region topology changes.
+    fn rebuild_fast_ram(&mut self) {
+        self.fast_ram = None;
+        let Some((ram_idx, ram_region)) = self
+            .regions
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.enabled && r.range.contains(0))
+        else {
+            return;
+        };
+        let RegionTarget::Ram {
+            ref mem,
+            mem_offset: 0,
+        } = ram_region.target
+        else {
+            return;
+        };
+        if ram_region.range.start() != 0 {
+            return;
+        }
+        let mut limit = ram_region.range.size().min(mem.len() as u64);
+        for higher in &self.regions[..ram_idx] {
+            if higher.enabled && higher.range.start() < limit {
+                limit = higher.range.start();
+            }
+        }
+        if limit > 0 {
+            self.fast_ram = Some((limit, Arc::clone(mem)));
+        }
     }
 
     fn read_scalar(&mut self, addr: PhysAddr, size: AccessSize) -> BusResult<u64> {
@@ -231,6 +270,7 @@ impl AddressSpace {
             let byte_addr = addr.checked_add(i as u64).ok_or(BusFault::Unmapped)?;
             self.write_byte(byte_addr, byte)?;
         }
+        self.rebuild_fast_ram();
         Ok(())
     }
 
@@ -264,35 +304,91 @@ impl AddressSpace {
 }
 
 impl MemoryBus for AddressSpace {
+    #[inline]
     fn read_u8(&mut self, addr: PhysAddr) -> BusResult<u8> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa < limit
+        {
+            return mem.read_u8_at(pa as usize);
+        }
         self.read_byte(addr)
     }
 
+    #[inline]
     fn read_u16(&mut self, addr: PhysAddr) -> BusResult<u16> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa.checked_add(2).is_some_and(|end| end <= limit)
+        {
+            return mem.read_u16_be_at(pa as usize);
+        }
         self.read_scalar(addr, AccessSize::U16).map(|v| v as u16)
     }
 
+    #[inline]
     fn read_u32(&mut self, addr: PhysAddr) -> BusResult<u32> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa.checked_add(4).is_some_and(|end| end <= limit)
+        {
+            return mem.read_u32_be_at(pa as usize);
+        }
         self.read_scalar(addr, AccessSize::U32).map(|v| v as u32)
     }
 
+    #[inline]
     fn read_u64(&mut self, addr: PhysAddr) -> BusResult<u64> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa.checked_add(8).is_some_and(|end| end <= limit)
+        {
+            return mem.read_u64_be_at(pa as usize);
+        }
         self.read_scalar(addr, AccessSize::U64)
     }
 
+    #[inline]
     fn write_u8(&mut self, addr: PhysAddr, val: u8) -> BusResult<()> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa < limit
+        {
+            return mem.write_u8_at(pa as usize, val);
+        }
         self.write_byte(addr, val)
     }
 
+    #[inline]
     fn write_u16(&mut self, addr: PhysAddr, val: u16) -> BusResult<()> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa.checked_add(2).is_some_and(|end| end <= limit)
+        {
+            return mem.write_u16_be_at(pa as usize, val);
+        }
         self.write_scalar(addr, AccessSize::U16, u64::from(val))
     }
 
+    #[inline]
     fn write_u32(&mut self, addr: PhysAddr, val: u32) -> BusResult<()> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa.checked_add(4).is_some_and(|end| end <= limit)
+        {
+            return mem.write_u32_be_at(pa as usize, val);
+        }
         self.write_scalar(addr, AccessSize::U32, u64::from(val))
     }
 
+    #[inline]
     fn write_u64(&mut self, addr: PhysAddr, val: u64) -> BusResult<()> {
+        let pa = addr.raw();
+        if let Some((limit, ref mem)) = self.fast_ram
+            && pa.checked_add(8).is_some_and(|end| end <= limit)
+        {
+            return mem.write_u64_be_at(pa as usize, val);
+        }
         self.write_scalar(addr, AccessSize::U64, val)
     }
 }
@@ -372,6 +468,7 @@ impl Snapshotable for AddressSpace {
                 }
             }
         }
+        self.rebuild_fast_ram();
         Ok(())
     }
 }

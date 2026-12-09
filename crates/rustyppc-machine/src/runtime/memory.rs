@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::bus::{BusFault, BusResult, DmaBus};
-use rustyppc_core::endian::{self, AccessSize};
+use rustyppc_core::endian::AccessSize;
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
@@ -80,20 +80,148 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Reads a single byte at byte offset `offset`.
+    #[inline(always)]
+    pub fn read_u8_at(&self, offset: usize) -> BusResult<u8> {
+        let cell = self.bytes.get(offset).ok_or(BusFault::Unmapped)?;
+        Ok(cell.load(Ordering::Relaxed))
+    }
+
+    /// Reads a big-endian `u16` at byte offset `offset`.
+    #[inline(always)]
+    pub fn read_u16_be_at(&self, offset: usize) -> BusResult<u16> {
+        let Some(s) = self.bytes.get(offset..).and_then(|tail| tail.get(..2)) else {
+            return Err(BusFault::Unmapped);
+        };
+        Ok(u16::from_be_bytes([
+            s[0].load(Ordering::Relaxed),
+            s[1].load(Ordering::Relaxed),
+        ]))
+    }
+
+    /// Reads a big-endian `u32` at byte offset `offset`.
+    #[inline(always)]
+    pub fn read_u32_be_at(&self, offset: usize) -> BusResult<u32> {
+        let Some(s) = self.bytes.get(offset..).and_then(|tail| tail.get(..4)) else {
+            return Err(BusFault::Unmapped);
+        };
+        Ok(u32::from_be_bytes([
+            s[0].load(Ordering::Relaxed),
+            s[1].load(Ordering::Relaxed),
+            s[2].load(Ordering::Relaxed),
+            s[3].load(Ordering::Relaxed),
+        ]))
+    }
+
+    /// Reads a big-endian `u64` at byte offset `offset`.
+    #[inline(always)]
+    pub fn read_u64_be_at(&self, offset: usize) -> BusResult<u64> {
+        let Some(s) = self.bytes.get(offset..).and_then(|tail| tail.get(..8)) else {
+            return Err(BusFault::Unmapped);
+        };
+        Ok(u64::from_be_bytes([
+            s[0].load(Ordering::Relaxed),
+            s[1].load(Ordering::Relaxed),
+            s[2].load(Ordering::Relaxed),
+            s[3].load(Ordering::Relaxed),
+            s[4].load(Ordering::Relaxed),
+            s[5].load(Ordering::Relaxed),
+            s[6].load(Ordering::Relaxed),
+            s[7].load(Ordering::Relaxed),
+        ]))
+    }
+
+    /// Writes a single byte at byte offset `offset` and marks its 4 KiB page dirty.
+    #[inline(always)]
+    pub fn write_u8_at(&self, offset: usize, val: u8) -> BusResult<()> {
+        let cell = self.bytes.get(offset).ok_or(BusFault::Unmapped)?;
+        cell.store(val, Ordering::Relaxed);
+        self.mark_page_dirty(offset >> 12);
+        Ok(())
+    }
+
+    /// Writes a big-endian `u16` at byte offset `offset` and marks touched 4 KiB pages dirty.
+    #[inline(always)]
+    pub fn write_u16_be_at(&self, offset: usize, val: u16) -> BusResult<()> {
+        let Some(s) = self.bytes.get(offset..).and_then(|tail| tail.get(..2)) else {
+            return Err(BusFault::Unmapped);
+        };
+        let [b0, b1] = val.to_be_bytes();
+        s[0].store(b0, Ordering::Relaxed);
+        s[1].store(b1, Ordering::Relaxed);
+        let p0 = offset >> 12;
+        self.mark_page_dirty(p0);
+        let p1 = (offset + 1) >> 12;
+        if p1 != p0 {
+            self.mark_page_dirty(p1);
+        }
+        Ok(())
+    }
+
+    /// Writes a big-endian `u32` at byte offset `offset` and marks touched 4 KiB pages dirty.
+    #[inline(always)]
+    pub fn write_u32_be_at(&self, offset: usize, val: u32) -> BusResult<()> {
+        let Some(s) = self.bytes.get(offset..).and_then(|tail| tail.get(..4)) else {
+            return Err(BusFault::Unmapped);
+        };
+        let [b0, b1, b2, b3] = val.to_be_bytes();
+        s[0].store(b0, Ordering::Relaxed);
+        s[1].store(b1, Ordering::Relaxed);
+        s[2].store(b2, Ordering::Relaxed);
+        s[3].store(b3, Ordering::Relaxed);
+        let p0 = offset >> 12;
+        self.mark_page_dirty(p0);
+        let p1 = (offset + 3) >> 12;
+        if p1 != p0 {
+            self.mark_page_dirty(p1);
+        }
+        Ok(())
+    }
+
+    /// Writes a big-endian `u64` at byte offset `offset` and marks touched 4 KiB pages dirty.
+    #[inline(always)]
+    pub fn write_u64_be_at(&self, offset: usize, val: u64) -> BusResult<()> {
+        let Some(s) = self.bytes.get(offset..).and_then(|tail| tail.get(..8)) else {
+            return Err(BusFault::Unmapped);
+        };
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = val.to_be_bytes();
+        s[0].store(b0, Ordering::Relaxed);
+        s[1].store(b1, Ordering::Relaxed);
+        s[2].store(b2, Ordering::Relaxed);
+        s[3].store(b3, Ordering::Relaxed);
+        s[4].store(b4, Ordering::Relaxed);
+        s[5].store(b5, Ordering::Relaxed);
+        s[6].store(b6, Ordering::Relaxed);
+        s[7].store(b7, Ordering::Relaxed);
+        let p0 = offset >> 12;
+        self.mark_page_dirty(p0);
+        let p1 = (offset + 7) >> 12;
+        if p1 != p0 {
+            self.mark_page_dirty(p1);
+        }
+        Ok(())
+    }
+
     /// Reads a big-endian scalar of width `size` at byte offset `offset`.
+    #[inline]
     pub fn read_be(&self, offset: usize, size: AccessSize) -> BusResult<u64> {
-        let mut buf = [0u8; 8];
-        let len = size.byte_len();
-        self.read_slice(offset, &mut buf[..len])?;
-        Ok(endian::read_be(&buf[..len], size))
+        match size {
+            AccessSize::U8 => self.read_u8_at(offset).map(u64::from),
+            AccessSize::U16 => self.read_u16_be_at(offset).map(u64::from),
+            AccessSize::U32 => self.read_u32_be_at(offset).map(u64::from),
+            AccessSize::U64 => self.read_u64_be_at(offset),
+        }
     }
 
     /// Writes a big-endian scalar of width `size` at byte offset `offset`, marking touched pages dirty.
+    #[inline]
     pub fn write_be(&self, offset: usize, size: AccessSize, val: u64) -> BusResult<()> {
-        let mut buf = [0u8; 8];
-        let len = size.byte_len();
-        endian::write_be(&mut buf[..len], size, val);
-        self.write_slice(offset, &buf[..len])
+        match size {
+            AccessSize::U8 => self.write_u8_at(offset, val as u8),
+            AccessSize::U16 => self.write_u16_be_at(offset, val as u16),
+            AccessSize::U32 => self.write_u32_be_at(offset, val as u32),
+            AccessSize::U64 => self.write_u64_be_at(offset, val),
+        }
     }
 
     /// Zeroes all bytes in RAM and marks all pages dirty.
@@ -115,11 +243,14 @@ impl GuestMemory {
         (self.dirty_words[word].load(Ordering::Relaxed) & (1u64 << bit)) != 0
     }
 
+    #[inline(always)]
     pub fn mark_page_dirty(&self, page_index: usize) {
         if page_index < self.page_count {
-            let word = page_index / 64;
-            let bit = page_index % 64;
-            self.dirty_words[word].fetch_or(1u64 << bit, Ordering::Relaxed);
+            let word = page_index >> 6;
+            let mask = 1u64 << (page_index & 63);
+            if (self.dirty_words[word].load(Ordering::Relaxed) & mask) == 0 {
+                self.dirty_words[word].fetch_or(mask, Ordering::Relaxed);
+            }
         }
     }
 
