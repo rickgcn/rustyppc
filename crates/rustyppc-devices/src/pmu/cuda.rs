@@ -19,9 +19,9 @@
 //! - **ADB device bus and autopoll**: `ADB_PACKET` (`0x00`) currently returns the standard
 //!   empty/timeout status (`[0x00, 0x00, cmd]`); keyboard and mouse devices will attach via a
 //!   dedicated ADB bus interface later.
-//! - **Real I2C peripherals**: `GET_SET_IIC` (`0x21`) and `COMBINED_FORMAT_IIC` (`0x24`) return
-//!   minimal acknowledgement bytes so firmware Personality Card probes complete without hanging;
-//!   audio/video I2C codecs are not yet attached.
+//! - **Personality Card `I2C` peripherals**: `GET_SET_IIC` (`0x22`) and `COMBINED_FORMAT_IIC`
+//!   (`0x25`) dispatch over an attached [`I2cBus`]; board builders mount `SDRAM` `SPD` `EEPROM`s
+//!   and future audio/video `I2C` codecs on that bus, while unpopulated addresses return `NACK`.
 //! - **68HC05 internal ROM / timer execution**: `GET_6805_ADDR` (`0x02`) and `SET_6805_ADDR`
 //!   (`0x08`) expose only the 256-byte PRAM window and zeroed stub addresses rather than an
 //!   emulated `68HC05` MCU core.
@@ -34,6 +34,7 @@ use rustyppc_core::snapshot::{
 };
 use rustyppc_core::time::VirtTime;
 
+use crate::i2c::I2cBus;
 use crate::pmu::via6522::{Via6522, reg};
 use crate::pmu::{PowerSignal, PowerSink};
 
@@ -70,18 +71,23 @@ const CMD_SET_PRAM: u8 = 0x0C;
 const CMD_MS_RESET: u8 = 0x0D;
 const CMD_SEND_DFAC: u8 = 0x0E;
 const CMD_RESET_SYSTEM: u8 = 0x11;
-const CMD_SET_IPL: u8 = 0x13;
-const CMD_FILE_SERVER_FLAG: u8 = 0x14;
-const CMD_SET_AUTO_RATE: u8 = 0x16;
-const CMD_GET_AUTO_RATE: u8 = 0x19;
-const CMD_SET_DEVICE_LIST: u8 = 0x1A;
-const CMD_GET_DEVICE_LIST: u8 = 0x1C;
-const CMD_SET_ONE_SECOND_MODE: u8 = 0x1D;
-const CMD_SET_POWER_MESSAGES: u8 = 0x1E;
-const CMD_GET_SET_IIC: u8 = 0x21;
-const CMD_WAKEUP: u8 = 0x22;
-const CMD_TIMER_TICKLE: u8 = 0x23;
-const CMD_COMBINED_FORMAT_IIC: u8 = 0x24;
+const CMD_SET_IPL: u8 = 0x12;
+const CMD_FILE_SERVER_FLAG: u8 = 0x13;
+const CMD_SET_AUTO_RATE: u8 = 0x14;
+const CMD_GET_AUTO_RATE: u8 = 0x16;
+const CMD_SET_DEVICE_LIST: u8 = 0x19;
+const CMD_GET_DEVICE_LIST: u8 = 0x1A;
+const CMD_SET_ONE_SECOND_MODE: u8 = 0x1B;
+const CMD_SET_POWER_MESSAGES: u8 = 0x21;
+const CMD_GET_SET_IIC: u8 = 0x22;
+const CMD_WAKEUP: u8 = 0x23;
+const CMD_TIMER_TICKLE: u8 = 0x24;
+const CMD_COMBINED_FORMAT_IIC: u8 = 0x25;
+
+// Cuda `PKT_ERROR` status codes.
+const ERR_UNKNOWN_PKT: u8 = 0x01;
+const ERR_UNKNOWN_CMD: u8 = 0x02;
+const ERR_IIC_NACK: u8 = 0x05;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -147,10 +153,22 @@ pub struct Cuda {
     one_second_mode: u8,
     power_messages: u8,
     power_sink: Option<Arc<dyn PowerSink>>,
+    i2c_bus: I2cBus,
+    /// Active 7-bit `I2C` slave address for an in-flight streaming read (terminated when host
+    /// deasserts `TIP#` high).
+    i2c_stream_addr7: Option<u8>,
 }
 
 impl Cuda {
     pub fn new(initial_rtc_mac_secs: u32, power_sink: Option<Arc<dyn PowerSink>>) -> Self {
+        Self::with_i2c_bus(initial_rtc_mac_secs, power_sink, I2cBus::new())
+    }
+
+    pub fn with_i2c_bus(
+        initial_rtc_mac_secs: u32,
+        power_sink: Option<Arc<dyn PowerSink>>,
+        i2c_bus: I2cBus,
+    ) -> Self {
         Self {
             phase: TransferPhase::Idle,
             last_tip_low: false,
@@ -170,7 +188,17 @@ impl Cuda {
             one_second_mode: 0,
             power_messages: 0,
             power_sink,
+            i2c_bus,
+            i2c_stream_addr7: None,
         }
+    }
+
+    pub fn i2c_bus(&self) -> &I2cBus {
+        &self.i2c_bus
+    }
+
+    pub fn i2c_bus_mut(&mut self) -> &mut I2cBus {
+        &mut self.i2c_bus
     }
 
     /// Resets transient wire protocol state while preserving battery-backed PRAM and RTC base.
@@ -184,6 +212,8 @@ impl Cuda {
         self.out_buf.clear();
         self.out_idx = 0;
         self.autopoll = false;
+        self.i2c_stream_addr7 = None;
+        self.i2c_bus.reset();
         via.set_input_b_bit(TREQ_BIT_INDEX, true);
     }
 
@@ -241,7 +271,7 @@ impl Cuda {
                     self.schedule(PendingSrAction::ClockHostByte, now);
                 }
                 TransferPhase::SendingToHost => {
-                    if self.out_idx < self.out_buf.len() {
+                    if self.out_idx < self.out_buf.len() || self.i2c_stream_addr7.is_some() {
                         self.schedule(PendingSrAction::ClockCudaByte, now);
                     } else {
                         via.set_input_b_bit(TREQ_BIT_INDEX, true);
@@ -270,6 +300,7 @@ impl Cuda {
                     }
                 }
                 TransferPhase::SendingToHost => {
+                    self.i2c_stream_addr7 = None;
                     self.out_buf.clear();
                     self.out_idx = 0;
                     via.set_input_b_bit(TREQ_BIT_INDEX, true);
@@ -286,9 +317,16 @@ impl Cuda {
                 }
             }
         } else if !tip_low && tack != self.last_tack && self.phase == TransferPhase::Idle {
-            // Host toggled TACK while idle (driver init sync pulse).
-            via.set_input_b_bit(TREQ_BIT_INDEX, true);
-            self.schedule(PendingSrAction::NotifyEndOfTransfer, now);
+            // Host toggled TACK while TIP# is deasserted (Cuda idle sync handshake):
+            // TACK 1->0 pulls TREQ# low and clocks an SR completion; TACK 0->1 releases TREQ# high
+            // and clocks the closing SR completion.
+            if !tack {
+                via.set_input_b_bit(TREQ_BIT_INDEX, false);
+                self.schedule(PendingSrAction::NotifyResponseReady, now);
+            } else {
+                via.set_input_b_bit(TREQ_BIT_INDEX, true);
+                self.schedule(PendingSrAction::NotifyEndOfTransfer, now);
+            }
         }
 
         self.last_tip_low = tip_low;
@@ -320,11 +358,20 @@ impl Cuda {
                 if self.out_idx < self.out_buf.len() {
                     let byte = self.out_buf[self.out_idx];
                     self.out_idx += 1;
-                    if self.out_idx >= self.out_buf.len() {
+                    if self.out_idx >= self.out_buf.len() && self.i2c_stream_addr7.is_none() {
                         // Raise TREQ# before raising IFR[2] so host detects end-of-packet.
                         via.set_input_b_bit(TREQ_BIT_INDEX, true);
                     }
                     via.load_sr_from_external(byte);
+                } else if let Some(addr7) = self.i2c_stream_addr7 {
+                    let mut byte = [0u8; 1];
+                    if self.i2c_bus.read(addr7, &mut byte) {
+                        via.load_sr_from_external(byte[0]);
+                    } else {
+                        self.i2c_stream_addr7 = None;
+                        via.set_input_b_bit(TREQ_BIT_INDEX, true);
+                        via.load_sr_from_external(0);
+                    }
                 } else {
                     via.set_input_b_bit(TREQ_BIT_INDEX, true);
                     via.load_sr_from_external(0);
@@ -354,6 +401,7 @@ impl Cuda {
     }
 
     fn execute_packet(&mut self, now: VirtTime) {
+        self.i2c_stream_addr7 = None;
         self.out_buf.clear();
         self.out_idx = 0;
 
@@ -375,7 +423,8 @@ impl Cuda {
                 self.execute_cuda_command(cmd, args, now);
             }
             other => {
-                self.out_buf.extend_from_slice(&[PKT_ERROR, 0x01, other]);
+                self.out_buf
+                    .extend_from_slice(&[PKT_ERROR, ERR_UNKNOWN_PKT, other]);
             }
         }
     }
@@ -496,18 +545,60 @@ impl Cuda {
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
-            CMD_GET_SET_IIC | CMD_COMBINED_FORMAT_IIC => {
-                // Minimal I2C stub: return 0x00 on reads (odd slave address) or plain ack on writes.
-                let is_read = args.first().copied().unwrap_or(0) & 1 != 0;
-                if is_read || cmd == CMD_COMBINED_FORMAT_IIC {
-                    self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd, 0x00]);
-                } else {
+            CMD_GET_SET_IIC => {
+                let Some(&addr_8bit) = args.first() else {
+                    self.out_buf
+                        .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
+                    return;
+                };
+                let addr7 = addr_8bit >> 1;
+                let is_read = (addr_8bit & 1) != 0;
+                if is_read {
+                    let mut byte = [0u8; 1];
+                    if self.i2c_bus.read(addr7, &mut byte) {
+                        self.i2c_stream_addr7 = Some(addr7);
+                        self.out_buf
+                            .extend_from_slice(&[PKT_CUDA, 0x00, cmd, byte[0]]);
+                    } else {
+                        self.out_buf
+                            .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
+                    }
+                } else if self.i2c_bus.write(addr7, &args[1..]) {
                     self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
+                } else {
+                    self.out_buf
+                        .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
+                }
+            }
+            CMD_COMBINED_FORMAT_IIC => {
+                if args.len() < 2 {
+                    self.out_buf
+                        .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
+                    return;
+                }
+                let write_addr7 = args[0] >> 1;
+                let subaddr = args[1];
+                let read_addr7 = args.get(2).copied().unwrap_or(args[0] | 1) >> 1;
+                let mut byte = [0u8; 1];
+                let ok = if write_addr7 == read_addr7 {
+                    self.i2c_bus
+                        .combined_read(write_addr7, &[subaddr], &mut byte)
+                } else {
+                    self.i2c_bus.write(write_addr7, &[subaddr])
+                        && self.i2c_bus.read(read_addr7, &mut byte)
+                };
+                if ok {
+                    self.i2c_stream_addr7 = Some(read_addr7);
+                    self.out_buf
+                        .extend_from_slice(&[PKT_CUDA, 0x00, cmd, byte[0]]);
+                } else {
+                    self.out_buf
+                        .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
                 }
             }
             _ => {
                 self.out_buf
-                    .extend_from_slice(&[PKT_ERROR, 0x02, PKT_CUDA, cmd]);
+                    .extend_from_slice(&[PKT_ERROR, ERR_UNKNOWN_CMD, PKT_CUDA, cmd]);
             }
         }
     }
@@ -543,7 +634,17 @@ impl Snapshotable for Cuda {
         writer.write_u16(self.device_list)?;
         writer.write_u8(self.file_server_flag)?;
         writer.write_u8(self.one_second_mode)?;
-        writer.write_u8(self.power_messages)
+        writer.write_u8(self.power_messages)?;
+        match self.i2c_stream_addr7 {
+            Some(addr7) => {
+                writer.write_bool(true)?;
+                writer.write_u8(addr7)?;
+            }
+            None => {
+                writer.write_bool(false)?;
+            }
+        }
+        self.i2c_bus.save_state(writer)
     }
 
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
@@ -585,6 +686,13 @@ impl Snapshotable for Cuda {
         self.file_server_flag = reader.read_u8()?;
         self.one_second_mode = reader.read_u8()?;
         self.power_messages = reader.read_u8()?;
+        self.i2c_stream_addr7 = if reader.read_bool()? {
+            Some(reader.read_u8()?)
+        } else {
+            None
+        };
+        self.i2c_bus
+            .load_state(self.i2c_bus.snapshot_version(), reader)?;
         Ok(())
     }
 }
@@ -602,8 +710,24 @@ impl ViaCuda {
         power_sink: Option<Arc<dyn PowerSink>>,
         initial_rtc_mac_secs: u32,
     ) -> Self {
+        Self::with_i2c_bus(
+            irq_sink,
+            irq_id,
+            power_sink,
+            initial_rtc_mac_secs,
+            I2cBus::new(),
+        )
+    }
+
+    pub fn with_i2c_bus(
+        irq_sink: Option<Arc<dyn IrqSink>>,
+        irq_id: IrqId,
+        power_sink: Option<Arc<dyn PowerSink>>,
+        initial_rtc_mac_secs: u32,
+        i2c_bus: I2cBus,
+    ) -> Self {
         let mut via = Via6522::new(irq_sink, irq_id);
-        let mut cuda = Cuda::new(initial_rtc_mac_secs, power_sink);
+        let mut cuda = Cuda::with_i2c_bus(initial_rtc_mac_secs, power_sink, i2c_bus);
         cuda.reset(&mut via);
         Self { via, cuda }
     }
@@ -713,8 +837,13 @@ mod tests {
     }
 
     /// Drives the exact 3-wire + SR protocol as a guest driver (Open Firmware / Linux `via-cuda`)
-    /// to send `tx` and collect the full response packet.
-    fn exchange_packet(vc: &mut ViaCuda, tx: &[u8], now: &mut VirtTime) -> Vec<u8> {
+    /// to send `tx` and collect up to `max_rx` response bytes (or until `TREQ#` rises).
+    fn exchange_packet_limit(
+        vc: &mut ViaCuda,
+        tx: &[u8],
+        now: &mut VirtTime,
+        max_rx: Option<usize>,
+    ) -> Vec<u8> {
         // Shift Out external CB1 (ACR[4:2] = 111 -> 0x1C), load byte 0, pull TIP# = 0, TACK = 1.
         vc.write_reg(reg::ACR, 0x1C, *now);
         vc.write_reg(reg::SR, tx[0], *now);
@@ -754,8 +883,9 @@ mod tests {
             assert_ne!(vc.read_reg(reg::IFR, *now) & irq_bit::SR, 0);
             let b = vc.read_reg(reg::SR, *now);
             rx.push(b);
-            if (vc.read_reg(reg::ORB, *now) & (1 << TREQ_BIT_INDEX)) != 0 {
-                // TREQ# went high: end of packet.
+            if (vc.read_reg(reg::ORB, *now) & (1 << TREQ_BIT_INDEX)) != 0
+                || max_rx.is_some_and(|limit| rx.len() >= limit)
+            {
                 break;
             }
             tack ^= BIT_TACK;
@@ -769,6 +899,10 @@ mod tests {
         assert_ne!(vc.read_reg(reg::IFR, *now) & irq_bit::SR, 0);
         let _ = vc.read_reg(reg::SR, *now);
         rx
+    }
+
+    fn exchange_packet(vc: &mut ViaCuda, tx: &[u8], now: &mut VirtTime) -> Vec<u8> {
+        exchange_packet_limit(vc, tx, now, None)
     }
 
     #[test]
@@ -820,14 +954,71 @@ mod tests {
             vec![PKT_ADB, 0x00, 0x2C]
         );
 
-        // Combined-format I2C probe (Gossamer Personality Card) succeeds safely.
+        // Verify Cuda idle sync handshake (TIP#=1, TACK 1->0 pulls TREQ# low; TACK 0->1 releases).
+        vc.write_reg(reg::ORB, BIT_TIP, now);
+        assert_eq!(vc.read_reg(reg::ORB, now) & (1 << TREQ_BIT_INDEX), 0);
+        now = vc.next_deadline(now).expect("sync low deadline");
+        vc.tick(now);
+        assert_ne!(vc.read_reg(reg::IFR, now) & irq_bit::SR, 0);
+        let _ = vc.read_reg(reg::SR, now);
+        vc.write_reg(reg::ORB, BIT_TIP | BIT_TACK, now);
+        assert_ne!(vc.read_reg(reg::ORB, now) & (1 << TREQ_BIT_INDEX), 0);
+        now = vc.next_deadline(now).expect("sync high deadline");
+        vc.tick(now);
+        assert_ne!(vc.read_reg(reg::IFR, now) & irq_bit::SR, 0);
+        let _ = vc.read_reg(reg::SR, now);
+
+        // Attach a 128 MiB SDRAM SPD EEPROM at 7-bit 0x50 (8-bit 0xA0/0xA1) and test I2C paths.
+        use crate::i2c::spd::SdramSpdEeprom;
+        assert!(
+            vc.cuda_mut()
+                .i2c_bus_mut()
+                .attach(0x50, Box::new(SdramSpdEeprom::for_pc100_dimm(128).unwrap()))
+        );
+
+        // Combined-format streaming I2C read of 4 SPD bytes [2..=5]: SDRAM(4), rows(12), cols(9), ranks(2).
+        assert_eq!(
+            exchange_packet_limit(
+                &mut vc,
+                &[PKT_CUDA, CMD_COMBINED_FORMAT_IIC, 0xA0, 0x02, 0xA1],
+                &mut now,
+                Some(7)
+            ),
+            vec![PKT_CUDA, 0x00, CMD_COMBINED_FORMAT_IIC, 0x04, 12, 9, 2]
+        );
+        assert_eq!(
+            exchange_packet_limit(
+                &mut vc,
+                &[PKT_CUDA, CMD_COMBINED_FORMAT_IIC, 0xA0, 0x1F, 0xA1],
+                &mut now,
+                Some(4)
+            ),
+            vec![PKT_CUDA, 0x00, CMD_COMBINED_FORMAT_IIC, 0x10]
+        );
+
+        // GET_SET_IIC write subaddr 0x05 (ranks = 2), then sequential read.
+        assert_eq!(
+            exchange_packet(&mut vc, &[PKT_CUDA, CMD_GET_SET_IIC, 0xA0, 0x05], &mut now),
+            vec![PKT_CUDA, 0x00, CMD_GET_SET_IIC]
+        );
+        assert_eq!(
+            exchange_packet_limit(
+                &mut vc,
+                &[PKT_CUDA, CMD_GET_SET_IIC, 0xA1],
+                &mut now,
+                Some(4)
+            ),
+            vec![PKT_CUDA, 0x00, CMD_GET_SET_IIC, 0x02]
+        );
+
+        // Unpopulated slot at 7-bit 0x51 (8-bit 0xA2/0xA3) returns Cuda I2C NACK error packet.
         assert_eq!(
             exchange_packet(
                 &mut vc,
-                &[PKT_CUDA, CMD_COMBINED_FORMAT_IIC, 0x62, 0x00],
+                &[PKT_CUDA, CMD_COMBINED_FORMAT_IIC, 0xA2, 0x02, 0xA3],
                 &mut now
             ),
-            vec![PKT_CUDA, 0x00, CMD_COMBINED_FORMAT_IIC, 0x00]
+            vec![PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, CMD_COMBINED_FORMAT_IIC]
         );
 
         // RESET_SYSTEM and POWERDOWN forward signals to PowerSink.
