@@ -5,6 +5,7 @@ mod effects;
 mod file_dialog;
 mod form_view;
 mod gfx;
+mod input;
 mod layout;
 mod menu;
 mod theme;
@@ -13,7 +14,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+use rustyppc_devices::input::MouseButton;
 use rustyppc_ui::core::controller::{AppAction, AppController, CommandId};
+use rustyppc_ui::core::keymap::PhysicalKey;
 use rustyppc_ui::core::runtime::WakeSink;
 use rustyppc_ui::core::store::{VmLibrary, WindowGeometry};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -31,10 +34,11 @@ use windows::Win32::UI::Controls::{
     TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
     VK_CONTROL, VK_F11, VK_OEM_COMMA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,20 +50,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE,
     SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetMenu, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_INITMENUPOPUP,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCACTIVATE, WM_NCPAINT, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOVE, WM_NCACTIVATE, WM_NCPAINT, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PWSTR, w};
 
 use crate::shell::win32::effects::{ShellHooks, execute_effects, show_alert};
 use crate::shell::win32::gfx::D2dCanvas;
+use crate::shell::win32::input::{
+    CaptureGuard, WM_APP_WINKEY, decode_key_lparam, read_raw_mouse_delta, register_raw_mouse,
+    scancode_to_physical_key,
+};
 use crate::shell::win32::layout::{
     FrameLayout, HitTarget, PointerState, SIDEBAR_DEFAULT_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W,
-    render_main_window,
+    STATUSBAR_H, TOOLBAR_H, render_main_window,
 };
 use crate::shell::win32::menu::{
     build_main_menu, client_to_screen, handle_dark_menubar_message, id_to_cmd,
@@ -130,6 +140,9 @@ struct MainWindowState {
     canvas: D2dCanvas,
     layout: FrameLayout,
     pointer: PointerState,
+    capture_guard: CaptureGuard,
+    last_painted_seq: u64,
+    last_running_count: usize,
     sidebar_w: f32,
     tracking_mouse: bool,
     suppress_search_event: bool,
@@ -318,8 +331,102 @@ impl MainWindowState {
         self.invalidate();
     }
 
+    fn display_clip_rect_screen(&self) -> RECT {
+        let scale = self.dpi_scale();
+        let (x0, y0, x1, y1) = if let Some(r) = self.layout.display_rect {
+            (
+                (r.x * scale).round() as i32,
+                (r.y * scale).round() as i32,
+                (r.right() * scale).round() as i32,
+                (r.bottom() * scale).round() as i32,
+            )
+        } else {
+            let (cw, ch) = self.client_size_px();
+            (0, 0, cw as i32, ch as i32)
+        };
+        let (sx0, sy0) = client_to_screen(self.hwnd, x0, y0);
+        let (sx1, sy1) = client_to_screen(self.hwnd, x1.max(x0 + 1), y1.max(y0 + 1));
+        RECT {
+            left: sx0,
+            top: sy0,
+            right: sx1,
+            bottom: sy1,
+        }
+    }
+
+    fn apply_capture(&mut self, enable: bool) {
+        if enable {
+            let clip = self.display_clip_rect_screen();
+            self.capture_guard.enter(self.hwnd, clip);
+            self.sync_tooltip(None);
+        } else {
+            self.capture_guard.leave();
+        }
+        self.invalidate();
+    }
+
+    fn resize_window_to_display(&mut self, guest_w: u32, guest_h: u32) {
+        if self.ctrl.is_fullscreen() {
+            return;
+        }
+        let scale = self.dpi_scale();
+        let dpi = (scale * 96.0).round() as u32;
+        let factor = if self.ctrl.command_state(CommandId::ScaleActual).checked {
+            1.0
+        } else if self.ctrl.command_state(CommandId::ScaleDouble).checked {
+            2.0
+        } else {
+            scale
+        };
+        let disp_w = ((guest_w as f32) * factor).round() as i32;
+        let disp_h = ((guest_h as f32) * factor).round() as i32;
+        let client_w = (self.sidebar_w * scale).round() as i32 + disp_w;
+        let client_h = ((TOOLBAR_H + STATUSBAR_H) * scale).round() as i32 + disp_h;
+
+        // SAFETY: Computes outer window frame size for exact client dimensions at current DPI.
+        unsafe {
+            let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+            let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32);
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: client_w,
+                bottom: client_h,
+            };
+            let _ = AdjustWindowRectExForDpi(&raw mut rc, style, true, ex_style, dpi);
+            let mut target_w = rc.right - rc.left;
+            let mut target_h = rc.bottom - rc.top;
+
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(mon, &raw mut mi).as_bool() {
+                let wa_w = (mi.rcWork.right - mi.rcWork.left).max(640);
+                let wa_h = (mi.rcWork.bottom - mi.rcWork.top).max(480);
+                target_w = target_w.min(wa_w);
+                target_h = target_h.min(wa_h);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                target_w,
+                target_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.invalidate();
+    }
+
     fn dispatch(&mut self, action: AppAction) {
+        let is_power_off = matches!(action, AppAction::Command(CommandId::PowerOff));
         let effects = self.ctrl.apply(action);
+        if is_power_off {
+            self.canvas.invalidate_png_cache();
+        }
         self.run_effects(effects);
         self.invalidate();
     }
@@ -330,6 +437,8 @@ impl MainWindowState {
         }
         let mut theme_dirty = false;
         let mut fullscreen_change: Option<bool> = None;
+        let mut capture_change: Option<bool> = None;
+        let mut resize_req: Option<(u32, u32)> = None;
         let hwnd = self.hwnd;
         let palette = self.palette;
         {
@@ -341,6 +450,12 @@ impl MainWindowState {
                 on_fullscreen_changed: &mut |on| {
                     fullscreen_change = Some(on);
                 },
+                on_capture_changed: &mut |on| {
+                    capture_change = Some(on);
+                },
+                on_resize_to_display: &mut |w, h| {
+                    resize_req = Some((w, h));
+                },
             };
             execute_effects(hwnd, &mut self.ctrl, effects, &mut hooks);
         }
@@ -349,6 +464,12 @@ impl MainWindowState {
         }
         if let Some(on) = fullscreen_change {
             self.apply_fullscreen(on);
+        }
+        if let Some((w, h)) = resize_req {
+            self.resize_window_to_display(w, h);
+        }
+        if let Some(on) = capture_change {
+            self.apply_capture(on);
         }
     }
 
@@ -640,6 +761,7 @@ unsafe extern "system" fn wnd_proc(
 
             let search_edit = create_search_edit(hwnd);
             let tooltip = create_tooltip(hwnd);
+            register_raw_mouse(hwnd);
             let edit_bg_brush = CreateSolidBrush(payload.palette.bg_input.colorref());
             let mut state = Box::new(MainWindowState {
                 hwnd,
@@ -654,6 +776,9 @@ unsafe extern "system" fn wnd_proc(
                 canvas,
                 layout: FrameLayout::default(),
                 pointer: PointerState::default(),
+                capture_guard: CaptureGuard::default(),
+                last_painted_seq: 0,
+                last_running_count: 0,
                 sidebar_w: SIDEBAR_DEFAULT_W,
                 tracking_mouse: false,
                 suppress_search_event: false,
@@ -705,8 +830,14 @@ unsafe extern "system" fn wnd_proc(
             paint_menubar_bottom_line(hwnd, &st.palette);
             res
         }
-        WM_SIZE => {
-            st.invalidate();
+        WM_SIZE | WM_MOVE => {
+            if st.capture_guard.is_active() {
+                let clip = st.display_clip_rect_screen();
+                st.capture_guard.enter(hwnd, clip);
+            }
+            if msg == WM_SIZE {
+                st.invalidate();
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -776,6 +907,9 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
+            if st.ctrl.is_captured() {
+                return LRESULT(0);
+            }
             if !st.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -825,6 +959,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
+            if st.ctrl.is_captured() {
+                // SAFETY: Keeps host cursor hidden while captured.
+                unsafe {
+                    SetCursor(None);
+                }
+                return LRESULT(1);
+            }
             if (lparam.0 & 0xFFFF) == 1 {
                 let (hand, resize) = if st.pointer.dragging_splitter {
                     (false, true)
@@ -851,12 +992,40 @@ unsafe extern "system" fn wnd_proc(
             // SAFETY: Default cursor for non-client borders/title bar.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_INPUT => {
+            if st.ctrl.is_captured()
+                && let Some((dx, dy)) = read_raw_mouse_delta(lparam)
+            {
+                // Avoid triggering a full D2D repaint on every high-rate Raw Input delta;
+                // ADB LED activity is refreshed by the periodic UI timer / frame wake.
+                let effects = st.ctrl.apply(AppAction::MouseMotion {
+                    dx: f64::from(dx),
+                    dy: f64::from(dy),
+                });
+                st.run_effects(effects);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                });
+                return LRESULT(0);
+            }
             let (x_dip, y_dip) = lparam_to_dip(lparam, st.dpi_scale());
             if let Some(hit) = st.layout.hit_test(x_dip, y_dip).cloned()
                 && hit.enabled
             {
                 match hit.target {
+                    HitTarget::DisplayArea => {
+                        // SAFETY: Focuses the main window before entering keyboard/mouse capture.
+                        unsafe {
+                            let _ = SetFocus(Some(hwnd));
+                        }
+                        st.dispatch(AppAction::RequestCapture(true));
+                    }
                     HitTarget::Splitter => {
                         st.pointer.dragging_splitter = true;
                         // SAFETY: Captures pointer until `WM_LBUTTONUP` while dragging splitter.
@@ -880,6 +1049,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                });
+                return LRESULT(0);
+            }
             let (x_dip, y_dip) = lparam_to_dip(lparam, st.dpi_scale());
             if st.pointer.dragging_splitter {
                 st.pointer.dragging_splitter = false;
@@ -922,6 +1098,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                });
+                return LRESULT(0);
+            }
             let (x_dip, y_dip) = lparam_to_dip(lparam, st.dpi_scale());
             if let Some(hit) = st.layout.hit_test(x_dip, y_dip).cloned()
                 && let HitTarget::SelectVm(slug) = hit.target
@@ -938,7 +1121,23 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: true,
+                });
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: false,
+                });
+                return LRESULT(0);
+            }
             let (x_dip, y_dip) = lparam_to_dip(lparam, st.dpi_scale());
             if let Some(hit) = st.layout.hit_test(x_dip, y_dip).cloned()
                 && let HitTarget::SelectVm(slug) = hit.target
@@ -966,38 +1165,89 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            let vk = (wparam.0 & 0xFFFF) as u16;
-            // SAFETY: Queries modifier key state on the UI thread.
-            let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) & (1 << 15)) != 0 };
-            if vk == VK_F11.0 {
-                st.dispatch(AppAction::Command(CommandId::ToggleFullscreen));
+        WM_MBUTTONDOWN | WM_MBUTTONUP => {
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::MouseButton {
+                    button: MouseButton::Middle,
+                    pressed: msg == WM_MBUTTONDOWN,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if st.ctrl.is_captured() {
+                let (scancode, extended, repeat) = decode_key_lparam(lparam);
+                if !(pressed && repeat)
+                    && let Some(key) = scancode_to_physical_key(scancode, extended)
+                {
+                    st.dispatch(AppAction::KeyEvent { key, pressed });
+                }
                 return LRESULT(0);
             }
-            if ctrl_down && vk == b'N' as u16 {
-                st.dispatch(AppAction::Command(CommandId::NewMachine));
-                return LRESULT(0);
-            }
-            if ctrl_down && vk == VK_OEM_COMMA.0 {
-                st.dispatch(AppAction::Command(CommandId::OpenSettings));
-                return LRESULT(0);
+            if msg == WM_KEYDOWN {
+                let vk = (wparam.0 & 0xFFFF) as u16;
+                // SAFETY: Queries modifier key state on the UI thread.
+                let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) & (1 << 15)) != 0 };
+                if vk == VK_F11.0 {
+                    st.dispatch(AppAction::Command(CommandId::ToggleFullscreen));
+                    return LRESULT(0);
+                }
+                if ctrl_down && vk == b'N' as u16 {
+                    st.dispatch(AppAction::Command(CommandId::NewMachine));
+                    return LRESULT(0);
+                }
+                if ctrl_down && vk == VK_OEM_COMMA.0 {
+                    st.dispatch(AppAction::Command(CommandId::OpenSettings));
+                    return LRESULT(0);
+                }
             }
             // SAFETY: Unhandled key forwarded to default proc.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_APP_WINKEY => {
+            if st.ctrl.is_captured() {
+                let key = if wparam.0 != 0 {
+                    PhysicalKey::RightSuper
+                } else {
+                    PhysicalKey::LeftSuper
+                };
+                let pressed = lparam.0 != 0;
+                st.dispatch(AppAction::KeyEvent { key, pressed });
+            }
+            LRESULT(0)
         }
         WM_KILLFOCUS => {
             st.dispatch(AppAction::WindowFocusLost);
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                st.dispatch(AppAction::WindowFocusLost);
+            }
+            // SAFETY: Default activation handling.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_APP_WAKE | WM_TIMER => {
             let (changed, effects) = st.ctrl.tick();
             st.run_effects(effects);
-            if changed {
+            let running = st.ctrl.running_count();
+            if running != st.last_running_count {
+                st.last_running_count = running;
+                st.canvas.invalidate_png_cache();
+            }
+            let cur_seq = st.ctrl.selected_viewport().map_or(0, |v| v.latest_seq());
+            let new_frame = cur_seq != st.last_painted_seq;
+            if new_frame {
+                st.last_painted_seq = cur_seq;
+            }
+            if changed || new_frame {
                 st.invalidate();
             }
             LRESULT(0)
         }
         WM_CLOSE => {
+            st.capture_guard.leave();
             st.save_geometry();
             st.ctrl.shutdown();
             // SAFETY: Destroys main window, triggering `WM_DESTROY`.

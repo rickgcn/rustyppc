@@ -32,6 +32,8 @@ pub struct ShellHooks<'a> {
     pub palette: WinPalette,
     pub on_theme_changed: &'a mut dyn FnMut(),
     pub on_fullscreen_changed: &'a mut dyn FnMut(bool),
+    pub on_capture_changed: &'a mut dyn FnMut(bool),
+    pub on_resize_to_display: &'a mut dyn FnMut(u32, u32),
 }
 
 /// Executes every [`Effect`] emitted by [`AppController`], recursively dispatching follow-up actions.
@@ -115,9 +117,11 @@ pub fn execute_effects(
                     false,
                 );
             }
-            Effect::CloseSubWindow(_)
-            | Effect::SetCapture(_)
-            | Effect::ResizeWindowToDisplay { .. } => {}
+            Effect::SetCapture(on) => (hooks.on_capture_changed)(on),
+            Effect::ResizeWindowToDisplay { guest_w, guest_h } => {
+                (hooks.on_resize_to_display)(guest_w, guest_h);
+            }
+            Effect::CloseSubWindow(_) => {}
             Effect::Quit => {
                 // SAFETY: Standard Win32 quit signal on the UI thread.
                 unsafe { PostQuitMessage(0) };

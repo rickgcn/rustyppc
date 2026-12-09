@@ -271,6 +271,10 @@ impl D2dCanvas {
         self.dpi / 96.0
     }
 
+    pub fn invalidate_png_cache(&mut self) {
+        self.png_cache.clear();
+    }
+
     pub fn discard_resources(&mut self) {
         self.png_cache.clear();
         self.guest_bitmap = None;
