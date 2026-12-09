@@ -164,14 +164,15 @@ fn run_tcp_serial_loop(listener: TcpListener, shared: Arc<TcpSerialShared>) {
             break;
         }
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         if let Ok(tx_clone) = stream.try_clone() {
             *shared.tx_stream.lock().unwrap() = Some(tx_clone);
             shared.connected.store(true, Ordering::Release);
         }
 
-        loop {
+        while !shared.shutdown.load(Ordering::Acquire) {
             match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     {
                         let mut queue = shared.rx.lock().unwrap();
@@ -182,6 +183,12 @@ fn run_tcp_serial_loop(listener: TcpListener, shared: Arc<TcpSerialShared>) {
                         flag.store(true, Ordering::Release);
                     }
                 }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
             }
         }
 
