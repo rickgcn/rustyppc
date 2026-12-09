@@ -11,14 +11,13 @@
 //! Byte shifts complete after a deterministic virtual delay ([`CUDA_SR_DELAY_NS`]) via
 //! [`Cuda::tick`] and [`Cuda::next_deadline`], preventing re-entrant `SR` interrupts inside the
 //! host's `ORB` write instruction while allowing idle fast-forwarding through the scheduler.
+//! Explicit `ADB` transactions (`PKT_ADB`) and event-driven `ADB` autopoll dispatch over an
+//! attached [`AdbBus`].
 //!
 //! # Unimplemented Hardware Scope
 //!
-//! - **1 Hz RTC tick interrupts**: `SET_ONE_SECOND_MODE` (`0x1D`) stores the requested mode for
+//! - **1 Hz RTC tick interrupts**: `SET_ONE_SECOND_MODE` (`0x1B`) stores the requested mode for
 //!   compatibility, but periodic unsolicited 1-second packets are not emitted.
-//! - **ADB device bus and autopoll**: `ADB_PACKET` (`0x00`) currently returns the standard
-//!   empty/timeout status (`[0x00, 0x00, cmd]`); keyboard and mouse devices will attach via a
-//!   dedicated ADB bus interface later.
 //! - **Personality Card `I2C` peripherals**: `GET_SET_IIC` (`0x22`) and `COMBINED_FORMAT_IIC`
 //!   (`0x25`) dispatch over an attached [`I2cBus`]; board builders mount `SDRAM` `SPD` `EEPROM`s
 //!   and future audio/video `I2C` codecs on that bus, while unpopulated addresses return `NACK`.
@@ -26,7 +25,7 @@
 //!   (`0x08`) expose only the 256-byte PRAM window and zeroed stub addresses rather than an
 //!   emulated `68HC05` MCU core.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustyppc_core::irq::{IrqId, IrqSink};
 use rustyppc_core::snapshot::{
@@ -34,6 +33,7 @@ use rustyppc_core::snapshot::{
 };
 use rustyppc_core::time::VirtTime;
 
+use crate::adb::AdbBus;
 use crate::i2c::I2cBus;
 use crate::pmu::via6522::{Via6522, reg};
 use crate::pmu::{PowerSignal, PowerSink};
@@ -44,8 +44,10 @@ pub const CUDA_SR_DELAY_NS: u64 = 50_000;
 /// Default RTC start time: `1998-01-01 00:00:00 UTC` in Macintosh epoch seconds (since `1904-01-01`).
 pub const DEFAULT_RTC_MAC_SECS: u32 = 2_966_457_600;
 
-const PRAM_SIZE: usize = 256;
+/// Capacity of Cuda's battery-backed Parameter RAM in bytes.
+pub const PRAM_SIZE: usize = 256;
 const MAX_PACKET_LEN: usize = 64;
+const ADB_STATUS_AUTOPOLL: u8 = 0x40;
 
 // VIA1 Port B handshake bit assignments (`PB3 = TREQ#`, `PB4 = TACK`, `PB5 = TIP#`).
 const TREQ_BIT_INDEX: u8 = 3;
@@ -133,19 +135,20 @@ impl PendingSrAction {
     }
 }
 
-/// Apple Cuda protocol engine, deterministic RTC, and 256-byte PRAM.
+/// Apple Cuda protocol engine, deterministic RTC, `ADB`/`I2C` master, and 256-byte PRAM.
 pub struct Cuda {
     phase: TransferPhase,
     last_tip_low: bool,
     last_tack: bool,
     pending_action: PendingSrAction,
     pending_sr_at: Option<VirtTime>,
+    autopoll_at: Option<VirtTime>,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     out_idx: usize,
     rtc_base_secs: u32,
     powerup_time: u32,
-    pram: [u8; PRAM_SIZE],
+    pram: Arc<Mutex<[u8; PRAM_SIZE]>>,
     autopoll: bool,
     auto_rate: u8,
     device_list: u16,
@@ -154,6 +157,7 @@ pub struct Cuda {
     power_messages: u8,
     power_sink: Option<Arc<dyn PowerSink>>,
     i2c_bus: I2cBus,
+    adb_bus: Arc<Mutex<AdbBus>>,
     /// Active 7-bit `I2C` slave address for an in-flight streaming read (terminated when host
     /// deasserts `TIP#` high).
     i2c_stream_addr7: Option<u8>,
@@ -169,18 +173,40 @@ impl Cuda {
         power_sink: Option<Arc<dyn PowerSink>>,
         i2c_bus: I2cBus,
     ) -> Self {
+        Self::with_buses(
+            initial_rtc_mac_secs,
+            power_sink,
+            i2c_bus,
+            Arc::new(Mutex::new(AdbBus::new())),
+            None,
+        )
+    }
+
+    pub fn with_buses(
+        initial_rtc_mac_secs: u32,
+        power_sink: Option<Arc<dyn PowerSink>>,
+        i2c_bus: I2cBus,
+        adb_bus: Arc<Mutex<AdbBus>>,
+        initial_pram: Option<&[u8]>,
+    ) -> Self {
+        let mut pram_bytes = [0u8; PRAM_SIZE];
+        if let Some(src) = initial_pram {
+            let len = src.len().min(PRAM_SIZE);
+            pram_bytes[..len].copy_from_slice(&src[..len]);
+        }
         Self {
             phase: TransferPhase::Idle,
             last_tip_low: false,
             last_tack: true,
             pending_action: PendingSrAction::None,
             pending_sr_at: None,
+            autopoll_at: None,
             in_buf: Vec::with_capacity(MAX_PACKET_LEN),
             out_buf: Vec::with_capacity(MAX_PACKET_LEN),
             out_idx: 0,
             rtc_base_secs: initial_rtc_mac_secs,
             powerup_time: 0,
-            pram: [0; PRAM_SIZE],
+            pram: Arc::new(Mutex::new(pram_bytes)),
             autopoll: false,
             auto_rate: 11,
             device_list: 0,
@@ -189,6 +215,7 @@ impl Cuda {
             power_messages: 0,
             power_sink,
             i2c_bus,
+            adb_bus,
             i2c_stream_addr7: None,
         }
     }
@@ -201,6 +228,15 @@ impl Cuda {
         &mut self.i2c_bus
     }
 
+    pub fn adb_bus(&self) -> &Arc<Mutex<AdbBus>> {
+        &self.adb_bus
+    }
+
+    /// Returns a shared handle to Cuda's 256-byte PRAM for out-of-band persistence exports.
+    pub fn pram_handle(&self) -> Arc<Mutex<[u8; PRAM_SIZE]>> {
+        Arc::clone(&self.pram)
+    }
+
     /// Resets transient wire protocol state while preserving battery-backed PRAM and RTC base.
     pub fn reset(&mut self, via: &mut Via6522) {
         self.phase = TransferPhase::Idle;
@@ -208,21 +244,30 @@ impl Cuda {
         self.last_tack = true;
         self.pending_action = PendingSrAction::None;
         self.pending_sr_at = None;
+        self.autopoll_at = None;
         self.in_buf.clear();
         self.out_buf.clear();
         self.out_idx = 0;
         self.autopoll = false;
         self.i2c_stream_addr7 = None;
         self.i2c_bus.reset();
+        self.adb_bus.lock().unwrap().reset();
         via.set_input_b_bit(TREQ_BIT_INDEX, true);
     }
 
-    pub fn pram(&self) -> &[u8; PRAM_SIZE] {
-        &self.pram
+    /// Copies the current 256-byte PRAM contents.
+    pub fn export_pram(&self) -> [u8; PRAM_SIZE] {
+        *self.pram.lock().unwrap()
     }
 
-    pub fn pram_mut(&mut self) -> &mut [u8; PRAM_SIZE] {
-        &mut self.pram
+    /// Replaces the 256-byte PRAM contents from `src`, zero-padding any trailing bytes.
+    pub fn load_pram(&mut self, src: &[u8]) {
+        let mut pram = self.pram.lock().unwrap();
+        let len = src.len().min(PRAM_SIZE);
+        pram[..len].copy_from_slice(&src[..len]);
+        if len < PRAM_SIZE {
+            pram[len..].fill(0);
+        }
     }
 
     /// Returns the deterministic Macintosh-epoch RTC timestamp (seconds since `1904-01-01`).
@@ -232,7 +277,12 @@ impl Cuda {
     }
 
     pub fn next_deadline(&self) -> Option<VirtTime> {
-        self.pending_sr_at
+        match (self.pending_sr_at, self.autopoll_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Evaluates `VIA1` `Port B` and `ACR` changes after a register write and schedules any
@@ -329,58 +379,107 @@ impl Cuda {
             }
         }
 
+        if self.phase != TransferPhase::Idle || self.pending_sr_at.is_some() {
+            self.autopoll_at = None;
+        }
         self.last_tip_low = tip_low;
         self.last_tack = tack;
     }
 
-    /// Fires any pending Cuda shift-register completion whose deadline is at or before `now`.
+    /// Fires any pending Cuda shift-register completion or `ADB` autopoll deadline at or before
+    /// `now`, and arms event-driven autopoll when idle with queued `ADB` input.
     pub fn tick(&mut self, via: &mut Via6522, now: VirtTime) {
-        let Some(deadline) = self.pending_sr_at else {
-            return;
-        };
-        if now < deadline {
-            return;
-        }
-        let action = self.pending_action;
-        self.clear_schedule();
+        if let Some(deadline) = self.pending_sr_at {
+            if now < deadline {
+                return;
+            }
+            let action = self.pending_action;
+            self.clear_schedule();
 
-        match action {
-            PendingSrAction::None => {}
-            PendingSrAction::ClockHostByte => {
-                self.push_in_byte(via.sr_value());
-                via.complete_sr_shift();
-            }
-            PendingSrAction::NotifyResponseReady => {
-                via.set_input_b_bit(TREQ_BIT_INDEX, false);
-                via.load_sr_from_external(0);
-            }
-            PendingSrAction::ClockCudaByte => {
-                if self.out_idx < self.out_buf.len() {
-                    let byte = self.out_buf[self.out_idx];
-                    self.out_idx += 1;
-                    if self.out_idx >= self.out_buf.len() && self.i2c_stream_addr7.is_none() {
-                        // Raise TREQ# before raising IFR[2] so host detects end-of-packet.
-                        via.set_input_b_bit(TREQ_BIT_INDEX, true);
-                    }
-                    via.load_sr_from_external(byte);
-                } else if let Some(addr7) = self.i2c_stream_addr7 {
-                    let mut byte = [0u8; 1];
-                    if self.i2c_bus.read(addr7, &mut byte) {
-                        via.load_sr_from_external(byte[0]);
+            match action {
+                PendingSrAction::None => {}
+                PendingSrAction::ClockHostByte => {
+                    self.push_in_byte(via.sr_value());
+                    via.complete_sr_shift();
+                }
+                PendingSrAction::NotifyResponseReady => {
+                    via.set_input_b_bit(TREQ_BIT_INDEX, false);
+                    via.load_sr_from_external(0);
+                }
+                PendingSrAction::ClockCudaByte => {
+                    if self.out_idx < self.out_buf.len() {
+                        let byte = self.out_buf[self.out_idx];
+                        self.out_idx += 1;
+                        if self.out_idx >= self.out_buf.len() && self.i2c_stream_addr7.is_none() {
+                            // Raise TREQ# before raising IFR[2] so host detects end-of-packet.
+                            via.set_input_b_bit(TREQ_BIT_INDEX, true);
+                        }
+                        via.load_sr_from_external(byte);
+                    } else if let Some(addr7) = self.i2c_stream_addr7 {
+                        let mut byte = [0u8; 1];
+                        if self.i2c_bus.read(addr7, &mut byte) {
+                            via.load_sr_from_external(byte[0]);
+                        } else {
+                            self.i2c_stream_addr7 = None;
+                            via.set_input_b_bit(TREQ_BIT_INDEX, true);
+                            via.load_sr_from_external(0);
+                        }
                     } else {
-                        self.i2c_stream_addr7 = None;
                         via.set_input_b_bit(TREQ_BIT_INDEX, true);
                         via.load_sr_from_external(0);
                     }
-                } else {
+                }
+                PendingSrAction::NotifyEndOfTransfer => {
                     via.set_input_b_bit(TREQ_BIT_INDEX, true);
                     via.load_sr_from_external(0);
                 }
             }
-            PendingSrAction::NotifyEndOfTransfer => {
-                via.set_input_b_bit(TREQ_BIT_INDEX, true);
-                via.load_sr_from_external(0);
+        }
+
+        if self.pending_sr_at.is_none()
+            && self.phase == TransferPhase::Idle
+            && self.out_buf.is_empty()
+        {
+            if let Some(ap_deadline) = self.autopoll_at {
+                if !self.autopoll {
+                    self.autopoll_at = None;
+                } else if now >= ap_deadline {
+                    self.autopoll_at = None;
+                    let polled = self.adb_bus.lock().unwrap().autopoll_next(self.device_list);
+                    if let Some((adb_cmd, data)) = polled {
+                        self.out_buf.clear();
+                        self.out_idx = 0;
+                        self.out_buf
+                            .extend_from_slice(&[PKT_ADB, ADB_STATUS_AUTOPOLL, adb_cmd]);
+                        self.out_buf.extend_from_slice(&data);
+                        via.set_input_b_bit(TREQ_BIT_INDEX, false);
+                        self.phase = TransferPhase::ResponsePending;
+                        self.schedule(PendingSrAction::NotifyResponseReady, now);
+                    }
+                }
+            } else {
+                self.schedule_autopoll_if_ready(now);
             }
+        }
+    }
+
+    fn schedule_autopoll_if_ready(&mut self, now: VirtTime) {
+        if !self.autopoll
+            || self.phase != TransferPhase::Idle
+            || !self.out_buf.is_empty()
+            || self.pending_sr_at.is_some()
+            || self.autopoll_at.is_some()
+        {
+            return;
+        }
+        if self
+            .adb_bus
+            .lock()
+            .unwrap()
+            .has_pending_data(self.device_list)
+        {
+            let interval_ns = u64::from(self.auto_rate.max(1)) * 1_000_000;
+            self.autopoll_at = Some(now.saturating_add(interval_ns));
         }
     }
 
@@ -414,8 +513,11 @@ impl Cuda {
         match pkt_type {
             PKT_ADB => {
                 let adb_cmd = packet.get(1).copied().unwrap_or(0);
-                // No ADB device attached: return empty timeout reply.
+                let adb_data = if packet.len() > 2 { &packet[2..] } else { &[] };
                 self.out_buf.extend_from_slice(&[PKT_ADB, 0x00, adb_cmd]);
+                if let Some(reply) = self.adb_bus.lock().unwrap().execute(adb_cmd, adb_data) {
+                    self.out_buf.extend_from_slice(&reply);
+                }
             }
             PKT_CUDA => {
                 let cmd = packet.get(1).copied().unwrap_or(0);
@@ -448,7 +550,7 @@ impl Cuda {
                     0
                 };
                 let val = if (0x0100..=0x01FF).contains(&addr) {
-                    self.pram[(addr - 0x0100) as usize]
+                    self.pram.lock().unwrap()[(addr - 0x0100) as usize]
                 } else {
                     0
                 };
@@ -458,7 +560,7 @@ impl Cuda {
                 if args.len() >= 3 {
                     let addr = u16::from_be_bytes([args[0], args[1]]);
                     if (0x0100..=0x01FF).contains(&addr) {
-                        self.pram[(addr - 0x0100) as usize] = args[2];
+                        self.pram.lock().unwrap()[(addr - 0x0100) as usize] = args[2];
                     }
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
@@ -478,13 +580,13 @@ impl Cuda {
             }
             CMD_GET_PRAM => {
                 let idx = args.get(1).copied().unwrap_or(0) as usize;
-                let val = self.pram[idx];
+                let val = self.pram.lock().unwrap()[idx];
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd, val]);
             }
             CMD_SET_PRAM => {
                 if args.len() >= 3 {
                     let idx = args[1] as usize;
-                    self.pram[idx] = args[2];
+                    self.pram.lock().unwrap()[idx] = args[2];
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
@@ -623,12 +725,22 @@ impl Snapshotable for Cuda {
                 writer.write_bool(false)?;
             }
         }
+        match self.autopoll_at {
+            Some(t) => {
+                writer.write_bool(true)?;
+                writer.write_u64(t.as_nanos())?;
+            }
+            None => {
+                writer.write_bool(false)?;
+            }
+        }
         writer.write_bytes(&self.in_buf)?;
         writer.write_bytes(&self.out_buf)?;
         writer.write_u32(self.out_idx as u32)?;
         writer.write_u32(self.rtc_base_secs)?;
         writer.write_u32(self.powerup_time)?;
-        writer.write_bytes(&self.pram)?;
+        let pram = *self.pram.lock().unwrap();
+        writer.write_bytes(&pram)?;
         writer.write_bool(self.autopoll)?;
         writer.write_u8(self.auto_rate)?;
         writer.write_u16(self.device_list)?;
@@ -644,7 +756,10 @@ impl Snapshotable for Cuda {
                 writer.write_bool(false)?;
             }
         }
-        self.i2c_bus.save_state(writer)
+        self.i2c_bus.save_state(writer)?;
+        let adb = self.adb_bus.lock().unwrap();
+        writer.write_u32(adb.snapshot_version())?;
+        adb.save_state(writer)
     }
 
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
@@ -664,6 +779,11 @@ impl Snapshotable for Cuda {
         } else {
             None
         };
+        self.autopoll_at = if reader.read_bool()? {
+            Some(VirtTime::from_nanos(reader.read_u64()?))
+        } else {
+            None
+        };
         let in_buf = reader.read_bytes()?;
         let out_buf = reader.read_bytes()?;
         let out_idx = reader.read_u32()? as usize;
@@ -679,7 +799,7 @@ impl Snapshotable for Cuda {
         if pram.len() != PRAM_SIZE {
             return Err(SnapshotError::CorruptData("cuda pram must be 256 bytes"));
         }
-        self.pram.copy_from_slice(&pram);
+        self.pram.lock().unwrap().copy_from_slice(&pram);
         self.autopoll = reader.read_bool()?;
         self.auto_rate = reader.read_u8()?;
         self.device_list = reader.read_u16()?;
@@ -693,6 +813,8 @@ impl Snapshotable for Cuda {
         };
         self.i2c_bus
             .load_state(self.i2c_bus.snapshot_version(), reader)?;
+        let adb_ver = reader.read_u32()?;
+        self.adb_bus.lock().unwrap().load_state(adb_ver, reader)?;
         Ok(())
     }
 }
@@ -726,10 +848,44 @@ impl ViaCuda {
         initial_rtc_mac_secs: u32,
         i2c_bus: I2cBus,
     ) -> Self {
+        Self::with_buses(
+            irq_sink,
+            irq_id,
+            power_sink,
+            initial_rtc_mac_secs,
+            i2c_bus,
+            Arc::new(Mutex::new(AdbBus::new())),
+            None,
+        )
+    }
+
+    pub fn with_buses(
+        irq_sink: Option<Arc<dyn IrqSink>>,
+        irq_id: IrqId,
+        power_sink: Option<Arc<dyn PowerSink>>,
+        initial_rtc_mac_secs: u32,
+        i2c_bus: I2cBus,
+        adb_bus: Arc<Mutex<AdbBus>>,
+        initial_pram: Option<&[u8]>,
+    ) -> Self {
         let mut via = Via6522::new(irq_sink, irq_id);
-        let mut cuda = Cuda::with_i2c_bus(initial_rtc_mac_secs, power_sink, i2c_bus);
+        let mut cuda = Cuda::with_buses(
+            initial_rtc_mac_secs,
+            power_sink,
+            i2c_bus,
+            adb_bus,
+            initial_pram,
+        );
         cuda.reset(&mut via);
         Self { via, cuda }
+    }
+
+    pub fn adb_bus(&self) -> &Arc<Mutex<AdbBus>> {
+        self.cuda.adb_bus()
+    }
+
+    pub fn pram_handle(&self) -> Arc<Mutex<[u8; PRAM_SIZE]>> {
+        self.cuda.pram_handle()
     }
 
     pub fn reset(&mut self, now: VirtTime) {
@@ -1034,5 +1190,105 @@ mod tests {
             *power.signals.lock().unwrap(),
             vec![PowerSignal::HardReset, PowerSignal::PowerOff]
         );
+    }
+
+    fn receive_unsolicited_packet(vc: &mut ViaCuda, now: &mut VirtTime) -> Vec<u8> {
+        vc.write_reg(reg::ACR, 0x0C, *now);
+        assert_ne!(vc.read_reg(reg::IFR, *now) & irq_bit::SR, 0);
+        let _ = vc.read_reg(reg::SR, *now);
+        assert_eq!(vc.read_reg(reg::ORB, *now) & (1 << TREQ_BIT_INDEX), 0);
+
+        let mut rx = Vec::new();
+        let mut tack = BIT_TACK;
+        vc.write_reg(reg::ORB, tack, *now);
+        loop {
+            *now = vc
+                .next_deadline(*now)
+                .expect("unsolicited rx byte deadline");
+            vc.tick(*now);
+            assert_ne!(vc.read_reg(reg::IFR, *now) & irq_bit::SR, 0);
+            rx.push(vc.read_reg(reg::SR, *now));
+            if (vc.read_reg(reg::ORB, *now) & (1 << TREQ_BIT_INDEX)) != 0 {
+                break;
+            }
+            tack ^= BIT_TACK;
+            vc.write_reg(reg::ORB, tack, *now);
+        }
+
+        vc.write_reg(reg::ORB, BIT_TIP | BIT_TACK, *now);
+        *now = vc
+            .next_deadline(*now)
+            .expect("unsolicited trailing deadline");
+        vc.tick(*now);
+        assert_ne!(vc.read_reg(reg::IFR, *now) & irq_bit::SR, 0);
+        let _ = vc.read_reg(reg::SR, *now);
+        rx
+    }
+
+    #[test]
+    fn cuda_adb_explicit_commands_and_event_driven_autopoll_work() {
+        use crate::adb::keyboard::AdbKeyboard;
+        use crate::adb::mouse::AdbMouse;
+        use crate::input::{HostInputEvent, HostKey};
+
+        let pic = Arc::new(HeathrowIrq::new());
+        let adb_bus = Arc::new(Mutex::new(AdbBus::new()));
+        {
+            let mut bus = adb_bus.lock().unwrap();
+            bus.attach(Box::new(AdbKeyboard::new()));
+            bus.attach(Box::new(AdbMouse::new()));
+        }
+
+        let mut vc = ViaCuda::with_buses(
+            Some(pic),
+            line::VIA_CUDA,
+            None,
+            DEFAULT_RTC_MAC_SECS,
+            I2cBus::new(),
+            Arc::clone(&adb_bus),
+            Some(&[0x5A, 0xA5]),
+        );
+        let mut now = VirtTime::ZERO;
+        init_via_cuda(&mut vc, now);
+
+        // Initial PRAM bytes loaded and visible via shared handle.
+        assert_eq!(vc.pram_handle().lock().unwrap()[0], 0x5A);
+        assert_eq!(vc.pram_handle().lock().unwrap()[1], 0xA5);
+
+        // Explicit ADB Talk Register 3 to keyboard (addr 2 -> 0x2F).
+        let reply = exchange_packet(&mut vc, &[PKT_ADB, 0x2F], &mut now);
+        assert_eq!(reply.len(), 5);
+        assert_eq!(&reply[0..3], &[PKT_ADB, 0x00, 0x2F]);
+        assert_eq!(reply[4], 0x02);
+
+        // Enable autopoll: when no input is queued, no autopoll deadline is armed.
+        assert_eq!(
+            exchange_packet(&mut vc, &[PKT_CUDA, CMD_AUTOPOLL, 0x01], &mut now),
+            vec![PKT_CUDA, 0x00, CMD_AUTOPOLL]
+        );
+        assert_eq!(vc.next_deadline(now), None);
+
+        // Inject a host key press and tick: event-driven autopoll arms at `now + 11 ms`.
+        assert!(adb_bus.lock().unwrap().inject_input(HostInputEvent::Key {
+            key: HostKey::A,
+            pressed: true,
+        }));
+        vc.tick(now);
+        let ap_at = vc.next_deadline(now).expect("autopoll deadline armed");
+        assert_eq!(ap_at.as_nanos() - now.as_nanos(), 11_000_000);
+
+        // Fire autopoll -> arms NotifyResponseReady (+50 us) -> unsolicited packet arrives.
+        now = ap_at;
+        vc.tick(now);
+        now = vc.next_deadline(now).expect("response ready deadline");
+        vc.tick(now);
+        let unsolicited = receive_unsolicited_packet(&mut vc, &mut now);
+        assert_eq!(
+            unsolicited,
+            vec![PKT_ADB, ADB_STATUS_AUTOPOLL, 0x2C, 0x00, 0xFF]
+        );
+
+        // Once the queue is drained, autopoll returns to zero-overhead idle.
+        assert_eq!(vc.next_deadline(now), None);
     }
 }
