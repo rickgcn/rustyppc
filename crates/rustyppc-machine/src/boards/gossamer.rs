@@ -17,6 +17,7 @@
 //!   Heathrow until their respective device models land.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustyppc_core::addr::AddrRange;
 use rustyppc_core::bus::{BusFault, BusResult, MmioDevice};
@@ -187,6 +188,7 @@ pub struct GossamerBoard {
     grackle: Grackle,
     irq: Arc<HeathrowIrq>,
     power: Arc<PowerControl>,
+    io_wake: Arc<AtomicBool>,
     now: VirtTime,
     cpu_cycles: u64,
     last_tb_tick: u64,
@@ -218,7 +220,12 @@ impl GossamerBoard {
             self.last_tb_tick = tb_tick;
             self.cpu.tick_timebase(delta);
         }
-        self.grackle.tick(self.now);
+        self.grackle.set_now(self.now);
+        if self.grackle.is_tick_due(self.now)
+            || (self.io_wake.load(Ordering::Acquire) && self.io_wake.swap(false, Ordering::AcqRel))
+        {
+            self.grackle.tick(self.now);
+        }
     }
 }
 
@@ -228,6 +235,8 @@ impl Snapshotable for GossamerBoard {
     }
 
     fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+        // Bring lazily-synced PCI devices (such as VIA1/Cuda) to `self.now` before serializing.
+        self.grackle.tick(self.now);
         writer.write_u64(self.now.as_nanos())?;
         writer.write_u64(self.cpu_cycles)?;
         writer.write_u64(self.last_tb_tick)?;
@@ -248,6 +257,7 @@ impl Snapshotable for GossamerBoard {
             });
         }
         self.now = VirtTime::from_nanos(reader.read_u64()?);
+        self.grackle.set_now(self.now);
         self.cpu_cycles = reader.read_u64()?;
         self.last_tb_tick = reader.read_u64()?;
         let cpu_ver = reader.read_u32()?;
@@ -256,6 +266,7 @@ impl Snapshotable for GossamerBoard {
         self.ram.load_state_shared(ram_ver, reader)?;
         let bus_ver = reader.read_u32()?;
         self.bus.load_state(bus_ver, reader)?;
+        self.grackle.tick(self.now);
         self.power.clear();
         Ok(())
     }
@@ -271,6 +282,9 @@ impl Machine for GossamerBoard {
     }
 
     fn next_wakeup(&self) -> Option<VirtTime> {
+        if self.io_wake.load(Ordering::Acquire) {
+            return Some(self.now);
+        }
         let dec = self.dec_wakeup_deadline();
         let pci = self.grackle.next_deadline(self.now);
         match (dec, pci) {
@@ -382,14 +396,17 @@ impl MachineBuilder for GossamerBuilder {
         let irq = Arc::new(HeathrowIrq::new());
         let power = Arc::new(PowerControl::new());
 
-        let serial_a: Box<dyn SerialBackend> = resources
+        let io_wake = Arc::new(AtomicBool::new(false));
+        let mut serial_a: Box<dyn SerialBackend> = resources
             .serial_ports
             .remove(&0)
             .unwrap_or_else(|| Box::new(NullSerial));
-        let serial_b: Box<dyn SerialBackend> = resources
+        let mut serial_b: Box<dyn SerialBackend> = resources
             .serial_ports
             .remove(&1)
             .unwrap_or_else(|| Box::new(NullSerial));
+        serial_a.set_rx_notify(Arc::clone(&io_wake));
+        serial_b.set_rx_notify(Arc::clone(&io_wake));
         let power_sink: Arc<dyn PowerSink> = power.clone();
 
         let mut i2c_bus = I2cBus::new();
@@ -483,18 +500,19 @@ impl MachineBuilder for GossamerBuilder {
         let hid1_pll = mpc750::hid1_from_pll_cfg(GOSSAMER_PLL_4X);
         let cpu = Cpu::ppc32(Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, hid1_pll));
 
-        let mut board = GossamerBoard {
+        let board = GossamerBoard {
             cpu,
             ram,
             bus,
             grackle,
             irq,
             power,
+            io_wake,
             now: VirtTime::ZERO,
             cpu_cycles: 0,
             last_tb_tick: 0,
         };
-        board.sync_timebase_and_devices();
+        board.grackle.tick(VirtTime::ZERO);
         Ok(Box::new(board))
     }
 }
