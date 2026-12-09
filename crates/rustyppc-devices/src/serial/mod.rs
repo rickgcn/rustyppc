@@ -2,6 +2,9 @@
 
 pub mod z8530;
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 /// Host-side character stream attached to a guest serial channel.
 pub trait SerialBackend: Send {
     /// Consumes one transmitted byte emitted by the guest serial transmitter.
@@ -12,6 +15,9 @@ pub trait SerialBackend: Send {
 
     /// Returns `true` if at least one host input byte is waiting to be read.
     fn has_rx(&self) -> bool;
+
+    /// Registers an optional lock-free notification flag set whenever new host RX bytes arrive.
+    fn set_rx_notify(&mut self, _flag: Arc<AtomicBool>) {}
 }
 
 /// Sink-only serial backend representing an unconnected serial port.
