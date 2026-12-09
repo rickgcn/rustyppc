@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use rustyppc_ui::core::controller::{AppAction, AppController, DialogAnswer, Effect, SubWindow};
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::{
@@ -22,6 +23,7 @@ use windows::core::{PCWSTR, w};
 use crate::shell::win32::dialogs::{run_settings_modal, run_wizard_modal};
 use crate::shell::win32::file_dialog::{pick_open_file, pick_save_file};
 use crate::shell::win32::menu::to_wide;
+use crate::shell::win32::snapshots::run_snapshots_modal;
 use crate::shell::win32::theme::WinPalette;
 
 /// Clipboard format constant for UTF-16 text (`CF_UNICODETEXT`).
@@ -34,6 +36,7 @@ pub struct ShellHooks<'a> {
     pub on_fullscreen_changed: &'a mut dyn FnMut(bool),
     pub on_capture_changed: &'a mut dyn FnMut(bool),
     pub on_resize_to_display: &'a mut dyn FnMut(u32, u32),
+    pub on_open_tool: &'a mut dyn FnMut(SubWindow),
 }
 
 /// Executes every [`Effect`] emitted by [`AppController`], recursively dispatching follow-up actions.
@@ -103,19 +106,11 @@ pub fn execute_effects(
             Effect::OpenSubWindow(SubWindow::MachineSettings) => {
                 run_settings_modal(hwnd, ctrl, hooks.palette);
             }
-            Effect::OpenSubWindow(sub) => {
-                let label = match sub {
-                    SubWindow::Snapshots => "Snapshot Manager",
-                    SubWindow::SerialConsole => "Serial Console",
-                    SubWindow::DebugTrace => "Debug Trace",
-                    SubWindow::NewMachineWizard | SubWindow::MachineSettings => unreachable!(),
-                };
-                show_alert(
-                    hwnd,
-                    label,
-                    "This tool window is not yet implemented.",
-                    false,
-                );
+            Effect::OpenSubWindow(SubWindow::Snapshots) => {
+                run_snapshots_modal(hwnd, ctrl, hooks.palette);
+            }
+            Effect::OpenSubWindow(sub @ (SubWindow::SerialConsole | SubWindow::DebugTrace)) => {
+                (hooks.on_open_tool)(sub);
             }
             Effect::SetCapture(on) => (hooks.on_capture_changed)(on),
             Effect::ResizeWindowToDisplay { guest_w, guest_h } => {
@@ -171,7 +166,7 @@ pub fn show_alert(hwnd: HWND, title: &str, body: &str, is_error: bool) {
 }
 
 /// Shows a native `TaskDialogIndirect` confirmation dialog with a custom primary button label.
-fn show_confirm(
+pub fn show_confirm(
     hwnd: HWND,
     title: &str,
     body: &str,
@@ -231,7 +226,7 @@ fn reveal_path(hwnd: HWND, path: &Path) {
 }
 
 /// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
-fn copy_to_clipboard(hwnd: HWND, text: &str) {
+pub fn copy_to_clipboard(hwnd: HWND, text: &str) {
     let wide = to_wide(text);
     let bytes = wide.len() * std::mem::size_of::<u16>();
     // SAFETY: Standard Win32 clipboard sequence; ownership of `hmem` transfers to the OS on success.
@@ -249,5 +244,34 @@ fn copy_to_clipboard(hwnd: HWND, text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+/// Reads UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`), if available.
+pub fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    // SAFETY: Standard Win32 clipboard read sequence; `GlobalLock` pointer stays valid until unlock.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return None;
+        }
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let mut result = None;
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                result = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+        let _ = CloseClipboard();
+        result
     }
 }

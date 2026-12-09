@@ -8,14 +8,19 @@ mod gfx;
 mod input;
 mod layout;
 mod menu;
+mod snapshots;
 mod theme;
+mod tools;
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use rustyppc_devices::input::MouseButton;
-use rustyppc_ui::core::controller::{AppAction, AppController, CommandId};
+use rustyppc_ui::core::controller::{AppAction, AppController, CommandId, SubWindow};
 use rustyppc_ui::core::keymap::PhysicalKey;
 use rustyppc_ui::core::runtime::WakeSink;
 use rustyppc_ui::core::store::{VmLibrary, WindowGeometry};
@@ -76,6 +81,7 @@ use crate::shell::win32::menu::{
     paint_menubar_bottom_line, show_context_menu, sync_popup_menu, to_wide,
 };
 use crate::shell::win32::theme::{WinPalette, apply_titlebar_dark_mode, set_process_dark_menus};
+use crate::shell::win32::tools::{ToolActionQueue, ToolWindows, WM_APP_TOOL_ACTION};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const TIMER_POLL_ID: usize = 1;
@@ -141,6 +147,8 @@ struct MainWindowState {
     layout: FrameLayout,
     pointer: PointerState,
     capture_guard: CaptureGuard,
+    tool_queue: ToolActionQueue,
+    tools: ToolWindows,
     last_painted_seq: u64,
     last_running_count: usize,
     sidebar_w: f32,
@@ -192,6 +200,7 @@ impl MainWindowState {
             );
             let _ = InvalidateRect(Some(self.search_edit), None, true);
         }
+        self.tools.sync(&self.ctrl, self.palette);
         self.invalidate();
     }
 
@@ -428,6 +437,7 @@ impl MainWindowState {
             self.canvas.invalidate_png_cache();
         }
         self.run_effects(effects);
+        self.tools.sync(&self.ctrl, self.palette);
         self.invalidate();
     }
 
@@ -439,6 +449,7 @@ impl MainWindowState {
         let mut fullscreen_change: Option<bool> = None;
         let mut capture_change: Option<bool> = None;
         let mut resize_req: Option<(u32, u32)> = None;
+        let mut open_tools: Vec<SubWindow> = Vec::new();
         let hwnd = self.hwnd;
         let palette = self.palette;
         {
@@ -456,6 +467,9 @@ impl MainWindowState {
                 on_resize_to_display: &mut |w, h| {
                     resize_req = Some((w, h));
                 },
+                on_open_tool: &mut |sub| {
+                    open_tools.push(sub);
+                },
             };
             execute_effects(hwnd, &mut self.ctrl, effects, &mut hooks);
         }
@@ -470,6 +484,13 @@ impl MainWindowState {
         }
         if let Some(on) = capture_change {
             self.apply_capture(on);
+        }
+        for sub in open_tools {
+            match sub {
+                SubWindow::SerialConsole => self.tools.open_serial(&self.ctrl, self.palette),
+                SubWindow::DebugTrace => self.tools.open_trace(&self.ctrl, self.palette),
+                _ => {}
+            }
         }
     }
 
@@ -763,6 +784,8 @@ unsafe extern "system" fn wnd_proc(
             let tooltip = create_tooltip(hwnd);
             register_raw_mouse(hwnd);
             let edit_bg_brush = CreateSolidBrush(payload.palette.bg_input.colorref());
+            let tool_queue: ToolActionQueue = Rc::new(RefCell::new(VecDeque::new()));
+            let tools = ToolWindows::new(hwnd, Rc::clone(&tool_queue));
             let mut state = Box::new(MainWindowState {
                 hwnd,
                 menu: payload.menu,
@@ -777,6 +800,8 @@ unsafe extern "system" fn wnd_proc(
                 layout: FrameLayout::default(),
                 pointer: PointerState::default(),
                 capture_guard: CaptureGuard::default(),
+                tool_queue,
+                tools,
                 last_painted_seq: 0,
                 last_running_count: 0,
                 sidebar_w: SIDEBAR_DEFAULT_W,
@@ -1228,6 +1253,13 @@ unsafe extern "system" fn wnd_proc(
             // SAFETY: Default activation handling.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_APP_TOOL_ACTION => {
+            let pending: Vec<AppAction> = st.tool_queue.borrow_mut().drain(..).collect();
+            for action in pending {
+                st.dispatch(action);
+            }
+            LRESULT(0)
+        }
         WM_APP_WAKE | WM_TIMER => {
             let (changed, effects) = st.ctrl.tick();
             st.run_effects(effects);
@@ -1241,6 +1273,9 @@ unsafe extern "system" fn wnd_proc(
             if new_frame {
                 st.last_painted_seq = cur_seq;
             }
+            if changed {
+                st.tools.sync(&st.ctrl, st.palette);
+            }
             if changed || new_frame {
                 st.invalidate();
             }
@@ -1248,6 +1283,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOSE => {
             st.capture_guard.leave();
+            st.tools.destroy_all();
             st.save_geometry();
             st.ctrl.shutdown();
             // SAFETY: Destroys main window, triggering `WM_DESTROY`.

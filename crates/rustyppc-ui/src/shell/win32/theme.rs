@@ -252,3 +252,26 @@ pub fn set_process_dark_menus(dark: bool) {
         }
     }
 }
+
+/// Applies the Windows 10/11 dark or light Explorer scrollbar theme to a child control (e.g. `EDIT`).
+pub fn apply_control_dark_scrollbar(hwnd: HWND, dark: bool) {
+    // SAFETY: Dynamically resolves `SetWindowTheme` from `uxtheme.dll` and passes static UTF-16 names.
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("uxtheme.dll")) else {
+            return;
+        };
+        if let Some(proc) = GetProcAddress(hmod, windows::core::s!("SetWindowTheme")) {
+            let set_theme: unsafe extern "system" fn(
+                HWND,
+                windows::core::PCWSTR,
+                windows::core::PCWSTR,
+            ) -> windows::core::HRESULT = std::mem::transmute(proc);
+            let theme = if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            };
+            let _ = set_theme(hwnd, theme, windows::core::PCWSTR::null());
+        }
+    }
+}
