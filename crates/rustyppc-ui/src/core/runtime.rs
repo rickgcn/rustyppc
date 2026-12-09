@@ -1,0 +1,1059 @@
+//! Multi-VM live runtime manager bridging persisted [`VmProfile`]s to [`Vmm`] instances.
+//!
+//! Coordinates per-VM [`DisplayViewport`]s, pluggable serial backends (`Console`, `Tcp`, `File`,
+//! `None`), optional non-blocking TCP GDB servers, one-shot Open Firmware boot chords, atomic
+//! NVRAM/PRAM persistence, and hardware activity LED pulses.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rustyppc_debug::trace::TraceFilter;
+use rustyppc_devices::input::{HostInputEvent, HostKey};
+use rustyppc_devices::serial::SerialBackend;
+use rustyppc_machine::boards::register_default_boards;
+use rustyppc_machine::catalog::device::DeviceCatalog;
+use rustyppc_machine::machine::{BuildResources, MachineFactory};
+use rustyppc_vmm::display::DisplayViewport;
+use rustyppc_vmm::handle::VmHandle;
+use rustyppc_vmm::manager::Vmm;
+use rustyppc_vmm::protocol::{IdlePolicy, VmId, VmOptions, VmTelemetry, VmmEvent};
+use rustyppc_vmm::snapshot::SnapshotBlob;
+use rustyppc_vmm::state::VmState;
+
+use crate::core::store::{SerialBackendKind, SnapshotEntry, VmLibrary, VmProfile, write_atomic};
+
+const MAX_SERIAL_LOG_BYTES: usize = 64 * 1024;
+const LED_PULSE_DURATION: Duration = Duration::from_millis(180);
+
+/// Key chord held during early POST to enter Open Firmware on Old World PowerPC Macs.
+pub const OF_BOOT_CHORD: [HostKey; 4] = [
+    HostKey::LeftCommand,
+    HostKey::LeftOption,
+    HostKey::O,
+    HostKey::F,
+];
+
+/// Platform-agnostic wake signal invoked whenever a background VM produces a frame, event, or
+/// serial output so the host OS event loop wakes without busy-polling.
+pub trait WakeSink: Send + Sync + 'static {
+    fn wake(&self);
+}
+
+/// One-shot boot mode selected when starting or resetting a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMode {
+    Normal,
+    OpenFirmware,
+}
+
+struct SerialShared {
+    tx_log: Mutex<VecDeque<u8>>,
+    rx_queue: Mutex<VecDeque<u8>>,
+    rx_notify: Mutex<Option<Arc<AtomicBool>>>,
+    tx_seq: AtomicU64,
+    activity: AtomicBool,
+    wake: Arc<dyn WakeSink>,
+}
+
+/// UI-side handle to a VM's built-in in-memory serial console stream (SCC Channel A).
+#[derive(Clone)]
+pub struct SerialConsoleHandle {
+    shared: Arc<SerialShared>,
+}
+
+impl SerialConsoleHandle {
+    pub fn new(wake: Arc<dyn WakeSink>) -> (Self, Box<dyn SerialBackend>) {
+        let shared = Arc::new(SerialShared {
+            tx_log: Mutex::new(VecDeque::with_capacity(4096)),
+            rx_queue: Mutex::new(VecDeque::with_capacity(256)),
+            rx_notify: Mutex::new(None),
+            tx_seq: AtomicU64::new(0),
+            activity: AtomicBool::new(false),
+            wake,
+        });
+        let handle = Self {
+            shared: Arc::clone(&shared),
+        };
+        let backend = Box::new(InMemorySerialBackend { shared });
+        (handle, backend)
+    }
+
+    /// Sends host bytes into the guest serial RX FIFO and wakes the VM worker immediately.
+    pub fn send_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut rx = self.shared.rx_queue.lock().unwrap();
+            rx.extend(bytes.iter().copied());
+        }
+        self.shared.activity.store(true, Ordering::Release);
+        if let Some(flag) = self.shared.rx_notify.lock().unwrap().as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn tx_seq(&self) -> u64 {
+        self.shared.tx_seq.load(Ordering::Acquire)
+    }
+
+    pub fn take_activity(&self) -> bool {
+        self.shared.activity.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn clear_output(&self) {
+        self.shared.tx_log.lock().unwrap().clear();
+        self.shared.tx_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Formats buffered guest serial TX bytes as displayable text (normalizing CRLF/CR/BS).
+    pub fn output_text(&self) -> String {
+        let guard = self.shared.tx_log.lock().unwrap();
+        let mut out = String::with_capacity(guard.len());
+        let mut prev_cr = false;
+        for &b in guard.iter() {
+            match b {
+                b'\r' => {
+                    out.push('\n');
+                    prev_cr = true;
+                }
+                b'\n' => {
+                    if !prev_cr {
+                        out.push('\n');
+                    }
+                    prev_cr = false;
+                }
+                b'\t' => {
+                    out.push('\t');
+                    prev_cr = false;
+                }
+                0x08 => {
+                    let _ = out.pop();
+                    prev_cr = false;
+                }
+                0x20..=0x7E => {
+                    out.push(b as char);
+                    prev_cr = false;
+                }
+                _ => {
+                    prev_cr = false;
+                }
+            }
+        }
+        out
+    }
+}
+
+struct InMemorySerialBackend {
+    shared: Arc<SerialShared>,
+}
+
+impl SerialBackend for InMemorySerialBackend {
+    fn write_tx(&mut self, byte: u8) {
+        {
+            let mut log = self.shared.tx_log.lock().unwrap();
+            if log.len() >= MAX_SERIAL_LOG_BYTES {
+                log.pop_front();
+            }
+            log.push_back(byte);
+        }
+        self.shared.activity.store(true, Ordering::Release);
+        self.shared.tx_seq.fetch_add(1, Ordering::AcqRel);
+        self.shared.wake.wake();
+    }
+
+    fn read_rx(&mut self) -> Option<u8> {
+        let byte = self.shared.rx_queue.lock().unwrap().pop_front();
+        if byte.is_some() {
+            self.shared.activity.store(true, Ordering::Release);
+        }
+        byte
+    }
+
+    fn has_rx(&self) -> bool {
+        !self.shared.rx_queue.lock().unwrap().is_empty()
+    }
+
+    fn set_rx_notify(&mut self, flag: Arc<AtomicBool>) {
+        *self.shared.rx_notify.lock().unwrap() = Some(flag);
+    }
+}
+
+struct FileSerialBackend {
+    file: fs::File,
+}
+
+impl FileSerialBackend {
+    fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create serial log dir '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("failed to open serial log '{}': {e}", path.display()))?;
+        Ok(Self { file })
+    }
+}
+
+impl SerialBackend for FileSerialBackend {
+    fn write_tx(&mut self, byte: u8) {
+        let _ = self.file.write_all(&[byte]);
+        if byte == b'\n' || byte == b'\r' {
+            let _ = self.file.flush();
+        }
+    }
+
+    fn read_rx(&mut self) -> Option<u8> {
+        None
+    }
+
+    fn has_rx(&self) -> bool {
+        false
+    }
+}
+
+struct TcpSerialShared {
+    rx_queue: Mutex<VecDeque<u8>>,
+    rx_notify: Mutex<Option<Arc<AtomicBool>>>,
+    client_tx: Mutex<Option<TcpStream>>,
+    shutdown: AtomicBool,
+}
+
+struct TcpSerialBackend {
+    shared: Arc<TcpSerialShared>,
+    port: u16,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TcpSerialBackend {
+    fn bind(port: u16) -> Result<Self, String> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listener = TcpListener::bind(addr)
+            .map_err(|e| format!("failed to bind serial TCP port {addr}: {e}"))?;
+        let bound_port = listener.local_addr().map_or(port, |a| a.port());
+        let shared = Arc::new(TcpSerialShared {
+            rx_queue: Mutex::new(VecDeque::new()),
+            rx_notify: Mutex::new(None),
+            client_tx: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+        });
+        let bg = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name(format!("rustyppc-serial-tcp-{bound_port}"))
+            .spawn(move || run_tcp_serial_loop(listener, bg))
+            .map_err(|e| format!("failed to spawn TCP serial thread: {e}"))?;
+        Ok(Self {
+            shared,
+            port: bound_port,
+            thread: Some(thread),
+        })
+    }
+}
+
+fn run_tcp_serial_loop(listener: TcpListener, shared: Arc<TcpSerialShared>) {
+    let mut buf = [0u8; 256];
+    while !shared.shutdown.load(Ordering::Acquire) {
+        let Ok((mut stream, _)) = listener.accept() else {
+            break;
+        };
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        if let Ok(writer) = stream.try_clone() {
+            *shared.client_tx.lock().unwrap() = Some(writer);
+        }
+        while !shared.shutdown.load(Ordering::Acquire) {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    {
+                        let mut q = shared.rx_queue.lock().unwrap();
+                        q.extend(&buf[..n]);
+                    }
+                    if let Some(flag) = shared.rx_notify.lock().unwrap().as_ref() {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+        *shared.client_tx.lock().unwrap() = None;
+    }
+}
+
+impl SerialBackend for TcpSerialBackend {
+    fn write_tx(&mut self, byte: u8) {
+        let mut guard = self.shared.client_tx.lock().unwrap();
+        if let Some(stream) = guard.as_mut()
+            && stream.write_all(&[byte]).is_err()
+        {
+            *guard = None;
+        }
+    }
+
+    fn read_rx(&mut self) -> Option<u8> {
+        self.shared.rx_queue.lock().unwrap().pop_front()
+    }
+
+    fn has_rx(&self) -> bool {
+        !self.shared.rx_queue.lock().unwrap().is_empty()
+    }
+
+    fn set_rx_notify(&mut self, flag: Arc<AtomicBool>) {
+        *self.shared.rx_notify.lock().unwrap() = Some(flag);
+    }
+}
+
+impl Drop for TcpSerialBackend {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Non-blocking per-VM TCP GDB RSP server toggled at runtime.
+pub struct UiGdbServer {
+    listener: TcpListener,
+    port: u16,
+    client: Option<(TcpStream, SocketAddr)>,
+}
+
+impl UiGdbServer {
+    pub fn bind(port: u16) -> Result<Self, String> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listener = TcpListener::bind(addr)
+            .map_err(|e| format!("failed to bind GDB listener on {addr}: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to set GDB listener non-blocking: {e}"))?;
+        let bound_port = listener.local_addr().map_or(port, |a| a.port());
+        Ok(Self {
+            listener,
+            port: bound_port,
+            client: None,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.client.as_ref().map(|(_, peer)| *peer)
+    }
+
+    pub fn poll(&mut self, handle: &VmHandle) -> bool {
+        let mut changed = false;
+        if self.client.is_none()
+            && let Ok((stream, peer)) = self.listener.accept()
+        {
+            let _ = stream.set_nonblocking(true);
+            let _ = stream.set_nodelay(true);
+            self.client = Some((stream, peer));
+            changed = true;
+        }
+
+        let Some((stream, _)) = &mut self.client else {
+            return changed;
+        };
+
+        let mut buf = [0u8; 1024];
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                self.client = None;
+                changed = true;
+            }
+            Ok(n) => {
+                changed = true;
+                if let Ok(out) = handle.gdb_feed(&buf[..n])
+                    && !out.outgoing.is_empty()
+                    && write_all_nonblocking(stream, &out.outgoing).is_err()
+                {
+                    self.client = None;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                self.client = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn send_async(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some((stream, _)) = &mut self.client
+            && write_all_nonblocking(stream, bytes).is_err()
+        {
+            self.client = None;
+        }
+    }
+}
+
+fn write_all_nonblocking(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "GDB socket closed",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let _ = stream.flush();
+    Ok(())
+}
+
+/// Live runtime state associated with one instantiated VM slug.
+pub struct LiveVm {
+    pub vm_id: VmId,
+    events: Receiver<VmmEvent>,
+    pub viewport: Option<DisplayViewport>,
+    pub telemetry: VmTelemetry,
+    pub serial_console: Option<SerialConsoleHandle>,
+    pub serial_text_cache: String,
+    serial_last_seq: u64,
+    pub gdb: Option<UiGdbServer>,
+    boot_chord_release_after_frames: Option<u64>,
+    adb_activity_until: Option<Instant>,
+    serial_activity_until: Option<Instant>,
+    persisted: bool,
+    pub trace_text: String,
+    pub trace_filter: TraceFilter,
+}
+
+impl LiveVm {
+    pub fn adb_led_active(&self, now: Instant) -> bool {
+        self.adb_activity_until.is_some_and(|until| now < until)
+    }
+
+    pub fn serial_led_active(&self, now: Instant) -> bool {
+        self.serial_activity_until.is_some_and(|until| now < until)
+    }
+
+    pub fn refresh_serial_cache(&mut self) -> bool {
+        let Some(serial) = &self.serial_console else {
+            return false;
+        };
+        let seq = serial.tx_seq();
+        if seq != self.serial_last_seq {
+            self.serial_text_cache = serial.output_text();
+            self.serial_last_seq = seq;
+            return true;
+        }
+        false
+    }
+}
+
+/// Summary returned by [`VmRuntime::poll_all`].
+#[derive(Default)]
+pub struct PollSummary {
+    pub changed: bool,
+    pub faulted_slug: Option<String>,
+    pub status_message: Option<String>,
+}
+
+/// Coordinates the shared [`Vmm`] control plane and all concurrently active [`LiveVm`] instances.
+pub struct VmRuntime {
+    vmm: Vmm,
+    live: BTreeMap<String, LiveVm>,
+    wake: Arc<dyn WakeSink>,
+}
+
+impl VmRuntime {
+    pub fn new(wake: Arc<dyn WakeSink>) -> Self {
+        let mut factory = MachineFactory::new();
+        register_default_boards(&mut factory);
+        let devices = DeviceCatalog::new();
+        let vmm = Vmm::new(factory, devices);
+        Self {
+            vmm,
+            live: BTreeMap::new(),
+            wake,
+        }
+    }
+
+    pub fn vmm(&self) -> &Vmm {
+        &self.vmm
+    }
+
+    pub fn live(&self, slug: &str) -> Option<&LiveVm> {
+        self.live.get(slug)
+    }
+
+    pub fn live_mut(&mut self, slug: &str) -> Option<&mut LiveVm> {
+        self.live.get_mut(slug)
+    }
+
+    pub fn state_of(&self, slug: &str) -> Option<VmState> {
+        self.live.get(slug).map(|vm| vm.telemetry.state)
+    }
+
+    pub fn is_live(&self, slug: &str) -> bool {
+        self.live.contains_key(slug)
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.live
+            .values()
+            .filter(|vm| vm.telemetry.state == VmState::Running)
+            .count()
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.running_count() > 0
+    }
+
+    pub fn any_gdb_active(&self) -> bool {
+        self.live.values().any(|vm| vm.gdb.is_some())
+    }
+
+    /// Starts (or resumes) the VM identified by `profile` using one-shot `boot_mode`.
+    pub fn start_or_resume(
+        &mut self,
+        profile: &VmProfile,
+        lib: &VmLibrary,
+        boot_mode: BootMode,
+    ) -> Result<(), String> {
+        if let Some(vm) = self.live.get(&profile.slug) {
+            if let Some(handle) = self.vmm.vm(vm.vm_id) {
+                match vm.telemetry.state {
+                    VmState::Paused => handle.resume().map_err(|e| format!("{e}"))?,
+                    VmState::Stopped => handle.start().map_err(|e| format!("{e}"))?,
+                    VmState::Running => {}
+                    other => {
+                        return Err(format!("Cannot start VM while in state {other}"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        self.instantiate_vm(profile, lib, true, boot_mode)
+    }
+
+    fn instantiate_vm(
+        &mut self,
+        profile: &VmProfile,
+        lib: &VmLibrary,
+        auto_start: bool,
+        boot_mode: BootMode,
+    ) -> Result<(), String> {
+        let desc = self
+            .vmm
+            .machine_catalog()
+            .get(&profile.hardware.machine_id)
+            .ok_or_else(|| {
+                format!(
+                    "Machine '{}' is not registered",
+                    profile.hardware.machine_id
+                )
+            })?;
+
+        let vm_dir = lib.vm_dir(&profile.slug);
+        let resolved_rom = profile.resolved_rom_path(&vm_dir);
+        if resolved_rom.is_none() && desc.rom.required {
+            return Err(
+                "Firmware ROM path is not configured — open Settings > Firmware.".to_owned(),
+            );
+        }
+
+        let mut resources = BuildResources::default();
+        let mut rom_size = None;
+        if let Some(rom_path) = resolved_rom {
+            let rom_bytes = fs::read(&rom_path)
+                .map_err(|e| format!("Failed to read ROM '{}': {e}", rom_path.display()))?;
+            rom_size = Some(rom_bytes.len());
+            resources.rom = Some(Arc::from(rom_bytes));
+        }
+
+        if let Some(bytes) = read_optional_bytes(&lib.nvram_path(&profile.slug), "NVRAM")? {
+            resources = resources.with_nvram(bytes);
+        }
+        if let Some(bytes) = read_optional_bytes(&lib.pram_path(&profile.slug), "PRAM")? {
+            resources = resources.with_pram(bytes);
+        }
+
+        let serial_console = match profile.devices.serial_a.backend {
+            SerialBackendKind::None => None,
+            SerialBackendKind::Console => {
+                let (handle, backend) = SerialConsoleHandle::new(Arc::clone(&self.wake));
+                resources = resources.with_serial(0, backend);
+                Some(handle)
+            }
+            SerialBackendKind::Tcp => {
+                let backend = TcpSerialBackend::bind(profile.devices.serial_a.tcp_port)?;
+                resources = resources.with_serial(0, Box::new(backend));
+                None
+            }
+            SerialBackendKind::File => {
+                let raw = profile.devices.serial_a.log_path.trim();
+                let path = if raw.is_empty() {
+                    vm_dir.join("serial-a.log")
+                } else {
+                    Path::new(raw).to_path_buf()
+                };
+                let backend = FileSerialBackend::open(&path)?;
+                resources = resources.with_serial(0, Box::new(backend));
+                None
+            }
+        };
+
+        let spec = profile.to_machine_spec(rom_size);
+        let options = VmOptions {
+            idle_policy: if profile.debug.fast_idle {
+                IdlePolicy::InstantFastForward
+            } else {
+                IdlePolicy::RealtimePark {
+                    max_park: Duration::from_millis(5),
+                }
+            },
+            telemetry_interval: Some(Duration::from_millis(250)),
+            ..VmOptions::default()
+        };
+
+        let (vm_id, events) = self
+            .vmm
+            .create_vm(&spec, resources, options)
+            .map_err(|e| format!("Failed to create VM: {e}"))?;
+
+        let handle = self.vmm.vm(vm_id).expect("newly created VM exists");
+        let viewport = handle.attach_display();
+        if let Some(ref vp) = viewport {
+            let wake = Arc::clone(&self.wake);
+            vp.set_frame_notify(Some(Arc::new(move || wake.wake())));
+        }
+
+        let hold_of = auto_start && boot_mode == BootMode::OpenFirmware;
+        if hold_of {
+            for key in OF_BOOT_CHORD {
+                let _ = handle.send_input(HostInputEvent::Key { key, pressed: true });
+            }
+        }
+
+        if auto_start {
+            handle
+                .start()
+                .map_err(|e| format!("Failed to start VM: {e}"))?;
+        }
+        let telemetry = handle
+            .telemetry()
+            .map_err(|e| format!("Failed to query telemetry: {e}"))?;
+        let release_after = hold_of.then_some(telemetry.presented_frames.saturating_add(2));
+
+        self.live.insert(
+            profile.slug.clone(),
+            LiveVm {
+                vm_id,
+                events,
+                viewport,
+                telemetry,
+                serial_console,
+                serial_text_cache: String::new(),
+                serial_last_seq: 0,
+                gdb: None,
+                boot_chord_release_after_frames: release_after,
+                adb_activity_until: None,
+                serial_activity_until: None,
+                persisted: false,
+                trace_text: String::new(),
+                trace_filter: TraceFilter::default(),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn pause(&mut self, slug: &str) -> Result<(), String> {
+        let vm = self
+            .live
+            .get(slug)
+            .ok_or_else(|| "VM is not running".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle missing".to_owned())?;
+        handle.pause().map_err(|e| format!("Pause failed: {e}"))
+    }
+
+    pub fn reset(&mut self, slug: &str, hard: bool, boot_mode: BootMode) -> Result<(), String> {
+        let vm_id = self
+            .live
+            .get(slug)
+            .map(|v| v.vm_id)
+            .ok_or_else(|| "VM is not active".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm_id)
+            .ok_or_else(|| "VM handle missing".to_owned())?;
+        handle
+            .reset(hard)
+            .map_err(|e| format!("Reset failed: {e}"))?;
+
+        let hold_of = boot_mode == BootMode::OpenFirmware;
+        if let Some(vm) = self.live.get_mut(slug) {
+            vm.boot_chord_release_after_frames =
+                hold_of.then_some(vm.telemetry.presented_frames.saturating_add(2));
+        }
+        if hold_of {
+            for key in OF_BOOT_CHORD {
+                let _ = handle.send_input(HostInputEvent::Key { key, pressed: true });
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists NVRAM/PRAM and latest preview PNG, then shuts down and destroys the VM worker.
+    pub fn power_off(&mut self, slug: &str, lib: &VmLibrary) -> Result<(), String> {
+        self.persist_vm_state(slug, lib);
+        if let Some(vm) = self.live.remove(slug) {
+            self.vmm
+                .destroy_vm(vm.vm_id)
+                .map_err(|e| format!("Failed to destroy VM: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn send_input(&mut self, slug: &str, event: HostInputEvent) {
+        if let Some(vm) = self.live.get_mut(slug)
+            && let Some(handle) = self.vmm.vm(vm.vm_id)
+        {
+            let _ = handle.send_input(event);
+            vm.adb_activity_until = Some(Instant::now() + LED_PULSE_DURATION);
+        }
+    }
+
+    pub fn tap_chord(&mut self, slug: &str, keys: &[HostKey]) {
+        for &key in keys {
+            self.send_input(slug, HostInputEvent::Key { key, pressed: true });
+        }
+        for &key in keys.iter().rev() {
+            self.send_input(
+                slug,
+                HostInputEvent::Key {
+                    key,
+                    pressed: false,
+                },
+            );
+        }
+    }
+
+    /// Captures an `RPS1` snapshot from a running or paused VM and persists it into `lib`.
+    pub fn save_snapshot(
+        &mut self,
+        slug: &str,
+        lib: &VmLibrary,
+        name: String,
+        notes: String,
+        parent_id: Option<String>,
+    ) -> Result<SnapshotEntry, String> {
+        let vm = self
+            .live
+            .get(slug)
+            .ok_or_else(|| "Start the VM before taking a snapshot.".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle missing".to_owned())?;
+        let blob = handle
+            .save_snapshot()
+            .map_err(|e| format!("Save snapshot failed: {e}"))?;
+
+        let preview_owned = vm
+            .viewport
+            .as_ref()
+            .and_then(|vp| vp.with_latest_frame(|fb, _| (fb.width, fb.height, fb.pixels.clone())));
+        let preview_ref = preview_owned
+            .as_ref()
+            .map(|(w, h, px)| (*w, *h, px.as_slice()));
+
+        lib.save_snapshot(slug, name, notes, parent_id, &blob.bytes, preview_ref)
+    }
+
+    /// Restores a persisted `RPS1` snapshot onto `profile` (instantiating a stopped VM if needed).
+    pub fn restore_snapshot(
+        &mut self,
+        profile: &VmProfile,
+        lib: &VmLibrary,
+        snap_id: &str,
+    ) -> Result<(), String> {
+        let bytes = lib.load_snapshot_bytes(&profile.slug, snap_id)?;
+        let blob =
+            SnapshotBlob::from_bytes(bytes).map_err(|e| format!("Invalid snapshot file: {e}"))?;
+
+        if !self.live.contains_key(&profile.slug) {
+            self.instantiate_vm(profile, lib, false, BootMode::Normal)?;
+        }
+        let vm = self
+            .live
+            .get(&profile.slug)
+            .ok_or_else(|| "VM failed to initialize".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle missing".to_owned())?;
+
+        if vm.telemetry.state == VmState::Running {
+            handle
+                .pause()
+                .map_err(|e| format!("Failed to pause VM before restore: {e}"))?;
+        }
+        handle
+            .restore_snapshot(blob)
+            .map_err(|e| format!("Restore snapshot failed: {e}"))?;
+        if let Some(vm) = self.live.get_mut(&profile.slug) {
+            vm.telemetry.state = VmState::Paused;
+            vm.boot_chord_release_after_frames = None;
+        }
+        Ok(())
+    }
+
+    /// Starts or stops the per-VM TCP GDB RSP listener.
+    pub fn toggle_gdb(&mut self, slug: &str, port: u16) -> Result<bool, String> {
+        let vm = self
+            .live
+            .get_mut(slug)
+            .ok_or_else(|| "Start the VM before enabling GDB server.".to_owned())?;
+        if vm.gdb.is_some() {
+            vm.gdb = None;
+            return Ok(false);
+        }
+        let server = UiGdbServer::bind(port)?;
+        vm.gdb = Some(server);
+        Ok(true)
+    }
+
+    pub fn apply_trace_filter(&mut self, slug: &str, filter: TraceFilter) {
+        if let Some(vm) = self.live.get_mut(slug) {
+            vm.trace_filter = filter;
+            if let Some(handle) = self.vmm.vm(vm.vm_id) {
+                let _ = handle.set_trace_filter(filter);
+            }
+        }
+    }
+
+    pub fn refresh_trace(&mut self, slug: &str) -> Result<(), String> {
+        let vm = self
+            .live
+            .get_mut(slug)
+            .ok_or_else(|| "VM is not active".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle missing".to_owned())?;
+        vm.trace_text = handle
+            .dump_trace()
+            .map_err(|e| format!("Trace dump failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Drains asynchronous [`VmmEvent`]s, serial logs, activity LEDs, and GDB sockets across all VMs.
+    pub fn poll_all(&mut self, lib: &VmLibrary) -> PollSummary {
+        let mut summary = PollSummary::default();
+        let now = Instant::now();
+        let slugs: Vec<String> = self.live.keys().cloned().collect();
+        let mut to_persist = Vec::new();
+
+        for slug in slugs {
+            let mut release_chord_vm_id = None;
+            let Some(vm) = self.live.get_mut(&slug) else {
+                continue;
+            };
+
+            if vm.refresh_serial_cache() {
+                summary.changed = true;
+            }
+            if vm
+                .serial_console
+                .as_ref()
+                .is_some_and(SerialConsoleHandle::take_activity)
+            {
+                vm.serial_activity_until = Some(now + LED_PULSE_DURATION);
+                summary.changed = true;
+            }
+
+            while let Ok(ev) = vm.events.try_recv() {
+                summary.changed = true;
+                match ev {
+                    VmmEvent::StateChanged { to, .. } => {
+                        vm.telemetry.state = to;
+                        if to != VmState::Running {
+                            vm.telemetry.guest_fps_x10 = 0;
+                            vm.telemetry.speed_percent = 0;
+                            vm.telemetry.mips_x10 = 0;
+                        }
+                    }
+                    VmmEvent::Telemetry { telemetry, .. } => {
+                        vm.telemetry = telemetry;
+                        if let Some(target) = vm.boot_chord_release_after_frames
+                            && vm.telemetry.presented_frames >= target
+                        {
+                            vm.boot_chord_release_after_frames = None;
+                            release_chord_vm_id = Some(vm.vm_id);
+                        }
+                    }
+                    VmmEvent::PowerOff { .. } => {
+                        vm.telemetry.state = VmState::Stopped;
+                        summary.status_message = Some(format!("'{slug}' powered off."));
+                        to_persist.push(slug.clone());
+                    }
+                    VmmEvent::BreakpointHit { cpu, pc, .. } => {
+                        summary.status_message =
+                            Some(format!("Breakpoint hit on cpu{} at {pc}", cpu.0));
+                    }
+                    VmmEvent::Faulted {
+                        reason, trace_dump, ..
+                    } => {
+                        vm.telemetry.state = VmState::Faulted;
+                        vm.trace_text = trace_dump;
+                        summary.faulted_slug = Some(slug.clone());
+                        summary.status_message = Some(format!("VM Faulted: {reason}"));
+                        to_persist.push(slug.clone());
+                    }
+                    VmmEvent::GdbOutput { bytes, .. } => {
+                        if let Some(gdb) = &mut vm.gdb {
+                            gdb.send_async(&bytes);
+                        }
+                    }
+                }
+            }
+
+            if let Some(gdb) = &mut vm.gdb
+                && let Some(handle) = self.vmm.vm(vm.vm_id)
+                && gdb.poll(handle)
+            {
+                summary.changed = true;
+            }
+
+            if let Some(vm_id) = release_chord_vm_id
+                && let Some(handle) = self.vmm.vm(vm_id)
+            {
+                for key in OF_BOOT_CHORD {
+                    let _ = handle.send_input(HostInputEvent::Key {
+                        key,
+                        pressed: false,
+                    });
+                }
+            }
+        }
+
+        for slug in to_persist {
+            self.persist_vm_state(&slug, lib);
+        }
+
+        summary
+    }
+
+    /// Persists NVRAM/PRAM and previews and cleanly shuts down every live VM before exit.
+    pub fn shutdown_all(&mut self, lib: &VmLibrary) {
+        let slugs: Vec<String> = self.live.keys().cloned().collect();
+        for slug in slugs {
+            self.persist_vm_state(&slug, lib);
+            if let Some(vm) = self.live.remove(&slug) {
+                let _ = self.vmm.destroy_vm(vm.vm_id);
+            }
+        }
+    }
+
+    fn persist_vm_state(&mut self, slug: &str, lib: &VmLibrary) {
+        let Some(vm) = self.live.get_mut(slug) else {
+            return;
+        };
+        if vm.persisted {
+            return;
+        }
+        if let Some(handle) = self.vmm.vm(vm.vm_id) {
+            if let Ok(Some(bytes)) = handle.export_nvram() {
+                let _ = write_atomic(&lib.nvram_path(slug), &bytes);
+            }
+            if let Ok(Some(bytes)) = handle.export_pram() {
+                let _ = write_atomic(&lib.pram_path(slug), &bytes);
+            }
+        }
+        if let Some(ref vp) = vm.viewport {
+            vp.with_latest_frame(|fb, _| {
+                let _ = lib.save_preview_png(slug, fb.width, fb.height, &fb.pixels);
+            });
+        }
+        vm.persisted = true;
+    }
+}
+
+fn read_optional_bytes(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "Failed to read {label} '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlagWake(Arc<AtomicBool>);
+
+    impl WakeSink for FlagWake {
+        fn wake(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn in_memory_serial_bridges_tx_rx_and_fires_wake_sink() {
+        let woke = Arc::new(AtomicBool::new(false));
+        let (handle, mut backend) = SerialConsoleHandle::new(Arc::new(FlagWake(Arc::clone(&woke))));
+
+        let rx_flag = Arc::new(AtomicBool::new(false));
+        backend.set_rx_notify(Arc::clone(&rx_flag));
+
+        for &b in b"0 > \r\n" {
+            backend.write_tx(b);
+        }
+        assert!(woke.load(Ordering::Acquire));
+        assert_eq!(handle.output_text(), "0 > \n");
+
+        handle.send_bytes(b"printenv\r");
+        assert!(rx_flag.load(Ordering::Acquire));
+        assert!(backend.has_rx());
+        let mut got = Vec::new();
+        while let Some(b) = backend.read_rx() {
+            got.push(b);
+        }
+        assert_eq!(got, b"printenv\r");
+    }
+}

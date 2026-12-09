@@ -1,0 +1,1064 @@
+//! Persistent VM library store (`library.toml`, grouped `machine.toml`, NVRAM/PRAM, and snapshots).
+//!
+//! All metadata files are written atomically via temporary sibling files and `rename` so an abrupt
+//! process exit never leaves half-written configuration or manifest files behind.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufWriter};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustyppc_machine::catalog::device::ParamValue;
+use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
+use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
+use serde::{Deserialize, Serialize};
+
+const LIBRARY_SCHEMA_VERSION: u32 = 1;
+const PROFILE_SCHEMA_VERSION: u32 = 1;
+const SNAPSHOT_INDEX_SCHEMA_VERSION: u32 = 1;
+
+/// UI color theme preference persisted in `library.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "Follow System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+/// Guest display viewport scaling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaleMode {
+    #[default]
+    Fit,
+    Actual,
+    Double,
+    Stretch,
+}
+
+impl ScaleMode {
+    pub const ALL: [Self; 4] = [Self::Fit, Self::Actual, Self::Double, Self::Stretch];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit to Window",
+            Self::Actual => "Actual Size (1x)",
+            Self::Double => "Double Size (2x)",
+            Self::Stretch => "Stretch",
+        }
+    }
+}
+
+/// Texture sampling filter for guest display blitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterMode {
+    #[default]
+    Linear,
+    Nearest,
+}
+
+impl FilterMode {
+    pub const ALL: [Self; 2] = [Self::Linear, Self::Nearest];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Smooth (Linear)",
+            Self::Nearest => "Sharp (Nearest)",
+        }
+    }
+}
+
+/// Host backend attached to a guest serial port (`Z85C30 SCC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SerialBackendKind {
+    None,
+    #[default]
+    Console,
+    Tcp,
+    File,
+}
+
+impl SerialBackendKind {
+    pub const ALL: [Self; 4] = [Self::None, Self::Console, Self::Tcp, Self::File];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Disconnected",
+            Self::Console => "Built-in Console Window",
+            Self::Tcp => "TCP Server (Localhost)",
+            Self::File => "Log to File",
+        }
+    }
+}
+
+/// Saved window geometry persisted in `library.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+/// Global desktop preferences persisted at `<library_root>/library.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryPrefs {
+    pub schema_version: u32,
+    pub theme: ThemeMode,
+    pub last_selected_vm: Option<String>,
+    pub recent_rom_dir: Option<String>,
+    pub main_window: Option<WindowGeometry>,
+}
+
+impl Default for LibraryPrefs {
+    fn default() -> Self {
+        Self {
+            schema_version: LIBRARY_SCHEMA_VERSION,
+            theme: ThemeMode::System,
+            last_selected_vm: None,
+            recent_rom_dir: None,
+            main_window: None,
+        }
+    }
+}
+
+/// `[vm]` identity section of `machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VmIdentitySection {
+    pub name: String,
+    pub notes: String,
+    pub created_at_unix: u64,
+}
+
+impl Default for VmIdentitySection {
+    fn default() -> Self {
+        Self {
+            name: "Untitled Mac".to_owned(),
+            notes: String::new(),
+            created_at_unix: now_unix_secs(),
+        }
+    }
+}
+
+/// TOML-serializable parameter value matching [`ParamValue`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredParamValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl StoredParamValue {
+    pub fn to_param_value(&self) -> ParamValue {
+        match self {
+            Self::Bool(v) => ParamValue::Bool(*v),
+            Self::Int(v) => ParamValue::Int(*v),
+            Self::Text(v) => ParamValue::String(v.clone()),
+        }
+    }
+}
+
+/// TOML-serializable expansion slot attachment matching [`SlotAttachment`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSlotAttachment {
+    pub slot_id: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, StoredParamValue>,
+}
+
+impl StoredSlotAttachment {
+    pub fn to_slot_attachment(&self) -> SlotAttachment {
+        let mut att = SlotAttachment::new(self.slot_id.clone(), self.device_id.clone());
+        for (k, v) in &self.params {
+            att.params.insert(k.clone(), v.to_param_value());
+        }
+        att
+    }
+}
+
+/// `[hardware]` section of `machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareSection {
+    pub machine_id: String,
+    pub cpu_model: String,
+    pub cpu_count: u16,
+    pub dimm_mib: Vec<u32>,
+    pub slots: Vec<StoredSlotAttachment>,
+}
+
+impl Default for HardwareSection {
+    fn default() -> Self {
+        Self {
+            machine_id: String::new(),
+            cpu_model: String::new(),
+            cpu_count: 1,
+            dimm_mib: vec![128],
+            slots: Vec::new(),
+        }
+    }
+}
+
+impl HardwareSection {
+    pub fn total_ram_mib(&self) -> u32 {
+        self.dimm_mib
+            .iter()
+            .copied()
+            .fold(0u32, u32::saturating_add)
+    }
+}
+
+/// `[firmware]` section of `machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirmwareSection {
+    pub rom_path: String,
+}
+
+/// `[display]` section of `machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplaySection {
+    pub scale_mode: ScaleMode,
+    pub filter_mode: FilterMode,
+}
+
+/// Per-port serial host binding under `[devices.serial_a]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialPortConfig {
+    pub backend: SerialBackendKind,
+    pub tcp_port: u16,
+    pub log_path: String,
+}
+
+impl Default for SerialPortConfig {
+    fn default() -> Self {
+        Self {
+            backend: SerialBackendKind::Console,
+            tcp_port: 4520,
+            log_path: String::new(),
+        }
+    }
+}
+
+/// `[devices]` section of `machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicesSection {
+    pub serial_a: SerialPortConfig,
+}
+
+/// `[debug]` section of `machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugSection {
+    pub fast_idle: bool,
+    pub gdb_port: u16,
+}
+
+impl Default for DebugSection {
+    fn default() -> Self {
+        Self {
+            fast_idle: false,
+            gdb_port: 1234,
+        }
+    }
+}
+
+/// Complete grouped per-VM profile persisted at `<library_root>/vms/<slug>/machine.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VmProfile {
+    pub schema_version: u32,
+    /// Directory slug populated from the folder name on disk (never serialized into TOML).
+    #[serde(skip)]
+    pub slug: String,
+    pub vm: VmIdentitySection,
+    pub hardware: HardwareSection,
+    pub firmware: FirmwareSection,
+    pub display: DisplaySection,
+    pub devices: DevicesSection,
+    pub debug: DebugSection,
+}
+
+impl Default for VmProfile {
+    fn default() -> Self {
+        Self {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            slug: String::new(),
+            vm: VmIdentitySection::default(),
+            hardware: HardwareSection::default(),
+            firmware: FirmwareSection::default(),
+            display: DisplaySection::default(),
+            devices: DevicesSection::default(),
+            debug: DebugSection::default(),
+        }
+    }
+}
+
+impl VmProfile {
+    /// Builds a [`MachineSpec`] suitable for `rustyppc-machine` static validation and VM assembly.
+    pub fn to_machine_spec(&self, rom_size_bytes: Option<usize>) -> MachineSpec {
+        MachineSpec {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            machine_id: self.hardware.machine_id.clone(),
+            cpu_model: self.hardware.cpu_model.clone(),
+            cpu_count: self.hardware.cpu_count,
+            dimm_mib: self.hardware.dimm_mib.clone(),
+            rom_size_bytes,
+            slots: self
+                .hardware
+                .slots
+                .iter()
+                .map(StoredSlotAttachment::to_slot_attachment)
+                .collect(),
+        }
+    }
+
+    /// Resolves `firmware.rom_path` relative to `vm_dir` when it is a relative path.
+    pub fn resolved_rom_path(&self, vm_dir: &Path) -> Option<PathBuf> {
+        let trimmed = self.firmware.rom_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_relative() {
+            Some(vm_dir.join(path))
+        } else {
+            Some(path)
+        }
+    }
+}
+
+/// Metadata for one persisted `RPS1` snapshot stored inside `vms/<slug>/snapshots/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub notes: String,
+    pub created_at_unix: u64,
+    pub size_bytes: u64,
+    pub resolution: Option<(u32, u32)>,
+}
+
+/// Manifest stored at `vms/<slug>/snapshots/index.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotIndex {
+    pub schema_version: u32,
+    pub snapshots: Vec<SnapshotEntry>,
+}
+
+impl Default for SnapshotIndex {
+    fn default() -> Self {
+        Self {
+            schema_version: SNAPSHOT_INDEX_SCHEMA_VERSION,
+            snapshots: Vec::new(),
+        }
+    }
+}
+
+/// Validation result for a firmware ROM path against a [`MachineDescriptor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RomCheck {
+    Valid { size_bytes: usize },
+    OptionalEmpty,
+    MissingRequired,
+    Error(String),
+}
+
+/// Checks whether `rom_path` exists and satisfies `desc.rom` constraints.
+pub fn validate_rom_path(rom_path: Option<&Path>, desc: &MachineDescriptor) -> RomCheck {
+    let Some(path) = rom_path else {
+        return if desc.rom.required {
+            RomCheck::MissingRequired
+        } else {
+            RomCheck::OptionalEmpty
+        };
+    };
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => return RomCheck::Error(format!("Cannot access ROM file: {err}")),
+    };
+    if !meta.is_file() {
+        return RomCheck::Error("Selected ROM path is not a regular file.".to_owned());
+    }
+    let size = meta.len() as usize;
+    if !desc.rom.allowed_sizes.is_empty() && !desc.rom.allowed_sizes.contains(&size) {
+        let expected: Vec<String> = desc
+            .rom
+            .allowed_sizes
+            .iter()
+            .map(|&s| format_bytes(s as u64))
+            .collect();
+        return RomCheck::Error(format!(
+            "ROM size {} does not match expected size ({}).",
+            format_bytes(size as u64),
+            expected.join(" / ")
+        ));
+    }
+    RomCheck::Valid { size_bytes: size }
+}
+
+/// On-disk VM library managing `library.toml`, per-VM bundles, NVRAM/PRAM, previews, and snapshots.
+pub struct VmLibrary {
+    root: PathBuf,
+    prefs: LibraryPrefs,
+    vms: Vec<VmProfile>,
+}
+
+impl VmLibrary {
+    /// Resolves the platform-standard application data directory for `RustyPPC`.
+    pub fn default_root() -> PathBuf {
+        if let Some(custom) = std::env::var_os("RUSTYPPC_LIBRARY_DIR")
+            && !custom.is_empty()
+        {
+            return PathBuf::from(custom);
+        }
+        if let Some(dirs) = directories::BaseDirs::new() {
+            dirs.data_local_dir().join("rustyppc")
+        } else {
+            PathBuf::from(".rustyppc")
+        }
+    }
+
+    /// Opens (or initializes) a VM library rooted at `root`.
+    pub fn open(root: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(root.join("vms"))
+            .map_err(|e| format!("failed to initialize VM library '{}': {e}", root.display()))?;
+
+        let prefs_path = root.join("library.toml");
+        let prefs = match fs::read_to_string(&prefs_path) {
+            Ok(raw) => toml::from_str::<LibraryPrefs>(raw.trim_start_matches('\u{feff}'))
+                .unwrap_or_default(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => LibraryPrefs::default(),
+            Err(err) => return Err(format!("failed to read '{}': {err}", prefs_path.display())),
+        };
+
+        let mut lib = Self {
+            root,
+            prefs,
+            vms: Vec::new(),
+        };
+        lib.reload_vms()?;
+        Ok(lib)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn prefs(&self) -> &LibraryPrefs {
+        &self.prefs
+    }
+
+    pub fn prefs_mut(&mut self) -> &mut LibraryPrefs {
+        &mut self.prefs
+    }
+
+    pub fn save_prefs(&self) -> Result<(), String> {
+        let raw = toml::to_string_pretty(&self.prefs)
+            .map_err(|e| format!("failed to serialize library.toml: {e}"))?;
+        write_atomic(&self.root.join("library.toml"), raw.as_bytes())
+    }
+
+    pub fn vms(&self) -> &[VmProfile] {
+        &self.vms
+    }
+
+    pub fn get(&self, slug: &str) -> Option<&VmProfile> {
+        self.vms.iter().find(|vm| vm.slug == slug)
+    }
+
+    pub fn vm_dir(&self, slug: &str) -> PathBuf {
+        self.root.join("vms").join(slug)
+    }
+
+    pub fn nvram_path(&self, slug: &str) -> PathBuf {
+        self.vm_dir(slug).join("nvram.bin")
+    }
+
+    pub fn pram_path(&self, slug: &str) -> PathBuf {
+        self.vm_dir(slug).join("pram.bin")
+    }
+
+    pub fn preview_path(&self, slug: &str) -> PathBuf {
+        self.vm_dir(slug).join("preview.png")
+    }
+
+    pub fn snapshots_dir(&self, slug: &str) -> PathBuf {
+        self.vm_dir(slug).join("snapshots")
+    }
+
+    pub fn snapshot_blob_path(&self, slug: &str, snap_id: &str) -> PathBuf {
+        self.snapshots_dir(slug).join(format!("{snap_id}.rps"))
+    }
+
+    pub fn snapshot_preview_path(&self, slug: &str, snap_id: &str) -> PathBuf {
+        self.snapshots_dir(slug).join(format!("{snap_id}.png"))
+    }
+
+    /// Re-scans `vms/*/machine.toml` from disk in deterministic creation order.
+    pub fn reload_vms(&mut self) -> Result<(), String> {
+        let mut loaded = Vec::new();
+        let vms_root = self.root.join("vms");
+        let entries = fs::read_dir(&vms_root)
+            .map_err(|e| format!("failed to read '{}': {e}", vms_root.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let toml_path = path.join("machine.toml");
+            let Ok(raw) = fs::read_to_string(&toml_path) else {
+                continue;
+            };
+            if let Ok(mut profile) = toml::from_str::<VmProfile>(raw.trim_start_matches('\u{feff}'))
+                && let Some(dir_name) = path.file_name().and_then(|s| s.to_str())
+            {
+                profile.slug = dir_name.to_owned();
+                loaded.push(profile);
+            }
+        }
+        loaded.sort_by(|a, b| {
+            a.vm.created_at_unix
+                .cmp(&b.vm.created_at_unix)
+                .then_with(|| a.vm.name.to_lowercase().cmp(&b.vm.name.to_lowercase()))
+        });
+        self.vms = loaded;
+        Ok(())
+    }
+
+    /// Creates a new VM directory with a unique slug referencing the configured external ROM path.
+    pub fn create_vm(&mut self, mut profile: VmProfile) -> Result<String, String> {
+        let base_slug = slugify(&profile.vm.name);
+        let slug = self.allocate_unique_slug(&base_slug);
+        profile.schema_version = PROFILE_SCHEMA_VERSION;
+        profile.slug = slug.clone();
+        if profile.vm.created_at_unix == 0 {
+            profile.vm.created_at_unix = now_unix_secs();
+        }
+
+        let dir = self.vm_dir(&slug);
+        fs::create_dir_all(dir.join("snapshots"))
+            .map_err(|e| format!("failed to create VM directory '{}': {e}", dir.display()))?;
+
+        write_profile_file(&dir.join("machine.toml"), &profile)?;
+        self.vms.push(profile);
+        Ok(slug)
+    }
+
+    /// Persists an updated [`VmProfile`] atomically to `machine.toml`.
+    pub fn save_profile(&mut self, profile: &VmProfile) -> Result<(), String> {
+        let dir = self.vm_dir(&profile.slug);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create VM directory '{}': {e}", dir.display()))?;
+        write_profile_file(&dir.join("machine.toml"), profile)?;
+        if let Some(slot) = self.vms.iter_mut().find(|v| v.slug == profile.slug) {
+            *slot = profile.clone();
+        }
+        Ok(())
+    }
+
+    /// Clones a VM profile and its managed NVRAM/PRAM/local ROM files into a new unique VM bundle.
+    pub fn clone_vm(&mut self, source_slug: &str, new_name: String) -> Result<String, String> {
+        let src = self
+            .get(source_slug)
+            .ok_or_else(|| format!("VM '{source_slug}' not found"))?
+            .clone();
+        let src_dir = self.vm_dir(source_slug);
+        let rom_was_local = !src.firmware.rom_path.trim().is_empty()
+            && Path::new(src.firmware.rom_path.trim()).is_relative();
+
+        let mut cloned = src;
+        cloned.vm.name = new_name;
+        cloned.vm.created_at_unix = now_unix_secs();
+        let new_slug = self.create_vm(cloned)?;
+        let dst_dir = self.vm_dir(&new_slug);
+
+        for file in ["nvram.bin", "pram.bin", "preview.png"] {
+            let from = src_dir.join(file);
+            if from.is_file() {
+                let _ = fs::copy(from, dst_dir.join(file));
+            }
+        }
+        if rom_was_local
+            && let Some(profile) = self.get(&new_slug)
+            && let Some(src_rom) = profile.resolved_rom_path(&src_dir)
+            && src_rom.is_file()
+            && let Some(dst_rom) = profile.resolved_rom_path(&dst_dir)
+        {
+            let _ = fs::copy(src_rom, dst_rom);
+        }
+        Ok(new_slug)
+    }
+
+    /// Permanently removes a VM's managed directory (`vms/<slug>/`); never touches external ROM files.
+    pub fn delete_vm(&mut self, slug: &str) -> Result<(), String> {
+        let dir = self.vm_dir(slug);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("failed to delete '{}': {e}", dir.display()))?;
+        }
+        self.vms.retain(|v| v.slug != slug);
+        if self.prefs.last_selected_vm.as_deref() == Some(slug) {
+            self.prefs.last_selected_vm = self.vms.first().map(|v| v.slug.clone());
+            let _ = self.save_prefs();
+        }
+        Ok(())
+    }
+
+    /// Lists persisted snapshots for `slug` ordered newest-first.
+    pub fn list_snapshots(&self, slug: &str) -> Vec<SnapshotEntry> {
+        let mut entries = self.load_snapshot_index(slug).snapshots;
+        entries.sort_by_key(|a| std::cmp::Reverse(a.created_at_unix));
+        entries
+    }
+
+    /// Saves a new `RPS1` snapshot blob, optional RGBA preview PNG, and updates `index.toml`.
+    pub fn save_snapshot(
+        &self,
+        slug: &str,
+        name: String,
+        notes: String,
+        parent_id: Option<String>,
+        rps_bytes: &[u8],
+        preview: Option<(u32, u32, &[u8])>,
+    ) -> Result<SnapshotEntry, String> {
+        let snap_dir = self.snapshots_dir(slug);
+        fs::create_dir_all(&snap_dir)
+            .map_err(|e| format!("failed to create '{}': {e}", snap_dir.display()))?;
+
+        let created = now_unix_secs();
+        let mut index = self.load_snapshot_index(slug);
+        let mut seq = 1u32;
+        let id = loop {
+            let candidate = format!("snap-{created}-{seq:02}");
+            if !index.snapshots.iter().any(|s| s.id == candidate)
+                && !self.snapshot_blob_path(slug, &candidate).exists()
+            {
+                break candidate;
+            }
+            seq = seq.saturating_add(1);
+        };
+
+        write_atomic(&self.snapshot_blob_path(slug, &id), rps_bytes)?;
+
+        let resolution = if let Some((w, h, rgba)) = preview
+            && w > 0
+            && h > 0
+        {
+            let _ = encode_rgba_png(&self.snapshot_preview_path(slug, &id), w, h, rgba);
+            let _ = encode_rgba_png(&self.preview_path(slug), w, h, rgba);
+            Some((w, h))
+        } else {
+            None
+        };
+
+        let entry = SnapshotEntry {
+            id,
+            parent_id,
+            name,
+            notes,
+            created_at_unix: created,
+            size_bytes: rps_bytes.len() as u64,
+            resolution,
+        };
+        index.snapshots.push(entry.clone());
+        self.write_snapshot_index(slug, &index)?;
+        Ok(entry)
+    }
+
+    pub fn load_snapshot_bytes(&self, slug: &str, snap_id: &str) -> Result<Vec<u8>, String> {
+        let path = self.snapshot_blob_path(slug, snap_id);
+        fs::read(&path).map_err(|e| format!("failed to read snapshot '{}': {e}", path.display()))
+    }
+
+    pub fn delete_snapshot(&self, slug: &str, snap_id: &str) -> Result<(), String> {
+        let mut index = self.load_snapshot_index(slug);
+        index.snapshots.retain(|s| s.id != snap_id);
+        self.write_snapshot_index(slug, &index)?;
+        let _ = fs::remove_file(self.snapshot_blob_path(slug, snap_id));
+        let _ = fs::remove_file(self.snapshot_preview_path(slug, snap_id));
+        Ok(())
+    }
+
+    pub fn save_preview_png(
+        &self,
+        slug: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        encode_rgba_png(&self.preview_path(slug), width, height, rgba)
+    }
+
+    fn load_snapshot_index(&self, slug: &str) -> SnapshotIndex {
+        let path = self.snapshots_dir(slug).join("index.toml");
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| {
+                toml::from_str::<SnapshotIndex>(raw.trim_start_matches('\u{feff}')).ok()
+            })
+            .unwrap_or_default()
+    }
+
+    fn write_snapshot_index(&self, slug: &str, index: &SnapshotIndex) -> Result<(), String> {
+        let path = self.snapshots_dir(slug).join("index.toml");
+        let raw = toml::to_string_pretty(index)
+            .map_err(|e| format!("failed to serialize snapshot index: {e}"))?;
+        write_atomic(&path, raw.as_bytes())
+    }
+
+    fn allocate_unique_slug(&self, base: &str) -> String {
+        let clean = if base.is_empty() { "powermac" } else { base };
+        if !self.slug_exists(clean) {
+            return clean.to_owned();
+        }
+        for idx in 2u32..10_000 {
+            let candidate = format!("{clean}-{idx}");
+            if !self.slug_exists(&candidate) {
+                return candidate;
+            }
+        }
+        format!("{clean}-{}", now_unix_secs())
+    }
+
+    fn slug_exists(&self, slug: &str) -> bool {
+        self.vms.iter().any(|v| v.slug == slug) || self.vm_dir(slug).exists()
+    }
+}
+
+/// Writes `bytes` to a sibling `.tmp` file and atomically renames it over `path`.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rustyppc"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes).map_err(|e| {
+        format!(
+            "failed to write temporary file '{}': {e}",
+            tmp_path.display()
+        )
+    })?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to replace '{}': {e}", path.display())
+    })
+}
+
+fn write_profile_file(path: &Path, profile: &VmProfile) -> Result<(), String> {
+    let raw = toml::to_string_pretty(profile)
+        .map_err(|e| format!("failed to serialize machine.toml: {e}"))?;
+    write_atomic(path, raw.as_bytes())
+}
+
+/// Converts an arbitrary display name into a filesystem-safe lowercase slug.
+pub fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() > 48 {
+        out.truncate(48);
+        while out.ends_with('-') {
+            out.pop();
+        }
+    }
+    if out.is_empty() {
+        "powermac".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Encodes an `RGBA8888` pixel buffer into a standard PNG file.
+pub fn encode_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if rgba.len() < expected {
+        return Err(format!(
+            "RGBA buffer too small: got {} bytes, expected {expected}",
+            rgba.len()
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    let file =
+        File::create(path).map_err(|e| format!("failed to create '{}': {e}", path.display()))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("PNG header error: {e}"))?;
+    writer
+        .write_image_data(&rgba[..expected])
+        .map_err(|e| format!("PNG encode error: {e}"))
+}
+
+/// Decodes a PNG file into `(width, height, rgba_bytes)`.
+pub fn decode_rgba_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let mut decoder = png::Decoder::new(io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG decode error: {e}"))?;
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG frame buffer size overflow".to_owned())?;
+    let mut buf = vec![0u8; buf_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("PNG frame decode error: {e}"))?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &[r, g, b] in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &[g, a] in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => return Err(format!("unsupported PNG color type: {other:?}")),
+    };
+    Ok((info.width, info.height, rgba))
+}
+
+/// Returns current UNIX epoch seconds.
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Formats a byte count cleanly (`B`, `KiB`, `MiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{:.2} MiB", (bytes as f64) / (1024.0 * 1024.0))
+    }
+}
+
+/// Formats a UNIX timestamp as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn format_utc_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Packs `total_mib` across `topology.dimm_slots` using only sizes in `topology.allowed_dimm_mib`.
+pub fn split_dimms_for_ram(total_mib: u32, topology: &MemoryTopology) -> Result<Vec<u32>, String> {
+    if total_mib < topology.min_total_mib || total_mib > topology.max_total_mib {
+        return Err(format!(
+            "RAM {total_mib} MiB outside board range {}..={} MiB",
+            topology.min_total_mib, topology.max_total_mib
+        ));
+    }
+
+    let mut sizes: Vec<u32> = topology.allowed_dimm_mib.to_vec();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes.dedup();
+
+    let mut chosen = Vec::with_capacity(topology.dimm_slots);
+    if pack_slots(total_mib, topology.dimm_slots, &sizes, 0, &mut chosen) {
+        return Ok(chosen);
+    }
+
+    Err(format!(
+        "cannot represent {total_mib} MiB across {} DIMM slot(s)",
+        topology.dimm_slots
+    ))
+}
+
+fn pack_slots(
+    remaining: u32,
+    slots_left: usize,
+    sizes_desc: &[u32],
+    start_idx: usize,
+    chosen: &mut Vec<u32>,
+) -> bool {
+    if slots_left == 0 {
+        return remaining == 0;
+    }
+    for (idx, &size) in sizes_desc.iter().enumerate().skip(start_idx) {
+        if size > remaining {
+            continue;
+        }
+        chosen.push(size);
+        if pack_slots(remaining - size, slots_left - 1, sizes_desc, idx, chosen) {
+            return true;
+        }
+        chosen.pop();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyppc-core-store-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn grouped_machine_toml_persists_clones_snapshots_and_deletes_without_touching_external_rom() {
+        let root = unique_temp_dir("roundtrip");
+        let ext_rom = root.join("external_rom.bin");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&ext_rom, [0xAAu8; 16]).unwrap();
+
+        let mut lib = VmLibrary::open(root.join("lib")).expect("open fresh library");
+        assert!(lib.vms().is_empty());
+
+        let mut profile = VmProfile::default();
+        profile.vm.name = "Beige G3 Workbench".to_owned();
+        profile.hardware.machine_id = "apple.gossamer-rev-bc".to_owned();
+        profile.hardware.cpu_model = "mpc750".to_owned();
+        profile.hardware.dimm_mib = vec![128, 0, 0];
+        profile.firmware.rom_path = ext_rom.display().to_string();
+        profile.debug.fast_idle = true;
+
+        let slug = lib.create_vm(profile).expect("create VM");
+        assert_eq!(slug, "beige-g3-workbench");
+
+        let toml_text = fs::read_to_string(lib.vm_dir(&slug).join("machine.toml")).unwrap();
+        assert!(toml_text.contains("[vm]"));
+        assert!(toml_text.contains("[hardware]"));
+        assert!(toml_text.contains("[firmware]"));
+        assert!(toml_text.contains("[display]"));
+        assert!(toml_text.contains("[devices.serial_a]"));
+        assert!(toml_text.contains("[debug]"));
+        assert!(!toml_text.contains("[boot]"));
+
+        // Save snapshot + PNG preview roundtrip.
+        let rgba = vec![0x10, 0x20, 0x30, 0xFF, 0xFF, 0x80, 0x00, 0xFF];
+        let snap = lib
+            .save_snapshot(
+                &slug,
+                "Clean OF".to_owned(),
+                "At 0 >".to_owned(),
+                None,
+                b"RPS1-blob",
+                Some((2, 1, &rgba)),
+            )
+            .expect("save snapshot");
+        let (w, h, px) = decode_rgba_png(&lib.snapshot_preview_path(&slug, &snap.id)).unwrap();
+        assert_eq!((w, h, px), (2, 1, rgba));
+
+        // Clone allocates a unique slug and keeps the external ROM reference intact.
+        let cloned = lib
+            .clone_vm(&slug, "Beige G3 Workbench".to_owned())
+            .expect("clone VM");
+        assert_eq!(cloned, "beige-g3-workbench-2");
+        assert_eq!(
+            lib.get(&cloned).unwrap().firmware.rom_path,
+            ext_rom.display().to_string()
+        );
+
+        // Deleting external-ROM VM removes its bundle but leaves external ROM intact.
+        lib.delete_vm(&slug).unwrap();
+        assert!(!lib.vm_dir(&slug).exists());
+        assert!(ext_rom.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utc_timestamp_formatting_matches_reference_dates() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_utc_timestamp(1_700_000_000),
+            "2023-11-14 22:13:20 UTC"
+        );
+    }
+}

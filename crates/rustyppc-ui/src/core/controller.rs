@@ -1,0 +1,1955 @@
+//! Root MVC controller (`AppController`) implementing pure `Action -> Vec<Effect>` control flow.
+//!
+//! All VM library mutations, command enablement rules, VMware-style stopped-Summary vs active-Display
+//! routing, modal workflows, and status-bar models live here; native OS shells only render the
+//! read-only snapshots returned by `AppController` and execute emitted [`Effect`]s.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use rustyppc_debug::trace::TraceFilter;
+use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
+use rustyppc_vmm::display::DisplayViewport;
+use rustyppc_vmm::state::VmState;
+
+use crate::core::forms::{
+    self, Enabled, FieldActionId, FieldId, FormSection, FormValidation, SettingsCategory,
+    StatusTone, WizardDraft, WizardStep,
+};
+use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
+use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
+use crate::core::store::{
+    FilterMode, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry, ThemeMode, VmLibrary,
+    VmProfile, WindowGeometry, encode_rgba_png, format_bytes, now_unix_secs, split_dimms_for_ram,
+    validate_rom_path,
+};
+
+/// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommandId {
+    // File
+    NewMachine,
+    DuplicateMachine,
+    DeleteMachine,
+    OpenSettings,
+    RevealMachineFolder,
+    Quit,
+    // Machine
+    PowerOn,
+    BootToOpenFirmware,
+    Pause,
+    Resume,
+    SoftReset,
+    HardReset,
+    ResetToOpenFirmware,
+    PowerOff,
+    TapCmdOptOF,
+    TapCmdOptPR,
+    TapPowerKey,
+    SaveSnapshot,
+    OpenSnapshots,
+    Screenshot,
+    // View
+    ScaleFit,
+    ScaleActual,
+    ScaleDouble,
+    ScaleStretch,
+    FilterLinear,
+    FilterNearest,
+    ToggleFullscreen,
+    SizeWindowToDisplay,
+    ThemeSystem,
+    ThemeLight,
+    ThemeDark,
+    // Tools / Devices
+    OpenSerialConsole,
+    ToggleGdbServer,
+    OpenDebugTrace,
+    // Help
+    About,
+}
+
+/// Enablement and checkmark state for a menu item or toolbar button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandState {
+    pub enabled: Enabled,
+    pub checked: bool,
+}
+
+/// Secondary native window / modal managed by the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubWindow {
+    NewMachineWizard,
+    MachineSettings,
+    Snapshots,
+    SerialConsole,
+    DebugTrace,
+}
+
+/// Correlates an OS modal dialog / file picker with the controller continuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogId {
+    ConfirmDeleteVm(String),
+    PickRomWizard,
+    PickRomSettings,
+    PickSerialLogSettings,
+    SaveScreenshot(String),
+    ImportNvram(String),
+    ExportNvram(String),
+    ImportPram(String),
+    ExportPram(String),
+    ExportTrace(String),
+}
+
+/// Result returned by a native shell dialog back into [`AppController::apply`].
+#[derive(Debug, Clone)]
+pub enum DialogAnswer {
+    Confirmed(bool),
+    Path(Option<PathBuf>),
+}
+
+/// Side effect that only a native OS window system can perform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Alert {
+        title: String,
+        body: String,
+        is_error: bool,
+    },
+    Confirm {
+        id: DialogId,
+        title: String,
+        body: String,
+        confirm_label: String,
+        destructive: bool,
+    },
+    PickFile {
+        id: DialogId,
+        title: String,
+        initial_dir: Option<PathBuf>,
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+    },
+    SaveFile {
+        id: DialogId,
+        title: String,
+        default_name: String,
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+    },
+    RevealPath(PathBuf),
+    CopyText(String),
+    SetCapture(bool),
+    SetFullscreen(bool),
+    ResizeWindowToDisplay {
+        guest_w: u32,
+        guest_h: u32,
+    },
+    OpenSubWindow(SubWindow),
+    CloseSubWindow(SubWindow),
+    ThemeChanged(ThemeMode),
+    Quit,
+}
+
+/// Field value update submitted from a native Wizard or Settings shell window.
+#[derive(Debug, Clone)]
+pub enum FieldValue {
+    Text(String),
+    Index(usize),
+    Uint(u32),
+    Bool(bool),
+    DimmSlot { slot: usize, mib: u32 },
+}
+
+/// Actions dispatched by a native OS shell into [`AppController::apply`].
+#[derive(Debug, Clone)]
+pub enum AppAction {
+    SelectVm(String),
+    SearchChanged(String),
+    Command(CommandId),
+    WindowFocusLost,
+    WindowGeometryChanged(WindowGeometry),
+    // Guest input while display is focused / captured
+    RequestCapture(bool),
+    KeyEvent { key: PhysicalKey, pressed: bool },
+    MouseMotion { dx: f64, dy: f64 },
+    MouseButton { button: MouseButton, pressed: bool },
+    // Wizard sub-window
+    WizardFieldChanged(FieldId, FieldValue),
+    WizardBrowseRom,
+    WizardBack,
+    WizardNext,
+    WizardFinish,
+    WizardCancel,
+    // Settings sub-window
+    SettingsSelectCategory(SettingsCategory),
+    SettingsFieldChanged(FieldId, FieldValue),
+    SettingsBrowseField(FieldId),
+    SettingsFieldAction(FieldActionId),
+    SettingsSave,
+    SettingsCancel,
+    // Snapshots sub-window
+    SnapshotCreate { name: String, notes: String },
+    SnapshotRestore(String),
+    SnapshotDelete(String),
+    // Serial console sub-window
+    SerialSendBytes(Vec<u8>),
+    SerialClear,
+    // Debug trace sub-window
+    TraceSetFilter(TraceFilter),
+    TraceRefresh,
+    TraceClearView,
+    TraceExport,
+    // Dialog callback
+    DialogResult(DialogId, DialogAnswer),
+}
+
+/// Read-only sidebar row model for the VM Library pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRow {
+    pub slug: String,
+    pub name: String,
+    pub subtitle: String,
+    pub active_detail: Option<String>,
+    pub state: Option<VmState>,
+    pub selected: bool,
+}
+
+/// Context-sensitive command bar button model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolbarItem {
+    pub command: CommandId,
+    pub label: &'static str,
+    pub primary: bool,
+    pub destructive: bool,
+    pub dropdown: Vec<CommandId>,
+    pub state: CommandState,
+}
+
+/// Summary page data shown on the right pane while the selected VM is powered off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineSummary {
+    pub slug: String,
+    pub name: String,
+    pub machine_name: String,
+    pub machine_id: String,
+    pub family_label: String,
+    pub cpu_model: String,
+    pub ram_mib: u32,
+    pub dimm_mib: Vec<u32>,
+    pub dimm_slots: usize,
+    pub rom_display: String,
+    pub rom_tone: StatusTone,
+    pub rom_status_text: String,
+    pub nvram_summary: String,
+    pub pram_summary: String,
+    pub serial_summary: String,
+    pub snapshot_count: usize,
+    pub notes: String,
+    pub preview_png: Option<PathBuf>,
+}
+
+/// Active guest display view model shown on the right pane while the selected VM is live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveDisplayModel {
+    pub slug: String,
+    pub name: String,
+    pub state: VmState,
+    pub scale_mode: ScaleMode,
+    pub filter_mode: FilterMode,
+    pub captured: bool,
+    pub resolution: Option<(u32, u32)>,
+    pub virtual_ms: u64,
+    pub mips_x10: u32,
+}
+
+/// What the right-hand workspace pane displays for the current selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RightPaneView {
+    Welcome,
+    Summary(Box<MachineSummary>),
+    Display(LiveDisplayModel),
+}
+
+/// One hardware activity LED in the 86Box-style status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusLed {
+    pub label: &'static str,
+    pub active: bool,
+    pub tone: StatusTone,
+    pub tooltip: String,
+    pub on_click: Option<CommandId>,
+}
+
+/// Complete bottom status bar model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBarModel {
+    pub state: Option<VmState>,
+    pub resolution: Option<(u32, u32)>,
+    pub fps_x10: u32,
+    pub virtual_ms: u64,
+    pub speed_percent: u32,
+    pub mips_x10: u32,
+    pub captured: bool,
+    pub message: String,
+    pub leds: Vec<StatusLed>,
+}
+
+struct SettingsDraftState {
+    profile: VmProfile,
+    category: SettingsCategory,
+}
+
+/// Root toolkit-agnostic VM Manager controller.
+pub struct AppController {
+    library: VmLibrary,
+    runtime: VmRuntime,
+    selected_slug: Option<String>,
+    search_query: String,
+    capture: InputCapture,
+    fullscreen: bool,
+    status_message: String,
+    wizard: Option<WizardDraft>,
+    settings: Option<SettingsDraftState>,
+}
+
+impl AppController {
+    /// Opens the VM library at `root` and initializes the multi-VM runtime.
+    pub fn new(root: PathBuf, wake: Arc<dyn WakeSink>) -> Result<Self, String> {
+        let library = VmLibrary::open(root)?;
+        let runtime = VmRuntime::new(wake);
+        let selected_slug = library
+            .prefs()
+            .last_selected_vm
+            .clone()
+            .filter(|s| library.get(s).is_some())
+            .or_else(|| library.vms().first().map(|v| v.slug.clone()));
+
+        Ok(Self {
+            library,
+            runtime,
+            selected_slug,
+            search_query: String::new(),
+            capture: InputCapture::default(),
+            fullscreen: false,
+            status_message: "Ready.".to_owned(),
+            wizard: None,
+            settings: None,
+        })
+    }
+
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.library.prefs().theme
+    }
+
+    pub fn saved_window_geometry(&self) -> Option<WindowGeometry> {
+        self.library.prefs().main_window
+    }
+
+    pub fn selected_slug(&self) -> Option<&str> {
+        self.selected_slug.as_deref()
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn is_captured(&self) -> bool {
+        self.capture.is_captured()
+    }
+
+    pub fn needs_fast_tick(&self) -> bool {
+        self.runtime.any_running() || self.runtime.any_gdb_active()
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.runtime.running_count()
+    }
+
+    /// Returns the active [`DisplayViewport`] for the currently selected VM (if live).
+    pub fn selected_viewport(&self) -> Option<&DisplayViewport> {
+        let slug = self.selected_slug.as_deref()?;
+        self.runtime.live(slug)?.viewport.as_ref()
+    }
+
+    pub fn selected_live(&self) -> Option<&LiveVm> {
+        let slug = self.selected_slug.as_deref()?;
+        self.runtime.live(slug)
+    }
+
+    pub fn selected_snapshots(&self) -> Vec<SnapshotEntry> {
+        let Some(slug) = self.selected_slug.as_deref() else {
+            return Vec::new();
+        };
+        self.library.list_snapshots(slug)
+    }
+
+    pub fn snapshot_preview_path(&self, snap_id: &str) -> Option<PathBuf> {
+        let slug = self.selected_slug.as_deref()?;
+        let path = self.library.snapshot_preview_path(slug, snap_id);
+        path.is_file().then_some(path)
+    }
+
+    pub fn wizard_step(&self) -> Option<WizardStep> {
+        self.wizard.as_ref().map(|w| w.step)
+    }
+
+    pub fn wizard_sections(&self) -> Vec<FormSection> {
+        let Some(ref draft) = self.wizard else {
+            return Vec::new();
+        };
+        forms::build_wizard_sections(draft, self.runtime.vmm().machine_catalog())
+    }
+
+    pub fn wizard_validation(&self) -> Option<FormValidation> {
+        let draft = self.wizard.as_ref()?;
+        Some(forms::validate_profile_draft(
+            &draft.profile,
+            None,
+            self.runtime.vmm().machine_catalog(),
+            self.runtime.vmm().device_catalog(),
+        ))
+    }
+
+    pub fn settings_category(&self) -> Option<SettingsCategory> {
+        self.settings.as_ref().map(|s| s.category)
+    }
+
+    pub fn settings_vm_name(&self) -> Option<&str> {
+        self.settings.as_ref().map(|s| s.profile.vm.name.as_str())
+    }
+
+    pub fn settings_is_live(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|s| self.runtime.is_live(&s.profile.slug))
+    }
+
+    pub fn settings_sections(&self) -> Vec<FormSection> {
+        let Some(ref st) = self.settings else {
+            return Vec::new();
+        };
+        forms::build_settings_sections(
+            &st.profile,
+            st.category,
+            self.runtime.is_live(&st.profile.slug),
+            &self.library,
+            self.runtime.vmm().machine_catalog(),
+            self.runtime.vmm().device_catalog(),
+        )
+    }
+
+    pub fn settings_validation(&self) -> Option<FormValidation> {
+        let st = self.settings.as_ref()?;
+        let vm_dir = self.library.vm_dir(&st.profile.slug);
+        Some(forms::validate_profile_draft(
+            &st.profile,
+            Some(&vm_dir),
+            self.runtime.vmm().machine_catalog(),
+            self.runtime.vmm().device_catalog(),
+        ))
+    }
+
+    /// Drains background VM events, serial streams, and GDB sockets; returns `(changed, effects)`.
+    pub fn tick(&mut self) -> (bool, Vec<Effect>) {
+        let mut effects = Vec::new();
+        let summary = self.runtime.poll_all(&self.library);
+        if let Some(msg) = summary.status_message {
+            self.status_message = msg;
+        }
+        if let Some(faulted) = summary.faulted_slug
+            && self.selected_slug.as_deref() == Some(faulted.as_str())
+        {
+            if self.capture.is_captured() {
+                self.release_capture_into(&mut effects);
+            }
+            effects.push(Effect::OpenSubWindow(SubWindow::DebugTrace));
+        }
+        (summary.changed, effects)
+    }
+
+    /// Evaluates enablement and checked state for any [`CommandId`].
+    pub fn command_state(&self, cmd: CommandId) -> CommandState {
+        let sel_profile = self
+            .selected_slug
+            .as_deref()
+            .and_then(|s| self.library.get(s));
+        let sel_live = self
+            .selected_slug
+            .as_deref()
+            .and_then(|s| self.runtime.live(s));
+        let state = sel_live.map(|v| v.telemetry.state);
+        let has_sel = sel_profile.is_some();
+        let is_live = sel_live.is_some();
+
+        let need_sel = if has_sel {
+            Enabled::Yes
+        } else {
+            Enabled::No("Select a virtual machine first.")
+        };
+        let need_live = if is_live {
+            Enabled::Yes
+        } else {
+            Enabled::No("Start the virtual machine first.")
+        };
+
+        let enabled = match cmd {
+            CommandId::NewMachine
+            | CommandId::Quit
+            | CommandId::ToggleFullscreen
+            | CommandId::ThemeSystem
+            | CommandId::ThemeLight
+            | CommandId::ThemeDark
+            | CommandId::About => Enabled::Yes,
+
+            CommandId::DuplicateMachine
+            | CommandId::DeleteMachine
+            | CommandId::OpenSettings
+            | CommandId::RevealMachineFolder
+            | CommandId::OpenSnapshots
+            | CommandId::ScaleFit
+            | CommandId::ScaleActual
+            | CommandId::ScaleDouble
+            | CommandId::ScaleStretch
+            | CommandId::FilterLinear
+            | CommandId::FilterNearest => need_sel,
+
+            CommandId::PowerOn | CommandId::BootToOpenFirmware => {
+                if !has_sel {
+                    Enabled::No("Select a virtual machine first.")
+                } else if matches!(state, None | Some(VmState::Stopped)) {
+                    Enabled::Yes
+                } else {
+                    Enabled::No("Virtual machine is already powered on.")
+                }
+            }
+            CommandId::Pause => {
+                if state == Some(VmState::Running) {
+                    Enabled::Yes
+                } else {
+                    Enabled::No("Virtual machine is not running.")
+                }
+            }
+            CommandId::Resume => {
+                if state == Some(VmState::Paused) {
+                    Enabled::Yes
+                } else {
+                    Enabled::No("Virtual machine is not paused.")
+                }
+            }
+            CommandId::SoftReset
+            | CommandId::HardReset
+            | CommandId::ResetToOpenFirmware
+            | CommandId::PowerOff
+            | CommandId::TapCmdOptOF
+            | CommandId::TapCmdOptPR
+            | CommandId::TapPowerKey
+            | CommandId::ToggleGdbServer
+            | CommandId::OpenDebugTrace => need_live,
+
+            CommandId::SaveSnapshot => {
+                if matches!(state, Some(VmState::Running | VmState::Paused)) {
+                    Enabled::Yes
+                } else {
+                    Enabled::No("Start or pause the VM to capture a snapshot.")
+                }
+            }
+            CommandId::Screenshot | CommandId::SizeWindowToDisplay => {
+                if sel_live.is_some_and(|v| v.telemetry.display_resolution.is_some()) {
+                    Enabled::Yes
+                } else {
+                    Enabled::No("No active guest video signal yet.")
+                }
+            }
+            CommandId::OpenSerialConsole => {
+                if sel_live.is_some_and(|v| v.serial_console.is_some()) {
+                    Enabled::Yes
+                } else if !is_live {
+                    Enabled::No("Start the VM to open its serial console.")
+                } else {
+                    Enabled::No("Serial Port A is not configured for Built-in Console.")
+                }
+            }
+        };
+
+        let checked = match (cmd, sel_profile) {
+            (CommandId::ScaleFit, Some(p)) => p.display.scale_mode == ScaleMode::Fit,
+            (CommandId::ScaleActual, Some(p)) => p.display.scale_mode == ScaleMode::Actual,
+            (CommandId::ScaleDouble, Some(p)) => p.display.scale_mode == ScaleMode::Double,
+            (CommandId::ScaleStretch, Some(p)) => p.display.scale_mode == ScaleMode::Stretch,
+            (CommandId::FilterLinear, Some(p)) => p.display.filter_mode == FilterMode::Linear,
+            (CommandId::FilterNearest, Some(p)) => p.display.filter_mode == FilterMode::Nearest,
+            (CommandId::ToggleFullscreen, _) => self.fullscreen,
+            (CommandId::ThemeSystem, _) => self.library.prefs().theme == ThemeMode::System,
+            (CommandId::ThemeLight, _) => self.library.prefs().theme == ThemeMode::Light,
+            (CommandId::ThemeDark, _) => self.library.prefs().theme == ThemeMode::Dark,
+            (CommandId::ToggleGdbServer, _) => sel_live.is_some_and(|v| v.gdb.is_some()),
+            _ => false,
+        };
+
+        CommandState { enabled, checked }
+    }
+
+    /// Returns filtered rows for the left VM Library sidebar.
+    pub fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        let q = self.search_query.trim().to_lowercase();
+        self.library
+            .vms()
+            .iter()
+            .filter(|vm| {
+                q.is_empty()
+                    || vm.vm.name.to_lowercase().contains(&q)
+                    || vm.hardware.machine_id.to_lowercase().contains(&q)
+            })
+            .map(|vm| {
+                let machine_name = self
+                    .runtime
+                    .vmm()
+                    .machine_catalog()
+                    .get(&vm.hardware.machine_id)
+                    .map_or(vm.hardware.machine_id.as_str(), |d| d.name);
+                let live = self.runtime.live(&vm.slug);
+                let active_detail = live.map(|l| {
+                    let t = &l.telemetry;
+                    if let Some((w, h)) = t.display_resolution {
+                        format!("{w}x{h} · {}.{} MIPS", t.mips_x10 / 10, t.mips_x10 % 10)
+                    } else {
+                        format!("{} · {}.{} MIPS", t.state, t.mips_x10 / 10, t.mips_x10 % 10)
+                    }
+                });
+                SidebarRow {
+                    slug: vm.slug.clone(),
+                    name: vm.vm.name.clone(),
+                    subtitle: format!("{} MiB · {machine_name}", vm.hardware.total_ram_mib()),
+                    active_detail,
+                    state: live.map(|l| l.telemetry.state),
+                    selected: self.selected_slug.as_deref() == Some(vm.slug.as_str()),
+                }
+            })
+            .collect()
+    }
+
+    /// Builds the context-sensitive command bar (stopped vs running/paused actions).
+    pub fn toolbar_items(&self) -> Vec<ToolbarItem> {
+        let Some(slug) = self.selected_slug.as_deref() else {
+            return vec![ToolbarItem {
+                command: CommandId::NewMachine,
+                label: "New Machine",
+                primary: true,
+                destructive: false,
+                dropdown: Vec::new(),
+                state: self.command_state(CommandId::NewMachine),
+            }];
+        };
+
+        let state = self.runtime.state_of(slug);
+        match state {
+            None | Some(VmState::Stopped) => vec![
+                ToolbarItem {
+                    command: CommandId::PowerOn,
+                    label: "Power On",
+                    primary: true,
+                    destructive: false,
+                    dropdown: vec![CommandId::BootToOpenFirmware],
+                    state: self.command_state(CommandId::PowerOn),
+                },
+                ToolbarItem {
+                    command: CommandId::OpenSettings,
+                    label: "Settings",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::OpenSettings),
+                },
+                ToolbarItem {
+                    command: CommandId::OpenSnapshots,
+                    label: "Snapshots",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::OpenSnapshots),
+                },
+                ToolbarItem {
+                    command: CommandId::DuplicateMachine,
+                    label: "Clone",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::DuplicateMachine),
+                },
+                ToolbarItem {
+                    command: CommandId::DeleteMachine,
+                    label: "Delete",
+                    primary: false,
+                    destructive: true,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::DeleteMachine),
+                },
+            ],
+            Some(VmState::Paused) => vec![
+                ToolbarItem {
+                    command: CommandId::Resume,
+                    label: "Resume",
+                    primary: true,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::Resume),
+                },
+                ToolbarItem {
+                    command: CommandId::SoftReset,
+                    label: "Reset",
+                    primary: false,
+                    destructive: false,
+                    dropdown: vec![CommandId::HardReset, CommandId::ResetToOpenFirmware],
+                    state: self.command_state(CommandId::SoftReset),
+                },
+                ToolbarItem {
+                    command: CommandId::PowerOff,
+                    label: "Power Off",
+                    primary: false,
+                    destructive: true,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::PowerOff),
+                },
+                ToolbarItem {
+                    command: CommandId::SaveSnapshot,
+                    label: "Save Snapshot",
+                    primary: false,
+                    destructive: false,
+                    dropdown: vec![CommandId::OpenSnapshots],
+                    state: self.command_state(CommandId::SaveSnapshot),
+                },
+                ToolbarItem {
+                    command: CommandId::OpenSerialConsole,
+                    label: "Serial Console",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::OpenSerialConsole),
+                },
+            ],
+            Some(_) => vec![
+                ToolbarItem {
+                    command: CommandId::Pause,
+                    label: "Pause",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::Pause),
+                },
+                ToolbarItem {
+                    command: CommandId::SoftReset,
+                    label: "Reset",
+                    primary: false,
+                    destructive: false,
+                    dropdown: vec![CommandId::HardReset, CommandId::ResetToOpenFirmware],
+                    state: self.command_state(CommandId::SoftReset),
+                },
+                ToolbarItem {
+                    command: CommandId::PowerOff,
+                    label: "Power Off",
+                    primary: false,
+                    destructive: true,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::PowerOff),
+                },
+                ToolbarItem {
+                    command: CommandId::SaveSnapshot,
+                    label: "Save Snapshot",
+                    primary: false,
+                    destructive: false,
+                    dropdown: vec![CommandId::OpenSnapshots],
+                    state: self.command_state(CommandId::SaveSnapshot),
+                },
+                ToolbarItem {
+                    command: CommandId::Screenshot,
+                    label: "Screenshot",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::Screenshot),
+                },
+                ToolbarItem {
+                    command: CommandId::OpenSerialConsole,
+                    label: "Serial Console",
+                    primary: false,
+                    destructive: false,
+                    dropdown: Vec::new(),
+                    state: self.command_state(CommandId::OpenSerialConsole),
+                },
+            ],
+        }
+    }
+
+    /// Returns what the right workspace pane should render (Welcome / Summary / Live Display).
+    pub fn right_pane(&self) -> RightPaneView {
+        let Some(slug) = self.selected_slug.as_deref() else {
+            return RightPaneView::Welcome;
+        };
+        let Some(profile) = self.library.get(slug) else {
+            return RightPaneView::Welcome;
+        };
+
+        if let Some(live) = self.runtime.live(slug)
+            && live.telemetry.state != VmState::Stopped
+        {
+            return RightPaneView::Display(LiveDisplayModel {
+                slug: slug.to_owned(),
+                name: profile.vm.name.clone(),
+                state: live.telemetry.state,
+                scale_mode: profile.display.scale_mode,
+                filter_mode: profile.display.filter_mode,
+                captured: self.capture.is_captured(),
+                resolution: live.telemetry.display_resolution,
+                virtual_ms: live.telemetry.virtual_time.as_nanos() / 1_000_000,
+                mips_x10: live.telemetry.mips_x10,
+            });
+        }
+
+        let desc = self
+            .runtime
+            .vmm()
+            .machine_catalog()
+            .get(&profile.hardware.machine_id);
+        let vm_dir = self.library.vm_dir(slug);
+        let resolved_rom = profile.resolved_rom_path(&vm_dir);
+        let rom_display = resolved_rom
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map_or_else(|| "(not configured)".to_owned(), ToOwned::to_owned);
+
+        let (rom_tone, rom_status_text) = match desc {
+            Some(d) => match validate_rom_path(resolved_rom.as_deref(), d) {
+                RomCheck::Valid { size_bytes } => (
+                    StatusTone::Ok,
+                    format!("Ready ({})", format_bytes(size_bytes as u64)),
+                ),
+                RomCheck::OptionalEmpty => (StatusTone::Neutral, "Optional".to_owned()),
+                RomCheck::MissingRequired => {
+                    (StatusTone::Warn, "Configure ROM in Settings".to_owned())
+                }
+                RomCheck::Error(msg) => (StatusTone::Error, msg),
+            },
+            None => (StatusTone::Error, "Unknown board".to_owned()),
+        };
+
+        let preview = self.library.preview_path(slug);
+        RightPaneView::Summary(Box::new(MachineSummary {
+            slug: slug.to_owned(),
+            name: profile.vm.name.clone(),
+            machine_name: desc.map_or_else(
+                || profile.hardware.machine_id.clone(),
+                |d| d.name.to_owned(),
+            ),
+            machine_id: profile.hardware.machine_id.clone(),
+            family_label: desc.map_or_else(
+                || "Unknown".to_owned(),
+                |d| format!("{} · {:?}", d.year, d.family),
+            ),
+            cpu_model: profile.hardware.cpu_model.clone(),
+            ram_mib: profile.hardware.total_ram_mib(),
+            dimm_mib: profile.hardware.dimm_mib.clone(),
+            dimm_slots: desc.map_or(profile.hardware.dimm_mib.len(), |d| d.memory.dimm_slots),
+            rom_display,
+            rom_tone,
+            rom_status_text,
+            nvram_summary: file_summary(&self.library.nvram_path(slug)),
+            pram_summary: file_summary(&self.library.pram_path(slug)),
+            serial_summary: profile.devices.serial_a.backend.label().to_owned(),
+            snapshot_count: self.library.list_snapshots(slug).len(),
+            notes: profile.vm.notes.clone(),
+            preview_png: preview.is_file().then_some(preview),
+        }))
+    }
+
+    /// Builds the bottom status bar telemetry and 86Box-style LED cluster.
+    pub fn status_bar(&self) -> StatusBarModel {
+        let now = Instant::now();
+        let live = self
+            .selected_slug
+            .as_deref()
+            .and_then(|s| self.runtime.live(s));
+        let (state, resolution, fps_x10, virtual_ms, speed_percent, mips_x10) = match live {
+            Some(vm) => (
+                Some(vm.telemetry.state),
+                vm.telemetry.display_resolution,
+                vm.telemetry.guest_fps_x10,
+                vm.telemetry.virtual_time.as_nanos() / 1_000_000,
+                vm.telemetry.speed_percent,
+                vm.telemetry.mips_x10,
+            ),
+            None => (None, None, 0, 0, 0, 0),
+        };
+
+        let adb_on = live.is_some_and(|v| v.adb_led_active(now));
+        let ser_on = live.is_some_and(|v| v.serial_led_active(now));
+        let gdb_on = live.is_some_and(|v| v.gdb.is_some());
+
+        let leds = vec![
+            StatusLed {
+                label: "ADB",
+                active: adb_on,
+                tone: StatusTone::Ok,
+                tooltip: "ADB keyboard & mouse activity".to_owned(),
+                on_click: None,
+            },
+            StatusLed {
+                label: "SER",
+                active: ser_on,
+                tone: StatusTone::Ok,
+                tooltip: "SCC serial activity — click to open Serial Console".to_owned(),
+                on_click: Some(CommandId::OpenSerialConsole),
+            },
+            StatusLed {
+                label: "GDB",
+                active: gdb_on,
+                tone: if gdb_on {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                tooltip: if gdb_on {
+                    "GDB server active — click to stop".to_owned()
+                } else {
+                    "GDB server stopped — click to start".to_owned()
+                },
+                on_click: Some(CommandId::ToggleGdbServer),
+            },
+            StatusLed {
+                label: "IDE",
+                active: false,
+                tone: StatusTone::Warn,
+                tooltip: "Storage controller activity (reserved)".to_owned(),
+                on_click: None,
+            },
+            StatusLed {
+                label: "NET",
+                active: false,
+                tone: StatusTone::Neutral,
+                tooltip: "Ethernet activity (reserved)".to_owned(),
+                on_click: None,
+            },
+        ];
+
+        StatusBarModel {
+            state,
+            resolution,
+            fps_x10,
+            virtual_ms,
+            speed_percent,
+            mips_x10,
+            captured: self.capture.is_captured(),
+            message: self.status_message.clone(),
+            leds,
+        }
+    }
+
+    /// Processes one user/shell [`AppAction`] and returns OS side [`Effect`]s to carry out.
+    pub fn apply(&mut self, action: AppAction) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match action {
+            AppAction::SelectVm(slug) => {
+                if self.selected_slug.as_deref() != Some(slug.as_str()) {
+                    if self.capture.is_captured() {
+                        self.release_capture_into(&mut effects);
+                    }
+                    if self.library.get(&slug).is_some() {
+                        self.selected_slug = Some(slug.clone());
+                        self.library.prefs_mut().last_selected_vm = Some(slug);
+                        let _ = self.library.save_prefs();
+                    }
+                }
+            }
+            AppAction::SearchChanged(q) => {
+                self.search_query = q;
+            }
+            AppAction::Command(cmd) => self.handle_command(cmd, &mut effects),
+            AppAction::WindowFocusLost => {
+                if self.capture.is_captured() {
+                    self.release_capture_into(&mut effects);
+                }
+            }
+            AppAction::WindowGeometryChanged(geom) => {
+                self.library.prefs_mut().main_window = Some(geom);
+                let _ = self.library.save_prefs();
+            }
+            AppAction::RequestCapture(enable) => {
+                if enable && !self.selected_is_active_display() {
+                    return effects;
+                }
+                let released = self.capture.set_captured(enable);
+                self.forward_input_events(released);
+                effects.push(Effect::SetCapture(self.capture.is_captured()));
+            }
+            AppAction::KeyEvent { key, pressed } => match self.capture.on_key(key, pressed) {
+                CaptureKeyAction::Forward(evs) => self.forward_input_events(evs),
+                CaptureKeyAction::ReleaseCapture(evs) => {
+                    self.forward_input_events(evs);
+                    effects.push(Effect::SetCapture(false));
+                }
+            },
+            AppAction::MouseMotion { dx, dy } => {
+                if let Some(ev) = self.capture.on_mouse_motion(dx, dy) {
+                    self.forward_input_events(vec![ev]);
+                }
+            }
+            AppAction::MouseButton { button, pressed } => {
+                if let Some(ev) = self.capture.on_mouse_button(button, pressed) {
+                    self.forward_input_events(vec![ev]);
+                }
+            }
+            AppAction::WizardFieldChanged(id, val) => self.apply_wizard_field(id, val),
+            AppAction::WizardBrowseRom => {
+                let initial_dir = self
+                    .library
+                    .prefs()
+                    .recent_rom_dir
+                    .as_deref()
+                    .map(PathBuf::from);
+                effects.push(Effect::PickFile {
+                    id: DialogId::PickRomWizard,
+                    title: "Select Macintosh Firmware ROM".to_owned(),
+                    initial_dir,
+                    filter_name: "ROM Images",
+                    extensions: &["rom", "bin"],
+                });
+            }
+            AppAction::WizardBack => {
+                if let Some(ref mut w) = self.wizard
+                    && let Some(prev) = w.step.prev()
+                {
+                    w.step = prev;
+                }
+            }
+            AppAction::WizardNext => {
+                if let Some(ref mut w) = self.wizard
+                    && let Some(next) = w.step.next()
+                {
+                    w.step = next;
+                }
+            }
+            AppAction::WizardFinish => self.finish_wizard(&mut effects),
+            AppAction::WizardCancel => {
+                self.wizard = None;
+                effects.push(Effect::CloseSubWindow(SubWindow::NewMachineWizard));
+            }
+            AppAction::SettingsSelectCategory(cat) => {
+                if let Some(ref mut st) = self.settings {
+                    st.category = cat;
+                }
+            }
+            AppAction::SettingsFieldChanged(id, val) => self.apply_settings_field(id, val),
+            AppAction::SettingsBrowseField(id) => match id {
+                FieldId::RomPath => {
+                    let initial_dir = self
+                        .library
+                        .prefs()
+                        .recent_rom_dir
+                        .as_deref()
+                        .map(PathBuf::from);
+                    effects.push(Effect::PickFile {
+                        id: DialogId::PickRomSettings,
+                        title: "Select Macintosh Firmware ROM".to_owned(),
+                        initial_dir,
+                        filter_name: "ROM Images",
+                        extensions: &["rom", "bin"],
+                    });
+                }
+                FieldId::SerialALogPath => {
+                    effects.push(Effect::SaveFile {
+                        id: DialogId::PickSerialLogSettings,
+                        title: "Select Serial Log File".to_owned(),
+                        default_name: "serial-a.log".to_owned(),
+                        filter_name: "Log Files",
+                        extensions: &["log", "txt"],
+                    });
+                }
+                _ => {}
+            },
+            AppAction::SettingsFieldAction(act_id) => {
+                self.handle_settings_field_action(act_id, &mut effects);
+            }
+            AppAction::SettingsSave => self.save_settings(&mut effects),
+            AppAction::SettingsCancel => {
+                self.settings = None;
+                effects.push(Effect::CloseSubWindow(SubWindow::MachineSettings));
+            }
+            AppAction::SnapshotCreate { name, notes } => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    let parent = self
+                        .library
+                        .list_snapshots(&slug)
+                        .first()
+                        .map(|s| s.id.clone());
+                    match self.runtime.save_snapshot(
+                        &slug,
+                        &self.library,
+                        name.trim().to_owned(),
+                        notes,
+                        parent,
+                    ) {
+                        Ok(entry) => {
+                            self.status_message = format!(
+                                "Saved snapshot '{}' ({}).",
+                                entry.name,
+                                format_bytes(entry.size_bytes)
+                            );
+                        }
+                        Err(err) => self.emit_error("Snapshot Failed", err, &mut effects),
+                    }
+                }
+            }
+            AppAction::SnapshotRestore(snap_id) => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Some(profile) = self.library.get(&slug).cloned()
+                {
+                    match self
+                        .runtime
+                        .restore_snapshot(&profile, &self.library, &snap_id)
+                    {
+                        Ok(()) => {
+                            self.status_message =
+                                format!("Restored snapshot '{snap_id}' (VM paused).");
+                        }
+                        Err(err) => self.emit_error("Restore Failed", err, &mut effects),
+                    }
+                }
+            }
+            AppAction::SnapshotDelete(snap_id) => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    match self.library.delete_snapshot(&slug, &snap_id) {
+                        Ok(()) => {
+                            self.status_message = format!("Deleted snapshot '{snap_id}'.");
+                        }
+                        Err(err) => self.emit_error("Delete Snapshot Failed", err, &mut effects),
+                    }
+                }
+            }
+            AppAction::SerialSendBytes(bytes) => {
+                if let Some(slug) = self.selected_slug.as_deref()
+                    && let Some(vm) = self.runtime.live(slug)
+                    && let Some(ref serial) = vm.serial_console
+                {
+                    serial.send_bytes(&bytes);
+                }
+            }
+            AppAction::SerialClear => {
+                if let Some(slug) = self.selected_slug.as_deref()
+                    && let Some(vm) = self.runtime.live_mut(slug)
+                    && let Some(ref serial) = vm.serial_console
+                {
+                    serial.clear_output();
+                    vm.serial_text_cache.clear();
+                }
+            }
+            AppAction::TraceSetFilter(filter) => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.runtime.apply_trace_filter(&slug, filter);
+                    self.status_message = "Updated trace filter.".to_owned();
+                }
+            }
+            AppAction::TraceRefresh => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Err(err) = self.runtime.refresh_trace(&slug)
+                {
+                    self.status_message = err;
+                }
+            }
+            AppAction::TraceClearView => {
+                if let Some(slug) = self.selected_slug.as_deref()
+                    && let Some(vm) = self.runtime.live_mut(slug)
+                {
+                    vm.trace_text.clear();
+                }
+            }
+            AppAction::TraceExport => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    effects.push(Effect::SaveFile {
+                        id: DialogId::ExportTrace(slug.clone()),
+                        title: "Export Debug Trace".to_owned(),
+                        default_name: format!("{slug}-trace.log"),
+                        filter_name: "Log Files",
+                        extensions: &["log", "txt"],
+                    });
+                }
+            }
+            AppAction::DialogResult(id, answer) => {
+                self.handle_dialog_result(id, answer, &mut effects);
+            }
+        }
+        effects
+    }
+
+    /// Cleanly persists all active VM states, preferences, and joins all worker threads.
+    pub fn shutdown(&mut self) {
+        self.runtime.shutdown_all(&self.library);
+        let _ = self.library.save_prefs();
+    }
+
+    fn handle_command(&mut self, cmd: CommandId, effects: &mut Vec<Effect>) {
+        if !self.command_state(cmd).enabled.is_enabled() {
+            return;
+        }
+        match cmd {
+            CommandId::NewMachine => {
+                self.wizard = Some(WizardDraft::new(self.runtime.vmm().machine_catalog()));
+                effects.push(Effect::OpenSubWindow(SubWindow::NewMachineWizard));
+            }
+            CommandId::DuplicateMachine => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Some(src) = self.library.get(&slug)
+                {
+                    let new_name = format!("{} Copy", src.vm.name);
+                    match self.library.clone_vm(&slug, new_name) {
+                        Ok(new_slug) => {
+                            self.selected_slug = Some(new_slug.clone());
+                            self.library.prefs_mut().last_selected_vm = Some(new_slug.clone());
+                            let _ = self.library.save_prefs();
+                            self.status_message = format!("Cloned VM as '{new_slug}'.");
+                        }
+                        Err(err) => self.emit_error("Clone Failed", err, effects),
+                    }
+                }
+            }
+            CommandId::DeleteMachine => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Some(profile) = self.library.get(&slug)
+                {
+                    effects.push(Effect::Confirm {
+                        id: DialogId::ConfirmDeleteVm(slug),
+                        title: "Delete Virtual Machine".to_owned(),
+                        body: format!(
+                            "Permanently delete '{}' and its managed NVRAM, PRAM, and saved snapshots? External ROM files will not be deleted.",
+                            profile.vm.name
+                        ),
+                        confirm_label: "Delete".to_owned(),
+                        destructive: true,
+                    });
+                }
+            }
+            CommandId::OpenSettings => {
+                if let Some(slug) = self.selected_slug.as_deref()
+                    && let Some(profile) = self.library.get(slug).cloned()
+                {
+                    self.settings = Some(SettingsDraftState {
+                        profile,
+                        category: SettingsCategory::General,
+                    });
+                    effects.push(Effect::OpenSubWindow(SubWindow::MachineSettings));
+                }
+            }
+            CommandId::RevealMachineFolder => {
+                if let Some(slug) = self.selected_slug.as_deref() {
+                    effects.push(Effect::RevealPath(self.library.vm_dir(slug)));
+                }
+            }
+            CommandId::Quit => {
+                self.shutdown();
+                effects.push(Effect::Quit);
+            }
+            CommandId::PowerOn => self.start_selected(BootMode::Normal, effects),
+            CommandId::BootToOpenFirmware => self.start_selected(BootMode::OpenFirmware, effects),
+            CommandId::Pause => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    if let Err(err) = self.runtime.pause(&slug) {
+                        self.emit_error("Pause Failed", err, effects);
+                    } else if self.capture.is_captured() {
+                        self.release_capture_into(effects);
+                    }
+                }
+            }
+            CommandId::Resume => self.start_selected(BootMode::Normal, effects),
+            CommandId::SoftReset => self.reset_selected(false, BootMode::Normal, effects),
+            CommandId::HardReset => self.reset_selected(true, BootMode::Normal, effects),
+            CommandId::ResetToOpenFirmware => {
+                self.reset_selected(true, BootMode::OpenFirmware, effects);
+            }
+            CommandId::PowerOff => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    if self.capture.is_captured() {
+                        self.release_capture_into(effects);
+                    }
+                    match self.runtime.power_off(&slug, &self.library) {
+                        Ok(()) => self.status_message = format!("Powered off '{slug}'."),
+                        Err(err) => self.emit_error("Power Off Failed", err, effects),
+                    }
+                }
+            }
+            CommandId::TapCmdOptOF => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.runtime.tap_chord(
+                        &slug,
+                        &[
+                            HostKey::LeftCommand,
+                            HostKey::LeftOption,
+                            HostKey::O,
+                            HostKey::F,
+                        ],
+                    );
+                }
+            }
+            CommandId::TapCmdOptPR => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.runtime.tap_chord(
+                        &slug,
+                        &[
+                            HostKey::LeftCommand,
+                            HostKey::LeftOption,
+                            HostKey::P,
+                            HostKey::R,
+                        ],
+                    );
+                }
+            }
+            CommandId::TapPowerKey => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.runtime.tap_chord(&slug, &[HostKey::Power]);
+                }
+            }
+            CommandId::SaveSnapshot => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    let count = self.library.list_snapshots(&slug).len() + 1;
+                    let parent = self
+                        .library
+                        .list_snapshots(&slug)
+                        .first()
+                        .map(|s| s.id.clone());
+                    match self.runtime.save_snapshot(
+                        &slug,
+                        &self.library,
+                        format!("Snapshot #{count}"),
+                        String::new(),
+                        parent,
+                    ) {
+                        Ok(entry) => {
+                            self.status_message = format!(
+                                "Saved '{}' ({}).",
+                                entry.name,
+                                format_bytes(entry.size_bytes)
+                            );
+                        }
+                        Err(err) => self.emit_error("Save Snapshot Failed", err, effects),
+                    }
+                }
+            }
+            CommandId::OpenSnapshots => {
+                effects.push(Effect::OpenSubWindow(SubWindow::Snapshots));
+            }
+            CommandId::Screenshot => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    effects.push(Effect::SaveFile {
+                        id: DialogId::SaveScreenshot(slug.clone()),
+                        title: "Save Display Screenshot".to_owned(),
+                        default_name: format!("{slug}-{}.png", now_unix_secs()),
+                        filter_name: "PNG Image",
+                        extensions: &["png"],
+                    });
+                }
+            }
+            CommandId::ScaleFit => {
+                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Fit)
+            }
+            CommandId::ScaleActual => {
+                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Actual);
+            }
+            CommandId::ScaleDouble => {
+                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Double);
+            }
+            CommandId::ScaleStretch => {
+                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Stretch);
+            }
+            CommandId::FilterLinear => {
+                self.update_selected_display(|p| p.display.filter_mode = FilterMode::Linear);
+            }
+            CommandId::FilterNearest => {
+                self.update_selected_display(|p| p.display.filter_mode = FilterMode::Nearest);
+            }
+            CommandId::ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                effects.push(Effect::SetFullscreen(self.fullscreen));
+            }
+            CommandId::SizeWindowToDisplay => {
+                if let Some(live) = self.selected_live()
+                    && let Some((guest_w, guest_h)) = live.telemetry.display_resolution
+                {
+                    effects.push(Effect::ResizeWindowToDisplay { guest_w, guest_h });
+                }
+            }
+            CommandId::ThemeSystem => self.set_theme(ThemeMode::System, effects),
+            CommandId::ThemeLight => self.set_theme(ThemeMode::Light, effects),
+            CommandId::ThemeDark => self.set_theme(ThemeMode::Dark, effects),
+            CommandId::OpenSerialConsole => {
+                effects.push(Effect::OpenSubWindow(SubWindow::SerialConsole));
+            }
+            CommandId::ToggleGdbServer => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    let port = self.library.get(&slug).map_or(1234, |p| p.debug.gdb_port);
+                    match self.runtime.toggle_gdb(&slug, port) {
+                        Ok(true) => {
+                            self.status_message =
+                                format!("GDB server listening on 127.0.0.1:{port}.");
+                        }
+                        Ok(false) => self.status_message = "GDB server stopped.".to_owned(),
+                        Err(err) => self.emit_error("GDB Server Error", err, effects),
+                    }
+                }
+            }
+            CommandId::OpenDebugTrace => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    let _ = self.runtime.refresh_trace(&slug);
+                }
+                effects.push(Effect::OpenSubWindow(SubWindow::DebugTrace));
+            }
+            CommandId::About => {
+                effects.push(Effect::Alert {
+                    title: format!("RustyPPC {}", env!("CARGO_PKG_VERSION")),
+                    body: "PowerPC Macintosh Emulator".to_owned(),
+                    is_error: false,
+                });
+            }
+        }
+    }
+
+    fn start_selected(&mut self, mode: BootMode, effects: &mut Vec<Effect>) {
+        let Some(slug) = self.selected_slug.clone() else {
+            return;
+        };
+        let Some(profile) = self.library.get(&slug).cloned() else {
+            return;
+        };
+        match self.runtime.start_or_resume(&profile, &self.library, mode) {
+            Ok(()) => {
+                self.status_message = match mode {
+                    BootMode::Normal => {
+                        format!(
+                            "'{}' running — click display to capture input.",
+                            profile.vm.name
+                        )
+                    }
+                    BootMode::OpenFirmware => format!(
+                        "'{}' booting to Open Firmware (holding Cmd+Opt+O+F)...",
+                        profile.vm.name
+                    ),
+                };
+            }
+            Err(err) => self.emit_error("Failed to Start VM", err, effects),
+        }
+    }
+
+    fn reset_selected(&mut self, hard: bool, mode: BootMode, effects: &mut Vec<Effect>) {
+        let Some(slug) = self.selected_slug.clone() else {
+            return;
+        };
+        match self.runtime.reset(&slug, hard, mode) {
+            Ok(()) => {
+                self.status_message = match (hard, mode) {
+                    (_, BootMode::OpenFirmware) => {
+                        "Resetting into Open Firmware (holding Cmd+Opt+O+F)...".to_owned()
+                    }
+                    (true, BootMode::Normal) => "Hard reset complete.".to_owned(),
+                    (false, BootMode::Normal) => "Soft reset asserted.".to_owned(),
+                };
+            }
+            Err(err) => self.emit_error("Reset Failed", err, effects),
+        }
+    }
+
+    fn set_theme(&mut self, mode: ThemeMode, effects: &mut Vec<Effect>) {
+        self.library.prefs_mut().theme = mode;
+        let _ = self.library.save_prefs();
+        effects.push(Effect::ThemeChanged(mode));
+    }
+
+    fn update_selected_display(&mut self, mutate: impl FnOnce(&mut VmProfile)) {
+        if let Some(slug) = self.selected_slug.clone()
+            && let Some(mut profile) = self.library.get(&slug).cloned()
+        {
+            mutate(&mut profile);
+            let _ = self.library.save_profile(&profile);
+        }
+    }
+
+    fn apply_wizard_field(&mut self, id: FieldId, val: FieldValue) {
+        let Some(ref mut w) = self.wizard else {
+            return;
+        };
+        let catalog = self.runtime.vmm().machine_catalog();
+        match (id, val) {
+            (FieldId::MachineBoard, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.iter().nth(idx) {
+                    w.profile.hardware.machine_id = desc.id.0.to_owned();
+                    if let Some(&cpu) = desc.cpu.allowed_models.first() {
+                        w.profile.hardware.cpu_model = cpu.to_owned();
+                    }
+                    let target_mib = w
+                        .profile
+                        .hardware
+                        .total_ram_mib()
+                        .clamp(desc.memory.min_total_mib, desc.memory.max_total_mib);
+                    if let Ok(dimms) = split_dimms_for_ram(target_mib, &desc.memory) {
+                        w.profile.hardware.dimm_mib = dimms;
+                    }
+                    w.profile.vm.name = desc.name.to_owned();
+                }
+            }
+            (FieldId::CpuModel, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.get(&w.profile.hardware.machine_id)
+                    && let Some(&cpu) = desc.cpu.allowed_models.get(idx)
+                {
+                    w.profile.hardware.cpu_model = cpu.to_owned();
+                }
+            }
+            (FieldId::DimmSlots, FieldValue::DimmSlot { slot, mib }) => {
+                if let Some(desc) = catalog.get(&w.profile.hardware.machine_id)
+                    && slot < desc.memory.dimm_slots
+                {
+                    if w.profile.hardware.dimm_mib.len() < desc.memory.dimm_slots {
+                        w.profile
+                            .hardware
+                            .dimm_mib
+                            .resize(desc.memory.dimm_slots, 0);
+                    }
+                    w.profile.hardware.dimm_mib[slot] = mib;
+                }
+            }
+            (FieldId::RomPath, FieldValue::Text(path)) => {
+                w.profile.firmware.rom_path = path;
+            }
+            (FieldId::VmName, FieldValue::Text(name)) => {
+                w.profile.vm.name = name;
+            }
+            (FieldId::VmNotes, FieldValue::Text(notes)) => {
+                w.profile.vm.notes = notes;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_wizard(&mut self, effects: &mut Vec<Effect>) {
+        let Some(draft) = self.wizard.as_ref() else {
+            return;
+        };
+        let validation = forms::validate_profile_draft(
+            &draft.profile,
+            None,
+            self.runtime.vmm().machine_catalog(),
+            self.runtime.vmm().device_catalog(),
+        );
+        if !validation.can_submit {
+            self.emit_error("Invalid Configuration", validation.message, effects);
+            return;
+        }
+        let mut profile = draft.profile.clone();
+        profile.vm.name = profile.vm.name.trim().to_owned();
+
+        if !profile.firmware.rom_path.trim().is_empty()
+            && let Some(parent) = Path::new(profile.firmware.rom_path.trim()).parent()
+        {
+            self.library.prefs_mut().recent_rom_dir = Some(parent.display().to_string());
+            let _ = self.library.save_prefs();
+        }
+
+        match self.library.create_vm(profile) {
+            Ok(slug) => {
+                self.wizard = None;
+                self.selected_slug = Some(slug.clone());
+                self.library.prefs_mut().last_selected_vm = Some(slug.clone());
+                let _ = self.library.save_prefs();
+                self.status_message = format!("Created virtual machine '{slug}'.");
+                effects.push(Effect::CloseSubWindow(SubWindow::NewMachineWizard));
+            }
+            Err(err) => self.emit_error("Create VM Failed", err, effects),
+        }
+    }
+
+    fn apply_settings_field(&mut self, id: FieldId, val: FieldValue) {
+        let Some(ref mut st) = self.settings else {
+            return;
+        };
+        let catalog = self.runtime.vmm().machine_catalog();
+        match (id, val) {
+            (FieldId::VmName, FieldValue::Text(s)) => st.profile.vm.name = s,
+            (FieldId::VmNotes, FieldValue::Text(s)) => st.profile.vm.notes = s,
+            (FieldId::CpuModel, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && let Some(&cpu) = desc.cpu.allowed_models.get(idx)
+                {
+                    st.profile.hardware.cpu_model = cpu.to_owned();
+                }
+            }
+            (FieldId::DimmSlots, FieldValue::DimmSlot { slot, mib }) => {
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && slot < desc.memory.dimm_slots
+                {
+                    if st.profile.hardware.dimm_mib.len() < desc.memory.dimm_slots {
+                        st.profile
+                            .hardware
+                            .dimm_mib
+                            .resize(desc.memory.dimm_slots, 0);
+                    }
+                    st.profile.hardware.dimm_mib[slot] = mib;
+                }
+            }
+            (FieldId::RomPath, FieldValue::Text(s)) => st.profile.firmware.rom_path = s,
+            (FieldId::ScaleMode, FieldValue::Index(idx)) => {
+                if let Some(&mode) = ScaleMode::ALL.get(idx) {
+                    st.profile.display.scale_mode = mode;
+                }
+            }
+            (FieldId::FilterMode, FieldValue::Index(idx)) => {
+                if let Some(&mode) = FilterMode::ALL.get(idx) {
+                    st.profile.display.filter_mode = mode;
+                }
+            }
+            (FieldId::SerialABackend, FieldValue::Index(idx)) => {
+                if let Some(&kind) = SerialBackendKind::ALL.get(idx) {
+                    st.profile.devices.serial_a.backend = kind;
+                }
+            }
+            (FieldId::SerialATcpPort, FieldValue::Uint(port)) => {
+                st.profile.devices.serial_a.tcp_port = port.clamp(1024, 65535) as u16;
+            }
+            (FieldId::SerialALogPath, FieldValue::Text(path)) => {
+                st.profile.devices.serial_a.log_path = path;
+            }
+            (FieldId::FastIdle, FieldValue::Bool(b)) => st.profile.debug.fast_idle = b,
+            (FieldId::GdbPort, FieldValue::Uint(port)) => {
+                st.profile.debug.gdb_port = port.clamp(1024, 65535) as u16;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_settings_field_action(&mut self, act: FieldActionId, effects: &mut Vec<Effect>) {
+        let Some(ref st) = self.settings else {
+            return;
+        };
+        let slug = st.profile.slug.clone();
+        match act {
+            FieldActionId::ResetNvram => {
+                let _ = fs::remove_file(self.library.nvram_path(&slug));
+                self.status_message = "NVRAM reset to factory blank.".to_owned();
+            }
+            FieldActionId::ResetPram => {
+                let _ = fs::remove_file(self.library.pram_path(&slug));
+                self.status_message = "PRAM reset to factory blank.".to_owned();
+            }
+            FieldActionId::ImportNvram => effects.push(Effect::PickFile {
+                id: DialogId::ImportNvram(slug),
+                title: "Import NVRAM Image".to_owned(),
+                initial_dir: None,
+                filter_name: "Binary Images",
+                extensions: &["bin", "nvram"],
+            }),
+            FieldActionId::ExportNvram => effects.push(Effect::SaveFile {
+                id: DialogId::ExportNvram(slug.clone()),
+                title: "Export NVRAM Image".to_owned(),
+                default_name: format!("{slug}-nvram.bin"),
+                filter_name: "Binary Images",
+                extensions: &["bin"],
+            }),
+            FieldActionId::ImportPram => effects.push(Effect::PickFile {
+                id: DialogId::ImportPram(slug),
+                title: "Import PRAM Image".to_owned(),
+                initial_dir: None,
+                filter_name: "Binary Images",
+                extensions: &["bin", "pram"],
+            }),
+            FieldActionId::ExportPram => effects.push(Effect::SaveFile {
+                id: DialogId::ExportPram(slug.clone()),
+                title: "Export PRAM Image".to_owned(),
+                default_name: format!("{slug}-pram.bin"),
+                filter_name: "Binary Images",
+                extensions: &["bin"],
+            }),
+        }
+    }
+
+    fn save_settings(&mut self, effects: &mut Vec<Effect>) {
+        let Some(ref st) = self.settings else {
+            return;
+        };
+        let vm_dir = self.library.vm_dir(&st.profile.slug);
+        let validation = forms::validate_profile_draft(
+            &st.profile,
+            Some(&vm_dir),
+            self.runtime.vmm().machine_catalog(),
+            self.runtime.vmm().device_catalog(),
+        );
+        if !validation.can_submit {
+            self.emit_error("Invalid Settings", validation.message, effects);
+            return;
+        }
+        let mut updated = st.profile.clone();
+        updated.vm.name = updated.vm.name.trim().to_owned();
+        match self.library.save_profile(&updated) {
+            Ok(()) => {
+                self.settings = None;
+                self.status_message = format!("Saved settings for '{}'.", updated.vm.name);
+                effects.push(Effect::CloseSubWindow(SubWindow::MachineSettings));
+            }
+            Err(err) => self.emit_error("Save Settings Failed", err, effects),
+        }
+    }
+
+    fn handle_dialog_result(
+        &mut self,
+        id: DialogId,
+        answer: DialogAnswer,
+        effects: &mut Vec<Effect>,
+    ) {
+        match (id, answer) {
+            (DialogId::ConfirmDeleteVm(slug), DialogAnswer::Confirmed(true)) => {
+                if self.selected_slug.as_deref() == Some(slug.as_str())
+                    && self.capture.is_captured()
+                {
+                    self.release_capture_into(effects);
+                }
+                let _ = self.runtime.power_off(&slug, &self.library);
+                match self.library.delete_vm(&slug) {
+                    Ok(()) => {
+                        self.selected_slug = self.library.vms().first().map(|v| v.slug.clone());
+                        self.status_message = format!("Deleted virtual machine '{slug}'.");
+                    }
+                    Err(err) => self.emit_error("Delete Failed", err, effects),
+                }
+            }
+            (DialogId::PickRomWizard, DialogAnswer::Path(Some(path))) => {
+                if let Some(parent) = path.parent() {
+                    self.library.prefs_mut().recent_rom_dir = Some(parent.display().to_string());
+                    let _ = self.library.save_prefs();
+                }
+                if let Some(ref mut w) = self.wizard {
+                    w.profile.firmware.rom_path = path.display().to_string();
+                }
+            }
+            (DialogId::PickRomSettings, DialogAnswer::Path(Some(path))) => {
+                if let Some(parent) = path.parent() {
+                    self.library.prefs_mut().recent_rom_dir = Some(parent.display().to_string());
+                    let _ = self.library.save_prefs();
+                }
+                if let Some(ref mut st) = self.settings {
+                    st.profile.firmware.rom_path = path.display().to_string();
+                }
+            }
+            (DialogId::PickSerialLogSettings, DialogAnswer::Path(Some(path))) => {
+                if let Some(ref mut st) = self.settings {
+                    st.profile.devices.serial_a.log_path = path.display().to_string();
+                }
+            }
+            (DialogId::SaveScreenshot(slug), DialogAnswer::Path(Some(path))) => {
+                let frame = self
+                    .runtime
+                    .live(&slug)
+                    .and_then(|vm| vm.viewport.as_ref())
+                    .and_then(|vp| {
+                        vp.with_latest_frame(|fb, _| (fb.width, fb.height, fb.pixels.clone()))
+                    });
+                match frame {
+                    Some((w, h, rgba)) => match encode_rgba_png(&path, w, h, &rgba) {
+                        Ok(()) => {
+                            self.status_message =
+                                format!("Saved screenshot to '{}'.", path.display());
+                        }
+                        Err(err) => self.emit_error("Screenshot Failed", err, effects),
+                    },
+                    None => self.emit_error(
+                        "Screenshot Failed",
+                        "No guest video frame available yet.".to_owned(),
+                        effects,
+                    ),
+                }
+            }
+            (DialogId::ImportNvram(slug), DialogAnswer::Path(Some(src))) => {
+                if let Err(err) = fs::copy(&src, self.library.nvram_path(&slug)) {
+                    self.emit_error("Import NVRAM Failed", err.to_string(), effects);
+                } else {
+                    self.status_message = "Imported NVRAM image.".to_owned();
+                }
+            }
+            (DialogId::ExportNvram(slug), DialogAnswer::Path(Some(dst))) => {
+                if let Err(err) = fs::copy(self.library.nvram_path(&slug), &dst) {
+                    self.emit_error("Export NVRAM Failed", err.to_string(), effects);
+                } else {
+                    self.status_message = format!("Exported NVRAM to '{}'.", dst.display());
+                }
+            }
+            (DialogId::ImportPram(slug), DialogAnswer::Path(Some(src))) => {
+                if let Err(err) = fs::copy(&src, self.library.pram_path(&slug)) {
+                    self.emit_error("Import PRAM Failed", err.to_string(), effects);
+                } else {
+                    self.status_message = "Imported PRAM image.".to_owned();
+                }
+            }
+            (DialogId::ExportPram(slug), DialogAnswer::Path(Some(dst))) => {
+                if let Err(err) = fs::copy(self.library.pram_path(&slug), &dst) {
+                    self.emit_error("Export PRAM Failed", err.to_string(), effects);
+                } else {
+                    self.status_message = format!("Exported PRAM to '{}'.", dst.display());
+                }
+            }
+            (DialogId::ExportTrace(slug), DialogAnswer::Path(Some(dst))) => {
+                if let Some(vm) = self.runtime.live(&slug) {
+                    match fs::write(&dst, &vm.trace_text) {
+                        Ok(()) => {
+                            self.status_message = format!("Exported trace to '{}'.", dst.display());
+                        }
+                        Err(err) => {
+                            self.emit_error("Export Trace Failed", err.to_string(), effects)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn selected_is_active_display(&self) -> bool {
+        self.selected_slug
+            .as_deref()
+            .and_then(|s| self.runtime.state_of(s))
+            .is_some_and(|st| st != VmState::Stopped)
+    }
+
+    fn forward_input_events(&mut self, events: Vec<HostInputEvent>) {
+        if let Some(slug) = self.selected_slug.clone() {
+            for ev in events {
+                self.runtime.send_input(&slug, ev);
+            }
+        }
+    }
+
+    fn release_capture_into(&mut self, effects: &mut Vec<Effect>) {
+        let released = self.capture.set_captured(false);
+        self.forward_input_events(released);
+        effects.push(Effect::SetCapture(false));
+    }
+
+    fn emit_error(&mut self, title: &str, body: String, effects: &mut Vec<Effect>) {
+        self.status_message = body.clone();
+        effects.push(Effect::Alert {
+            title: title.to_owned(),
+            body,
+            is_error: true,
+        });
+    }
+}
+
+fn file_summary(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(m) => format!("Managed ({})", format_bytes(m.len())),
+        Err(_) => "Managed (clean)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopWake;
+    impl WakeSink for NoopWake {
+        fn wake(&self) {}
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "rustyppc-ctrl-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn controller_wizard_settings_clone_delete_and_command_enablement_flow() {
+        let root = temp_root("flow");
+        let mut ctrl = AppController::new(root.clone(), Arc::new(NoopWake)).expect("init ctrl");
+
+        // Empty library starts on Welcome view with PowerOn disabled.
+        assert!(matches!(ctrl.right_pane(), RightPaneView::Welcome));
+        assert!(!ctrl.command_state(CommandId::PowerOn).enabled.is_enabled());
+        assert_eq!(ctrl.theme_mode(), ThemeMode::System);
+
+        // Open New Machine wizard and create a Gossamer VM.
+        let eff = ctrl.apply(AppAction::Command(CommandId::NewMachine));
+        assert!(eff.contains(&Effect::OpenSubWindow(SubWindow::NewMachineWizard)));
+        assert_eq!(ctrl.wizard_step(), Some(WizardStep::Machine));
+
+        let _ = ctrl.apply(AppAction::WizardNext);
+        assert_eq!(ctrl.wizard_step(), Some(WizardStep::Hardware));
+        let _ = ctrl.apply(AppAction::WizardFieldChanged(
+            FieldId::DimmSlots,
+            FieldValue::DimmSlot { slot: 0, mib: 128 },
+        ));
+        let _ = ctrl.apply(AppAction::WizardFieldChanged(
+            FieldId::DimmSlots,
+            FieldValue::DimmSlot { slot: 1, mib: 128 },
+        ));
+        let _ = ctrl.apply(AppAction::WizardNext);
+        let _ = ctrl.apply(AppAction::WizardNext);
+        let _ = ctrl.apply(AppAction::WizardFieldChanged(
+            FieldId::VmName,
+            FieldValue::Text("G3 Test Box".to_owned()),
+        ));
+        let eff = ctrl.apply(AppAction::WizardFinish);
+        assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::NewMachineWizard)));
+        assert_eq!(ctrl.selected_slug(), Some("g3-test-box"));
+
+        // Stopped VM renders VMware-style Summary view with 256 MiB dual-DIMM RAM.
+        match ctrl.right_pane() {
+            RightPaneView::Summary(sum) => {
+                assert_eq!(sum.name, "G3 Test Box");
+                assert_eq!(sum.ram_mib, 256);
+                assert_eq!(sum.dimm_mib, vec![128, 128, 0]);
+            }
+            other => panic!("expected Summary view, got {other:?}"),
+        }
+        assert!(ctrl.command_state(CommandId::PowerOn).enabled.is_enabled());
+        assert!(
+            ctrl.command_state(CommandId::BootToOpenFirmware)
+                .enabled
+                .is_enabled()
+        );
+        assert!(!ctrl.command_state(CommandId::Pause).enabled.is_enabled());
+
+        // Settings editor updates Debug.fast_idle and persists.
+        let _ = ctrl.apply(AppAction::Command(CommandId::OpenSettings));
+        let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Debug));
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::FastIdle,
+            FieldValue::Bool(true),
+        ));
+        let eff = ctrl.apply(AppAction::SettingsSave);
+        assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::MachineSettings)));
+
+        // Clone VM creates a second independent entry.
+        let _ = ctrl.apply(AppAction::Command(CommandId::DuplicateMachine));
+        assert_eq!(ctrl.sidebar_rows().len(), 2);
+
+        // Delete requests explicit Confirm effect first; confirming removes it.
+        let eff = ctrl.apply(AppAction::Command(CommandId::DeleteMachine));
+        let confirm_id = eff
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Confirm { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("delete must ask for confirmation");
+        let _ = ctrl.apply(AppAction::DialogResult(
+            confirm_id,
+            DialogAnswer::Confirmed(true),
+        ));
+        assert_eq!(ctrl.sidebar_rows().len(), 1);
+
+        ctrl.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

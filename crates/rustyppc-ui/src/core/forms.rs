@@ -1,0 +1,915 @@
+//! Toolkit-agnostic declarative form models for New Machine Wizard and Machine Settings.
+//!
+//! Controllers construct pure-data [`FormSection`] / [`FormField`] trees directly from
+//! `MachineCatalog`, `DeviceCatalog`, and [`rustyppc_machine::validate::validate_spec`] so every
+//! native OS shell renders each field kind once without duplicating hardware validation rules.
+
+use std::fs;
+use std::path::Path;
+
+use rustyppc_machine::catalog::device::DeviceCatalog;
+use rustyppc_machine::catalog::machine::{MachineCatalog, MachineDescriptor};
+use rustyppc_machine::validate::validate_spec;
+
+use crate::core::store::{
+    FilterMode, RomCheck, ScaleMode, SerialBackendKind, VmLibrary, VmProfile, format_bytes,
+    split_dimms_for_ram, validate_rom_path,
+};
+
+/// Availability state of a command, menu item, toolbar button, or form field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enabled {
+    Yes,
+    No(&'static str),
+}
+
+impl Enabled {
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Yes)
+    }
+
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Yes => None,
+            Self::No(r) => Some(r),
+        }
+    }
+}
+
+/// Stable identifier linking a rendered shell widget back to a controller action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FieldId {
+    VmName,
+    VmNotes,
+    MachineBoard,
+    CpuModel,
+    DimmSlots,
+    RomPath,
+    ScaleMode,
+    FilterMode,
+    SerialABackend,
+    SerialATcpPort,
+    SerialALogPath,
+    FastIdle,
+    GdbPort,
+    NvramState,
+    PramState,
+}
+
+/// Secondary button identifier inside an [`FieldKind::ActionRow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FieldActionId {
+    ResetNvram,
+    ImportNvram,
+    ExportNvram,
+    ResetPram,
+    ImportPram,
+    ExportPram,
+}
+
+/// One clickable action inside a managed-state row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldAction {
+    pub id: FieldActionId,
+    pub label: &'static str,
+    pub enabled: Enabled,
+}
+
+/// Visual tone for inline field validation hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Neutral,
+    Ok,
+    Warn,
+    Error,
+}
+
+/// Optional inline status badge shown under a field (such as ROM size validation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldStatus {
+    pub tone: StatusTone,
+    pub text: String,
+}
+
+/// Choice item for [`FieldKind::Select`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+    pub subtitle: Option<String>,
+}
+
+/// Declarative widget kind rendered natively by each OS shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldKind {
+    Text {
+        value: String,
+        placeholder: &'static str,
+        multiline: bool,
+    },
+    PathPicker {
+        value: String,
+        placeholder: &'static str,
+        browse_label: &'static str,
+        status: Option<FieldStatus>,
+    },
+    Select {
+        options: Vec<SelectOption>,
+        selected: usize,
+    },
+    IntNumber {
+        value: u32,
+        min: u32,
+        max: u32,
+    },
+    Checkbox {
+        checked: bool,
+    },
+    DimmEditor {
+        dimms: Vec<u32>,
+        allowed_dimm_mib: Vec<u32>,
+        min_total_mib: u32,
+        max_total_mib: u32,
+        error: Option<String>,
+    },
+    ActionRow {
+        status: String,
+        actions: Vec<FieldAction>,
+    },
+    ReadOnly {
+        value: String,
+    },
+}
+
+/// Single labeled form field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormField {
+    pub id: FieldId,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub enabled: Enabled,
+    pub kind: FieldKind,
+}
+
+/// Logical group of related form fields rendered as a card/section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormSection {
+    pub title: &'static str,
+    pub fields: Vec<FormField>,
+}
+
+/// Settings sidebar categories for the Machine Settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsCategory {
+    General,
+    System,
+    Firmware,
+    Display,
+    Devices,
+    ExpansionSlots,
+    Debug,
+}
+
+impl SettingsCategory {
+    pub const ALL: [Self; 7] = [
+        Self::General,
+        Self::System,
+        Self::Firmware,
+        Self::Display,
+        Self::Devices,
+        Self::ExpansionSlots,
+        Self::Debug,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::System => "System",
+            Self::Firmware => "Firmware & NVRAM",
+            Self::Display => "Display",
+            Self::Devices => "Serial Devices",
+            Self::ExpansionSlots => "Expansion Slots",
+            Self::Debug => "Debug",
+        }
+    }
+}
+
+/// Step index in the New Machine creation wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WizardStep {
+    Machine,
+    Hardware,
+    Firmware,
+    Identity,
+}
+
+impl WizardStep {
+    pub const ALL: [Self; 4] = [
+        Self::Machine,
+        Self::Hardware,
+        Self::Firmware,
+        Self::Identity,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Machine => "1. Machine",
+            Self::Hardware => "2. Hardware",
+            Self::Firmware => "3. Firmware",
+            Self::Identity => "4. Name & Create",
+        }
+    }
+
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::Machine => Some(Self::Hardware),
+            Self::Hardware => Some(Self::Firmware),
+            Self::Firmware => Some(Self::Identity),
+            Self::Identity => None,
+        }
+    }
+
+    pub const fn prev(self) -> Option<Self> {
+        match self {
+            Self::Machine => None,
+            Self::Hardware => Some(Self::Machine),
+            Self::Firmware => Some(Self::Hardware),
+            Self::Identity => Some(Self::Firmware),
+        }
+    }
+}
+
+/// Mutable draft held while the New Machine wizard is open.
+#[derive(Debug, Clone)]
+pub struct WizardDraft {
+    pub step: WizardStep,
+    pub profile: VmProfile,
+}
+
+impl WizardDraft {
+    pub fn new(machines: &MachineCatalog) -> Self {
+        let mut profile = VmProfile::default();
+        if let Some(first) = machines.iter().next() {
+            profile.vm.name = first.name.to_owned();
+            profile.hardware.machine_id = first.id.0.to_owned();
+            if let Some(&cpu) = first.cpu.allowed_models.first() {
+                profile.hardware.cpu_model = cpu.to_owned();
+            }
+            let target_mib = 128u32.clamp(first.memory.min_total_mib, first.memory.max_total_mib);
+            if let Ok(dimms) = split_dimms_for_ram(target_mib, &first.memory) {
+                profile.hardware.dimm_mib = dimms;
+            }
+        }
+        Self {
+            step: WizardStep::Machine,
+            profile,
+        }
+    }
+}
+
+/// Live validation summary shown in Wizard / Settings footers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormValidation {
+    pub tone: StatusTone,
+    pub can_submit: bool,
+    pub message: String,
+}
+
+/// Validates a draft [`VmProfile`] against `MachineCatalog`, `DeviceCatalog`, and ROM presence.
+pub fn validate_profile_draft(
+    draft: &VmProfile,
+    vm_dir: Option<&Path>,
+    machines: &MachineCatalog,
+    devices: &DeviceCatalog,
+) -> FormValidation {
+    if draft.vm.name.trim().is_empty() {
+        return FormValidation {
+            tone: StatusTone::Error,
+            can_submit: false,
+            message: "Machine name cannot be empty.".to_owned(),
+        };
+    }
+    if draft.hardware.dimm_mib.is_empty() || draft.hardware.total_ram_mib() == 0 {
+        return FormValidation {
+            tone: StatusTone::Error,
+            can_submit: false,
+            message: "Memory configuration is invalid for the selected board.".to_owned(),
+        };
+    }
+
+    let resolved_rom = match vm_dir {
+        Some(dir) => draft.resolved_rom_path(dir),
+        None => {
+            let trimmed = draft.firmware.rom_path.trim();
+            (!trimmed.is_empty()).then(|| Path::new(trimmed).to_path_buf())
+        }
+    };
+    let rom_size = resolved_rom
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .filter(fs::Metadata::is_file)
+        .map(|m| m.len() as usize);
+
+    let spec = draft.to_machine_spec(rom_size);
+    match validate_spec(&spec, machines, devices) {
+        Ok(_) => FormValidation {
+            tone: StatusTone::Ok,
+            can_submit: true,
+            message: "Configuration valid.".to_owned(),
+        },
+        Err(errs) => {
+            // Allow saving a profile even before the user has pointed to a ROM image.
+            let only_rom_missing = errs.iter().all(|e| {
+                matches!(
+                    e,
+                    rustyppc_machine::validate::ValidationError::MissingRequiredRom { .. }
+                )
+            });
+            let msg = if only_rom_missing {
+                "No ROM configured yet (can be added later in Settings).".to_owned()
+            } else {
+                errs.first()
+                    .map_or_else(|| "Invalid configuration.".to_owned(), ToString::to_string)
+            };
+            FormValidation {
+                tone: if only_rom_missing {
+                    StatusTone::Warn
+                } else {
+                    StatusTone::Error
+                },
+                can_submit: only_rom_missing,
+                message: msg,
+            }
+        }
+    }
+}
+
+/// Builds declarative form sections for the active [`SettingsCategory`].
+pub fn build_settings_sections(
+    draft: &VmProfile,
+    category: SettingsCategory,
+    is_live: bool,
+    lib: &VmLibrary,
+    machines: &MachineCatalog,
+    devices: &DeviceCatalog,
+) -> Vec<FormSection> {
+    let hw_enabled = if is_live {
+        Enabled::No("Power off the VM to change hardware settings.")
+    } else {
+        Enabled::Yes
+    };
+    let desc = machines.get(&draft.hardware.machine_id);
+    let vm_dir = lib.vm_dir(&draft.slug);
+
+    match category {
+        SettingsCategory::General => vec![FormSection {
+            title: "Identity",
+            fields: vec![
+                FormField {
+                    id: FieldId::VmName,
+                    label: "Display Name",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Text {
+                        value: draft.vm.name.clone(),
+                        placeholder: "Power Macintosh G3",
+                        multiline: false,
+                    },
+                },
+                FormField {
+                    id: FieldId::VmNotes,
+                    label: "Notes",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Text {
+                        value: draft.vm.notes.clone(),
+                        placeholder: "Optional notes...",
+                        multiline: true,
+                    },
+                },
+            ],
+        }],
+        SettingsCategory::System => {
+            let Some(desc) = desc else {
+                return vec![FormSection {
+                    title: "Unknown Machine",
+                    fields: vec![FormField {
+                        id: FieldId::MachineBoard,
+                        label: "Board ID",
+                        help: "Board is not registered in the current catalog.",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ReadOnly {
+                            value: draft.hardware.machine_id.clone(),
+                        },
+                    }],
+                }];
+            };
+            let cpu_options: Vec<SelectOption> = desc
+                .cpu
+                .allowed_models
+                .iter()
+                .map(|&m| SelectOption {
+                    value: m.to_owned(),
+                    label: m.to_owned(),
+                    subtitle: None,
+                })
+                .collect();
+            let cpu_sel = desc
+                .cpu
+                .allowed_models
+                .iter()
+                .position(|&m| m == draft.hardware.cpu_model)
+                .unwrap_or(0);
+            let dimms = normalized_dimms(&draft.hardware.dimm_mib, desc.memory.dimm_slots);
+            let dimm_err = check_dimm_topology(&dimms, desc);
+
+            vec![
+                FormSection {
+                    title: "Motherboard & Processor",
+                    fields: vec![
+                        FormField {
+                            id: FieldId::MachineBoard,
+                            label: "Machine",
+                            help: "",
+                            enabled: Enabled::Yes,
+                            kind: FieldKind::ReadOnly {
+                                value: format!("{} ({}, {:?})", desc.name, desc.year, desc.family),
+                            },
+                        },
+                        FormField {
+                            id: FieldId::CpuModel,
+                            label: "Processor Model",
+                            help: "",
+                            enabled: hw_enabled,
+                            kind: FieldKind::Select {
+                                options: cpu_options,
+                                selected: cpu_sel,
+                            },
+                        },
+                    ],
+                },
+                FormSection {
+                    title: "Memory (DIMM Slots)",
+                    fields: vec![FormField {
+                        id: FieldId::DimmSlots,
+                        label: "DIMM Modules",
+                        help: "",
+                        enabled: hw_enabled,
+                        kind: FieldKind::DimmEditor {
+                            dimms,
+                            allowed_dimm_mib: desc.memory.allowed_dimm_mib.to_vec(),
+                            min_total_mib: desc.memory.min_total_mib,
+                            max_total_mib: desc.memory.max_total_mib,
+                            error: dimm_err,
+                        },
+                    }],
+                },
+            ]
+        }
+        SettingsCategory::Firmware => {
+            let resolved = draft.resolved_rom_path(&vm_dir);
+            let rom_status =
+                desc.map(|d| rom_check_to_status(validate_rom_path(resolved.as_deref(), d)));
+            let nv_path = lib.nvram_path(&draft.slug);
+            let pr_path = lib.pram_path(&draft.slug);
+
+            vec![
+                FormSection {
+                    title: "System Firmware ROM",
+                    fields: vec![FormField {
+                        id: FieldId::RomPath,
+                        label: "ROM Image",
+                        help: "",
+                        enabled: hw_enabled,
+                        kind: FieldKind::PathPicker {
+                            value: draft.firmware.rom_path.clone(),
+                            placeholder: "Select firmware ROM image...",
+                            browse_label: "Browse...",
+                            status: rom_status,
+                        },
+                    }],
+                },
+                FormSection {
+                    title: "Battery-Backed State",
+                    fields: vec![
+                        managed_state_field(
+                            FieldId::NvramState,
+                            "NVRAM",
+                            &nv_path,
+                            is_live,
+                            FieldActionId::ResetNvram,
+                            FieldActionId::ImportNvram,
+                            FieldActionId::ExportNvram,
+                        ),
+                        managed_state_field(
+                            FieldId::PramState,
+                            "PRAM",
+                            &pr_path,
+                            is_live,
+                            FieldActionId::ResetPram,
+                            FieldActionId::ImportPram,
+                            FieldActionId::ExportPram,
+                        ),
+                    ],
+                },
+            ]
+        }
+        SettingsCategory::Display => vec![FormSection {
+            title: "Viewport & Scaling",
+            fields: vec![
+                FormField {
+                    id: FieldId::ScaleMode,
+                    label: "Scaling Mode",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Select {
+                        options: ScaleMode::ALL
+                            .iter()
+                            .map(|m| SelectOption {
+                                value: format!("{m:?}"),
+                                label: m.label().to_owned(),
+                                subtitle: None,
+                            })
+                            .collect(),
+                        selected: ScaleMode::ALL
+                            .iter()
+                            .position(|&m| m == draft.display.scale_mode)
+                            .unwrap_or(0),
+                    },
+                },
+                FormField {
+                    id: FieldId::FilterMode,
+                    label: "Sampling Filter",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Select {
+                        options: FilterMode::ALL
+                            .iter()
+                            .map(|m| SelectOption {
+                                value: format!("{m:?}"),
+                                label: m.label().to_owned(),
+                                subtitle: None,
+                            })
+                            .collect(),
+                        selected: FilterMode::ALL
+                            .iter()
+                            .position(|&m| m == draft.display.filter_mode)
+                            .unwrap_or(0),
+                    },
+                },
+            ],
+        }],
+        SettingsCategory::Devices => {
+            let mut fields = vec![FormField {
+                id: FieldId::SerialABackend,
+                label: "Serial Port A (SCC / ttya)",
+                help: "",
+                enabled: hw_enabled,
+                kind: FieldKind::Select {
+                    options: SerialBackendKind::ALL
+                        .iter()
+                        .map(|k| SelectOption {
+                            value: format!("{k:?}"),
+                            label: k.label().to_owned(),
+                            subtitle: None,
+                        })
+                        .collect(),
+                    selected: SerialBackendKind::ALL
+                        .iter()
+                        .position(|&k| k == draft.devices.serial_a.backend)
+                        .unwrap_or(1),
+                },
+            }];
+            if draft.devices.serial_a.backend == SerialBackendKind::Tcp {
+                fields.push(FormField {
+                    id: FieldId::SerialATcpPort,
+                    label: "TCP Port (127.0.0.1)",
+                    help: "",
+                    enabled: hw_enabled,
+                    kind: FieldKind::IntNumber {
+                        value: u32::from(draft.devices.serial_a.tcp_port),
+                        min: 1024,
+                        max: 65535,
+                    },
+                });
+            }
+            if draft.devices.serial_a.backend == SerialBackendKind::File {
+                fields.push(FormField {
+                    id: FieldId::SerialALogPath,
+                    label: "Log File Path",
+                    help: "",
+                    enabled: hw_enabled,
+                    kind: FieldKind::PathPicker {
+                        value: draft.devices.serial_a.log_path.clone(),
+                        placeholder: "(default: serial-a.log in VM folder)",
+                        browse_label: "Browse...",
+                        status: None,
+                    },
+                });
+            }
+            vec![FormSection {
+                title: "Serial Ports",
+                fields,
+            }]
+        }
+        SettingsCategory::ExpansionSlots => {
+            let Some(desc) = desc else {
+                return Vec::new();
+            };
+            let fields = desc
+                .slots
+                .iter()
+                .map(|slot| {
+                    let compat = devices.compatible_for_slot(slot.bus, slot.allowed_categories);
+                    let value = if compat.is_empty() {
+                        format!("{} — Empty (no expansion cards registered yet)", slot.bus.0)
+                    } else {
+                        let names: Vec<&str> = compat.iter().map(|d| d.name).collect();
+                        format!("{} — Compatible: {}", slot.bus.0, names.join(", "))
+                    };
+                    FormField {
+                        id: FieldId::MachineBoard,
+                        label: slot.label,
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ReadOnly { value },
+                    }
+                })
+                .collect();
+            vec![FormSection {
+                title: "Board Expansion Slots",
+                fields,
+            }]
+        }
+        SettingsCategory::Debug => vec![FormSection {
+            title: "Execution & Remote Debugging",
+            fields: vec![
+                FormField {
+                    id: FieldId::FastIdle,
+                    label: "Fast-forward idle periods",
+                    help: "",
+                    enabled: hw_enabled,
+                    kind: FieldKind::Checkbox {
+                        checked: draft.debug.fast_idle,
+                    },
+                },
+                FormField {
+                    id: FieldId::GdbPort,
+                    label: "GDB Server TCP Port",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::IntNumber {
+                        value: u32::from(draft.debug.gdb_port),
+                        min: 1024,
+                        max: 65535,
+                    },
+                },
+            ],
+        }],
+    }
+}
+
+/// Builds declarative form sections for one step of the New Machine wizard.
+pub fn build_wizard_sections(draft: &WizardDraft, machines: &MachineCatalog) -> Vec<FormSection> {
+    let list: Vec<&MachineDescriptor> = machines.iter().collect();
+    let desc = machines.get(&draft.profile.hardware.machine_id);
+
+    match draft.step {
+        WizardStep::Machine => {
+            let options: Vec<SelectOption> = list
+                .iter()
+                .map(|d| SelectOption {
+                    value: d.id.0.to_owned(),
+                    label: d.name.to_owned(),
+                    subtitle: Some(format!(
+                        "{} · {:?} · {}–{} MiB RAM ({} slots)",
+                        d.year,
+                        d.family,
+                        d.memory.min_total_mib,
+                        d.memory.max_total_mib,
+                        d.memory.dimm_slots
+                    )),
+                })
+                .collect();
+            let selected = list
+                .iter()
+                .position(|d| d.id.0 == draft.profile.hardware.machine_id)
+                .unwrap_or(0);
+            vec![FormSection {
+                title: "Choose Motherboard",
+                fields: vec![FormField {
+                    id: FieldId::MachineBoard,
+                    label: "Machine Model",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Select { options, selected },
+                }],
+            }]
+        }
+        WizardStep::Hardware => {
+            let Some(desc) = desc else {
+                return Vec::new();
+            };
+            let cpu_options = desc
+                .cpu
+                .allowed_models
+                .iter()
+                .map(|&m| SelectOption {
+                    value: m.to_owned(),
+                    label: m.to_owned(),
+                    subtitle: None,
+                })
+                .collect();
+            let cpu_sel = desc
+                .cpu
+                .allowed_models
+                .iter()
+                .position(|&m| m == draft.profile.hardware.cpu_model)
+                .unwrap_or(0);
+            let dimms = normalized_dimms(&draft.profile.hardware.dimm_mib, desc.memory.dimm_slots);
+            let dimm_err = check_dimm_topology(&dimms, desc);
+            vec![FormSection {
+                title: "Processor & Memory",
+                fields: vec![
+                    FormField {
+                        id: FieldId::CpuModel,
+                        label: "Processor Model",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Select {
+                            options: cpu_options,
+                            selected: cpu_sel,
+                        },
+                    },
+                    FormField {
+                        id: FieldId::DimmSlots,
+                        label: "DIMM Modules",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::DimmEditor {
+                            dimms,
+                            allowed_dimm_mib: desc.memory.allowed_dimm_mib.to_vec(),
+                            min_total_mib: desc.memory.min_total_mib,
+                            max_total_mib: desc.memory.max_total_mib,
+                            error: dimm_err,
+                        },
+                    },
+                ],
+            }]
+        }
+        WizardStep::Firmware => {
+            let trimmed = draft.profile.firmware.rom_path.trim();
+            let rom_path = (!trimmed.is_empty()).then(|| Path::new(trimmed));
+            let status = desc.map(|d| rom_check_to_status(validate_rom_path(rom_path, d)));
+            vec![FormSection {
+                title: "System Firmware ROM",
+                fields: vec![FormField {
+                    id: FieldId::RomPath,
+                    label: "ROM File",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::PathPicker {
+                        value: draft.profile.firmware.rom_path.clone(),
+                        placeholder: "Path to firmware ROM image...",
+                        browse_label: "Browse...",
+                        status,
+                    },
+                }],
+            }]
+        }
+        WizardStep::Identity => vec![FormSection {
+            title: "Name & Summary",
+            fields: vec![
+                FormField {
+                    id: FieldId::VmName,
+                    label: "Virtual Machine Name",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Text {
+                        value: draft.profile.vm.name.clone(),
+                        placeholder: "Beige G3 — Mac OS 9.2.2",
+                        multiline: false,
+                    },
+                },
+                FormField {
+                    id: FieldId::VmNotes,
+                    label: "Notes (optional)",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Text {
+                        value: draft.profile.vm.notes.clone(),
+                        placeholder: "Optional notes...",
+                        multiline: true,
+                    },
+                },
+            ],
+        }],
+    }
+}
+
+fn managed_state_field(
+    id: FieldId,
+    label: &'static str,
+    path: &Path,
+    is_live: bool,
+    reset_id: FieldActionId,
+    import_id: FieldActionId,
+    export_id: FieldActionId,
+) -> FormField {
+    let exists = path.is_file();
+    let status = match fs::metadata(path) {
+        Ok(m) => format!("Present ({})", format_bytes(m.len())),
+        Err(_) => "Clean (created on first power-off)".to_owned(),
+    };
+    FormField {
+        id,
+        label,
+        help: "",
+        enabled: Enabled::Yes,
+        kind: FieldKind::ActionRow {
+            status,
+            actions: vec![
+                FieldAction {
+                    id: reset_id,
+                    label: "Reset",
+                    enabled: if is_live {
+                        Enabled::No("Power off the VM first.")
+                    } else if !exists {
+                        Enabled::No("Already at factory blank state.")
+                    } else {
+                        Enabled::Yes
+                    },
+                },
+                FieldAction {
+                    id: import_id,
+                    label: "Import...",
+                    enabled: if is_live {
+                        Enabled::No("Power off the VM first.")
+                    } else {
+                        Enabled::Yes
+                    },
+                },
+                FieldAction {
+                    id: export_id,
+                    label: "Export...",
+                    enabled: if exists {
+                        Enabled::Yes
+                    } else {
+                        Enabled::No("No saved file exists yet.")
+                    },
+                },
+            ],
+        },
+    }
+}
+
+fn normalized_dimms(raw: &[u32], slots: usize) -> Vec<u32> {
+    let mut out = raw.to_vec();
+    out.resize(slots, 0);
+    out
+}
+
+fn check_dimm_topology(dimms: &[u32], desc: &MachineDescriptor) -> Option<String> {
+    let total: u32 = dimms.iter().copied().sum();
+    if total < desc.memory.min_total_mib {
+        return Some(format!(
+            "Total RAM ({total} MiB) is below board minimum ({} MiB).",
+            desc.memory.min_total_mib
+        ));
+    }
+    if total > desc.memory.max_total_mib {
+        return Some(format!(
+            "Total RAM ({total} MiB) exceeds board maximum ({} MiB).",
+            desc.memory.max_total_mib
+        ));
+    }
+    for (i, &mib) in dimms.iter().enumerate() {
+        if !desc.memory.allowed_dimm_mib.contains(&mib) {
+            return Some(format!(
+                "Slot {i} size ({mib} MiB) is not supported by this board."
+            ));
+        }
+    }
+    None
+}
+
+fn rom_check_to_status(check: RomCheck) -> FieldStatus {
+    match check {
+        RomCheck::Valid { size_bytes } => FieldStatus {
+            tone: StatusTone::Ok,
+            text: format!("Ready ({})", format_bytes(size_bytes as u64)),
+        },
+        RomCheck::OptionalEmpty => FieldStatus {
+            tone: StatusTone::Neutral,
+            text: "No ROM selected (optional for this board).".to_owned(),
+        },
+        RomCheck::MissingRequired => FieldStatus {
+            tone: StatusTone::Warn,
+            text: "No ROM selected yet — configure before powering on.".to_owned(),
+        },
+        RomCheck::Error(msg) => FieldStatus {
+            tone: StatusTone::Error,
+            text: msg,
+        },
+    }
+}

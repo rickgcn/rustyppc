@@ -8,7 +8,9 @@ members = [
     "crates/rustyppc-machine",
     "crates/rustyppc-vmm",
     "crates/rustyppc-cli",
+    "crates/rustyppc-ui",
 ]
+default-members = ["crates/rustyppc-ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +21,13 @@ license = "BSD-3-Clause"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+directories = "6"
+embed-resource = "3"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+windows = "0.62"
+windows-numerics = "0.3"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

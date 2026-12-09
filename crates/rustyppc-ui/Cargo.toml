@@ -1,0 +1,47 @@
+[package]
+name = "rustyppc-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+
+[dependencies]
+directories = { workspace = true }
+png = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+rustyppc-debug = { path = "../rustyppc-debug" }
+rustyppc-devices = { path = "../rustyppc-devices" }
+rustyppc-machine = { path = "../rustyppc-machine" }
+rustyppc-vmm = { path = "../rustyppc-vmm" }
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = { workspace = true }
+
+[lints]
+workspace = true
