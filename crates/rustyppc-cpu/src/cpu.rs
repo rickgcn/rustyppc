@@ -1,9 +1,13 @@
 //! Top-level processor wrapper and execution step status shared across `PowerPC` word sizes.
 
+use std::sync::Arc;
+
 use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::bus::MemoryBus;
 use rustyppc_core::irq::{CpuId, InterruptController};
 use rustyppc_core::snapshot::{SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable};
+use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::TraceSink;
 
 /// Result of executing a single architectural step on a [`Cpu`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +85,18 @@ impl Cpu {
     pub fn soft_reset(&mut self) {
         match self {
             Self::Ppc32(core) => core.soft_reset(),
+        }
+    }
+
+    pub fn set_trace(&mut self, trace: Arc<dyn TraceSink>) {
+        match self {
+            Self::Ppc32(core) => core.set_trace(trace),
+        }
+    }
+
+    pub fn set_now(&mut self, now: VirtTime) {
+        match self {
+            Self::Ppc32(core) => core.set_now(now),
         }
     }
 }

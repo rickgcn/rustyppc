@@ -9,10 +9,15 @@ pub mod profile;
 pub mod spr;
 pub mod state;
 
+use std::fmt;
+use std::sync::Arc;
+
 use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::bus::MemoryBus;
 use rustyppc_core::irq::{CpuId, InterruptController};
 use rustyppc_core::snapshot::{SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable};
+use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::cpu::StepStatus;
 use crate::ppc::exception::{DeliverOutcome, Exception, mcheck_srr1, msr};
@@ -26,7 +31,7 @@ const IABR_BE: u32 = 1 << 1;
 const IABR_TE: u32 = 1;
 
 /// 32-bit `PowerPC` processor instance parameterized by a static chip profile.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Ppc32Cpu {
     id: CpuId,
     profile: &'static crate::ppc::profile::Ppc32Profile,
@@ -35,6 +40,22 @@ pub struct Ppc32Cpu {
     mcp_pending: bool,
     smi_pending: bool,
     checkstop: bool,
+    now: VirtTime,
+    trace: Arc<dyn TraceSink>,
+}
+
+impl fmt::Debug for Ppc32Cpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ppc32Cpu")
+            .field("id", &self.id)
+            .field("profile", &self.profile)
+            .field("hid1_pll", &self.hid1_pll)
+            .field("state", &self.state)
+            .field("mcp_pending", &self.mcp_pending)
+            .field("smi_pending", &self.smi_pending)
+            .field("checkstop", &self.checkstop)
+            .finish()
+    }
 }
 
 impl Ppc32Cpu {
@@ -55,7 +76,17 @@ impl Ppc32Cpu {
             mcp_pending: false,
             smi_pending: false,
             checkstop: false,
+            now: VirtTime::ZERO,
+            trace: Arc::new(NullTrace),
         }
+    }
+
+    pub fn set_trace(&mut self, trace: Arc<dyn TraceSink>) {
+        self.trace = trace;
+    }
+
+    pub fn set_now(&mut self, now: VirtTime) {
+        self.now = now;
     }
 
     pub fn id(&self) -> CpuId {
@@ -200,6 +231,24 @@ impl Ppc32Cpu {
         // 5. Decode and execute.
         let pre_msr = self.state.msr;
         let outcome = crate::ppc::exec::execute(&mut self.state, self.profile, pc, Insn(word), bus);
+        let post_msr = self.state.msr;
+        if ((pre_msr ^ post_msr) & (msr::IR | msr::DR)) != 0
+            && self
+                .trace
+                .is_enabled(TraceSubsystem::MMU, TraceLevel::Debug)
+        {
+            let ir = u8::from((post_msr & msr::IR) != 0);
+            let dr = u8::from((post_msr & msr::DR) != 0);
+            self.trace.record(
+                self.now,
+                Some(self.id),
+                TraceSubsystem::MMU,
+                TraceLevel::Debug,
+                TraceKind::Text(format!(
+                    "MMU translation IR={ir} DR={dr} (pc={pc:#010X} msr={post_msr:#010X})"
+                )),
+            );
+        }
 
         // 6. Commit PC, handle post-instruction Trace (`0x00D00`), and account cycles.
         match outcome {
@@ -240,7 +289,33 @@ impl Ppc32Cpu {
     }
 
     fn deliver_and_retire(&mut self, exc: Exception, resume_pc: u32) -> StepStatus {
-        match crate::ppc::exception::deliver(&mut self.state, exc, resume_pc) {
+        let outcome = crate::ppc::exception::deliver(&mut self.state, exc, resume_pc);
+        let level = match (&outcome, exc) {
+            (DeliverOutcome::Checkstop, _) => TraceLevel::Error,
+            (_, Exception::MachineCheck { .. }) => TraceLevel::Warn,
+            _ => TraceLevel::Debug,
+        };
+        if self.trace.is_enabled(TraceSubsystem::EXC, level) {
+            let vector_base = if (self.state.msr & msr::IP) != 0 {
+                0xFFF0_0000
+            } else {
+                0x0000_0000
+            };
+            self.trace.record(
+                self.now,
+                Some(self.id),
+                TraceSubsystem::EXC,
+                level,
+                TraceKind::Exception {
+                    vector: vector_base | exc.vector_offset(),
+                    srr0: self.state.srr0,
+                    srr1: self.state.srr1,
+                    dar: self.state.dar,
+                    dsisr: self.state.dsisr,
+                },
+            );
+        }
+        match outcome {
             DeliverOutcome::Vectored => {
                 self.state.cycles = self.state.cycles.wrapping_add(1);
                 StepStatus::Retired { cycles: 1 }
