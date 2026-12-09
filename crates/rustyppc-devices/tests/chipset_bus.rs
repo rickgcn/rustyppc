@@ -12,6 +12,8 @@ use rustyppc_core::snapshot::{
 };
 use rustyppc_core::time::VirtTime;
 use rustyppc_devices::bridge::grackle::{Grackle, GrackleWindow, PCI_MEM_BASE};
+use rustyppc_devices::i2c::I2cBus;
+use rustyppc_devices::i2c::spd::SdramSpdEeprom;
 use rustyppc_devices::irq::heathrow::HeathrowIrq;
 use rustyppc_devices::macio::heathrow::{
     HEATHROW_BAR0_SIZE, HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig, offset,
@@ -224,11 +226,12 @@ fn via_offset(reg_idx: u8) -> u64 {
     offset::VIA1_START + (u64::from(reg_idx) << 9)
 }
 
-fn cuda_exchange_over_mmio(
+fn cuda_exchange_over_mmio_limit(
     grackle: &Grackle,
     pci_mem: &mut GrackleWindow,
     tx: &[u8],
     now: &mut VirtTime,
+    max_rx: Option<usize>,
 ) -> Vec<u8> {
     const BIT_TREQ: u8 = 1 << 3;
     const BIT_TACK: u8 = 1 << 4;
@@ -271,7 +274,9 @@ fn cuda_exchange_over_mmio(
         *now = grackle.next_deadline(*now).expect("cuda rx byte");
         grackle.tick(*now);
         rx.push(heathrow_read_u8(pci_mem, via_offset(via_reg::SR)));
-        if (heathrow_read_u8(pci_mem, via_offset(via_reg::ORB)) & BIT_TREQ) != 0 {
+        if (heathrow_read_u8(pci_mem, via_offset(via_reg::ORB)) & BIT_TREQ) != 0
+            || max_rx.is_some_and(|limit| rx.len() >= limit)
+        {
             break;
         }
         tack ^= BIT_TACK;
@@ -285,11 +290,23 @@ fn cuda_exchange_over_mmio(
     rx
 }
 
+fn cuda_exchange_over_mmio(
+    grackle: &Grackle,
+    pci_mem: &mut GrackleWindow,
+    tx: &[u8],
+    now: &mut VirtTime,
+) -> Vec<u8> {
+    cuda_exchange_over_mmio_limit(grackle, pci_mem, tx, now, None)
+}
+
 #[test]
 fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
     let irq = Arc::new(HeathrowIrq::new());
     let serial_a = Arc::new(Mutex::new(TestSerialState::default()));
     let power = Arc::new(RecordingPowerSink::default());
+
+    let mut i2c_bus = I2cBus::new();
+    assert!(i2c_bus.attach(0x50, Box::new(SdramSpdEeprom::for_pc100_dimm(64).unwrap())));
 
     let grackle = Grackle::new(64);
     let heathrow = Heathrow::new(HeathrowConfig {
@@ -299,6 +316,7 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         power_sink: Some(power.clone()),
         initial_rtc_mac_secs: DEFAULT_RTC_MAC_SECS,
         initial_nvram: None,
+        i2c_bus,
     });
     assert!(grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)));
 
@@ -390,6 +408,27 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
     assert_eq!(
         cuda_exchange_over_mmio(&grackle, &mut pci_mem, &[0x01, 0x07, 0x00, 0x10], &mut now),
         vec![0x01, 0x00, 0x07, 0xFE]
+    );
+    // Read SDRAM SPD bytes [2..=5] at 0xA0/0xA1 via streaming COMBINED_FORMAT_IIC (0x25) and
+    // verify empty slot 0xA2/0xA3 returns Cuda I2C NACK error.
+    assert_eq!(
+        cuda_exchange_over_mmio_limit(
+            &grackle,
+            &mut pci_mem,
+            &[0x01, 0x25, 0xA0, 0x02, 0xA1],
+            &mut now,
+            Some(7)
+        ),
+        vec![0x01, 0x00, 0x25, 0x04, 12, 9, 1]
+    );
+    assert_eq!(
+        cuda_exchange_over_mmio(
+            &grackle,
+            &mut pci_mem,
+            &[0x01, 0x25, 0xA2, 0x02, 0xA3],
+            &mut now
+        ),
+        vec![0x02, 0x05, 0x01, 0x25]
     );
     assert_eq!(
         cuda_exchange_over_mmio(&grackle, &mut pci_mem, &[0x01, 0x0A], &mut now),

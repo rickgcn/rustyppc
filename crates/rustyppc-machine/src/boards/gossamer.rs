@@ -33,6 +33,8 @@ use rustyppc_devices::bridge::grackle::{
     DEFAULT_REVISION_ID, Grackle, config_addr_range, config_data_range, pci_io_range,
     pci_low_mem_range, pci_mem_range,
 };
+use rustyppc_devices::i2c::I2cBus;
+use rustyppc_devices::i2c::spd::SdramSpdEeprom;
 use rustyppc_devices::irq::heathrow::HeathrowIrq;
 use rustyppc_devices::macio::heathrow::{HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig};
 use rustyppc_devices::pmu::PowerSink;
@@ -61,6 +63,8 @@ const BOARD_ID_SIZE: u64 = 0x10;
 /// Gossamer Rev B/C board strap register at `0xFF00_0004`:
 /// desktop family (`0x3`), SDRAM, Audio I/O personality, and `66.82 MHz` bus strap (`bits 3:1 = 6`).
 const GOSSAMER_BOARD_ID: u16 = 0x300C;
+/// Base 7-bit `I2C` slave address for Gossamer's three `SDRAM` `DIMM` `SPD` `EEPROM`s (`0x50..=0x52`).
+const DIMM_SPD_BASE_ADDR7: u8 = 0x50;
 
 const ROM_MIRROR_BASE: u64 = 0xFF80_0000;
 const ROM_MAIN_BASE: u64 = 0xFFC0_0000;
@@ -388,6 +392,23 @@ impl MachineBuilder for GossamerBuilder {
             .unwrap_or_else(|| Box::new(NullSerial));
         let power_sink: Arc<dyn PowerSink> = power.clone();
 
+        let mut i2c_bus = I2cBus::new();
+        for (slot, &dimm_mib) in spec.dimm_mib.iter().enumerate() {
+            if dimm_mib == 0 {
+                continue;
+            }
+            let spd = SdramSpdEeprom::for_pc100_dimm(dimm_mib).ok_or_else(|| {
+                BuildError::InvalidResource(format!(
+                    "unsupported SDRAM DIMM size {dimm_mib} MiB in slot {slot}"
+                ))
+            })?;
+            let addr7 = DIMM_SPD_BASE_ADDR7 + slot as u8;
+            assert!(
+                i2c_bus.attach(addr7, Box::new(spd)),
+                "Gossamer DIMM SPD I2C address 0x{addr7:02x} must be unique"
+            );
+        }
+
         let heathrow = Heathrow::new(HeathrowConfig {
             irq: Arc::clone(&irq),
             serial_a,
@@ -397,6 +418,7 @@ impl MachineBuilder for GossamerBuilder {
                 .initial_rtc_mac_secs
                 .unwrap_or(DEFAULT_RTC_MAC_SECS),
             initial_nvram: resources.nvram.take(),
+            i2c_bus,
         });
 
         let grackle = Grackle::new(DEFAULT_REVISION_ID);
@@ -474,5 +496,23 @@ impl MachineBuilder for GossamerBuilder {
         };
         board.sync_timebase_and_devices();
         Ok(Box::new(board))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_allowed_gossamer_dimm_size_has_a_valid_spd_profile() {
+        for &size_mib in GOSSAMER_DESCRIPTOR.memory.allowed_dimm_mib {
+            if size_mib == 0 {
+                continue;
+            }
+            assert!(
+                SdramSpdEeprom::for_pc100_dimm(size_mib).is_some(),
+                "missing PC100 SPD profile for allowed DIMM size {size_mib} MiB"
+            );
+        }
     }
 }

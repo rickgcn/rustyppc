@@ -37,6 +37,7 @@ use rustyppc_core::snapshot::{
 };
 use rustyppc_core::time::VirtTime;
 
+use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
 use crate::pci::{BarKind, BarSpec, PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
@@ -80,6 +81,7 @@ pub struct HeathrowConfig {
     pub power_sink: Option<Arc<dyn PowerSink>>,
     pub initial_rtc_mac_secs: u32,
     pub initial_nvram: Option<Vec<u8>>,
+    pub i2c_bus: I2cBus,
 }
 
 impl HeathrowConfig {
@@ -92,6 +94,7 @@ impl HeathrowConfig {
             power_sink: None,
             initial_rtc_mac_secs: DEFAULT_RTC_MAC_SECS,
             initial_nvram: None,
+            i2c_bus: I2cBus::new(),
         }
     }
 }
@@ -141,11 +144,12 @@ impl Heathrow {
             line::SCC_A,
             line::SCC_B,
         );
-        let via_cuda = ViaCuda::new(
+        let via_cuda = ViaCuda::with_i2c_bus(
             Some(via_irq),
             line::VIA_CUDA,
             cfg.power_sink,
             cfg.initial_rtc_mac_secs,
+            cfg.i2c_bus,
         );
         let nvram = match cfg.initial_nvram {
             Some(bytes) => HeathrowNvram::from_bytes(&bytes),
