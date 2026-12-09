@@ -352,6 +352,7 @@ name = "rustyppc-cpu"
 version = "0.1.0"
 dependencies = [
  "rustyppc-core",
+ "rustyppc-debug",
 ]
 
 [[package]]
@@ -359,7 +360,6 @@ name = "rustyppc-debug"
 version = "0.1.0"
 dependencies = [
  "rustyppc-core",
- "rustyppc-cpu",
 ]
 
 [[package]]
@@ -367,6 +367,7 @@ name = "rustyppc-devices"
 version = "0.1.0"
 dependencies = [
  "rustyppc-core",
+ "rustyppc-debug",
 ]
 
 [[package]]
@@ -375,6 +376,7 @@ version = "0.1.0"
 dependencies = [
  "rustyppc-core",
  "rustyppc-cpu",
+ "rustyppc-debug",
  "rustyppc-devices",
 ]
 

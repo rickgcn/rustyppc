@@ -31,6 +31,7 @@ use rustyppc_core::time::{ClockDomain, VirtTime};
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
 use rustyppc_cpu::ppc::exception::msr;
 use rustyppc_cpu::ppc::{Ppc32Cpu, mpc750};
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 use rustyppc_devices::adb::AdbBus;
 use rustyppc_devices::adb::keyboard::AdbKeyboard;
 use rustyppc_devices::adb::mouse::AdbMouse;
@@ -202,6 +203,7 @@ pub struct GossamerBoard {
     adb_bus: Arc<Mutex<AdbBus>>,
     nvram: Arc<Mutex<HeathrowNvram>>,
     pram: Arc<Mutex<[u8; PRAM_SIZE]>>,
+    trace: Arc<dyn TraceSink>,
     now: VirtTime,
     cpu_cycles: u64,
     last_tb_tick: u64,
@@ -233,6 +235,8 @@ impl GossamerBoard {
             self.last_tb_tick = tb_tick;
             self.cpu.tick_timebase(delta);
         }
+        self.cpu.set_now(self.now);
+        self.irq.set_now(self.now);
         self.grackle.set_now(self.now);
         if self.grackle.is_tick_due(self.now)
             || (self.io_wake.load(Ordering::Acquire) && self.io_wake.swap(false, Ordering::AcqRel))
@@ -270,6 +274,8 @@ impl Snapshotable for GossamerBoard {
             });
         }
         self.now = VirtTime::from_nanos(reader.read_u64()?);
+        self.cpu.set_now(self.now);
+        self.irq.set_now(self.now);
         self.grackle.set_now(self.now);
         self.cpu_cycles = reader.read_u64()?;
         self.last_tb_tick = reader.read_u64()?;
@@ -358,10 +364,27 @@ impl Machine for GossamerBoard {
 
     fn reset(&mut self, hard: bool) {
         self.power.clear();
+        if self
+            .trace
+            .is_enabled(TraceSubsystem::MACHINE, TraceLevel::Info)
+        {
+            self.trace.record(
+                self.now,
+                None,
+                TraceSubsystem::MACHINE,
+                TraceLevel::Info,
+                TraceKind::Text(format!(
+                    "Gossamer {} reset",
+                    if hard { "hard" } else { "soft" }
+                )),
+            );
+        }
         if hard {
             self.now = VirtTime::ZERO;
             self.cpu_cycles = 0;
             self.last_tb_tick = 0;
+            self.cpu.set_now(VirtTime::ZERO);
+            self.irq.set_now(VirtTime::ZERO);
             self.cpu.hard_reset();
             self.bus.reset_devices(true);
         } else {
@@ -371,6 +394,8 @@ impl Machine for GossamerBoard {
 
     fn inject_input(&mut self, event: HostInputEvent) {
         if self.adb_bus.lock().unwrap().inject_input(event) {
+            self.cpu.set_now(self.now);
+            self.irq.set_now(self.now);
             self.grackle.set_now(self.now);
             self.grackle.tick(self.now);
         }
@@ -420,8 +445,14 @@ impl MachineBuilder for GossamerBuilder {
             .checked_mul(1024 * 1024)
             .ok_or_else(|| BuildError::InvalidResource("RAM capacity overflow".to_string()))?;
 
+        let trace: Arc<dyn TraceSink> = resources
+            .trace
+            .take()
+            .unwrap_or_else(|| Arc::new(NullTrace));
+
         let ram = Arc::new(GuestMemory::new(total_ram_bytes));
         let irq = Arc::new(HeathrowIrq::new());
+        irq.attach_trace(Arc::clone(&trace));
         let power = Arc::new(PowerControl::new());
 
         let io_wake = Arc::new(AtomicBool::new(false));
@@ -471,6 +502,7 @@ impl MachineBuilder for GossamerBuilder {
             initial_pram: resources.pram.take(),
             i2c_bus,
             adb_bus: Arc::clone(&adb_bus),
+            trace: Arc::clone(&trace),
         });
         let nvram = heathrow.nvram_handle();
         let pram = heathrow.pram_handle();
@@ -484,10 +516,12 @@ impl MachineBuilder for GossamerBuilder {
             irq_sink: Some(Arc::clone(&irq) as Arc<dyn rustyppc_core::irq::IrqSink>),
             irq_id: line::ATI_VIDEO,
             display,
+            trace: Arc::clone(&trace),
             ..AtiRageProConfig::default()
         });
 
         let grackle = Grackle::new(DEFAULT_REVISION_ID);
+        grackle.set_trace(Arc::clone(&trace));
         assert!(
             grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)),
             "Heathrow PCI slot 00:10.0 must be free"
@@ -551,7 +585,20 @@ impl MachineBuilder for GossamerBuilder {
         );
 
         let hid1_pll = mpc750::hid1_from_pll_cfg(GOSSAMER_PLL_4X);
-        let cpu = Cpu::ppc32(Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, hid1_pll));
+        let mut cpu = Cpu::ppc32(Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, hid1_pll));
+        cpu.set_trace(Arc::clone(&trace));
+
+        if trace.is_enabled(TraceSubsystem::MACHINE, TraceLevel::Info) {
+            trace.record(
+                VirtTime::ZERO,
+                None,
+                TraceSubsystem::MACHINE,
+                TraceLevel::Info,
+                TraceKind::Text(format!(
+                    "Gossamer board assembled: MPC750 @ 266.67 MHz, {total_ram_mib} MiB SDRAM, 6 MiB ATI Rage Pro"
+                )),
+            );
+        }
 
         let board = GossamerBoard {
             cpu,
@@ -564,6 +611,7 @@ impl MachineBuilder for GossamerBuilder {
             adb_bus,
             nvram,
             pram,
+            trace,
             now: VirtTime::ZERO,
             cpu_cycles: 0,
             last_tb_tick: 0,

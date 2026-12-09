@@ -36,6 +36,7 @@ use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
 use rustyppc_core::time::VirtTime;
+use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::adb::AdbBus;
 use crate::i2c::I2cBus;
@@ -85,6 +86,7 @@ pub struct HeathrowConfig {
     pub initial_pram: Option<Vec<u8>>,
     pub i2c_bus: I2cBus,
     pub adb_bus: Arc<Mutex<AdbBus>>,
+    pub trace: Arc<dyn TraceSink>,
 }
 
 impl HeathrowConfig {
@@ -100,6 +102,7 @@ impl HeathrowConfig {
             initial_pram: None,
             i2c_bus: I2cBus::new(),
             adb_bus: Arc::new(Mutex::new(AdbBus::new())),
+            trace: Arc::new(NullTrace),
         }
     }
 }
@@ -115,6 +118,7 @@ pub struct Heathrow {
     scc: Z8530,
     via_cuda: ViaCuda,
     nvram: Arc<Mutex<HeathrowNvram>>,
+    trace: Arc<dyn TraceSink>,
 }
 
 impl Heathrow {
@@ -142,14 +146,15 @@ impl Heathrow {
 
         let scc_irq: Arc<dyn rustyppc_core::irq::IrqSink> = cfg.irq.clone();
         let via_irq: Arc<dyn rustyppc_core::irq::IrqSink> = cfg.irq.clone();
-        let scc = Z8530::new(
+        let mut scc = Z8530::new(
             cfg.serial_a,
             cfg.serial_b,
             Some(scc_irq),
             line::SCC_A,
             line::SCC_B,
         );
-        let via_cuda = ViaCuda::with_buses(
+        scc.set_trace(Arc::clone(&cfg.trace));
+        let mut via_cuda = ViaCuda::with_buses(
             Some(via_irq),
             line::VIA_CUDA,
             cfg.power_sink,
@@ -158,6 +163,7 @@ impl Heathrow {
             cfg.adb_bus,
             cfg.initial_pram.as_deref(),
         );
+        via_cuda.set_trace(Arc::clone(&cfg.trace));
         let nvram = Arc::new(Mutex::new(match cfg.initial_nvram {
             Some(bytes) => HeathrowNvram::from_bytes(&bytes),
             None => HeathrowNvram::new(),
@@ -173,6 +179,7 @@ impl Heathrow {
             scc,
             via_cuda,
             nvram,
+            trace: cfg.trace,
         }
     }
 
@@ -327,9 +334,66 @@ impl PciDevice for Heathrow {
 
         match offset {
             offset::IRQ_START..=offset::IRQ_END => self.irq.write_reg(offset, size, value),
-            0x0_0034..=0x0_0037 => write_le_word(&mut self.mbcr, offset, size, value),
-            0x0_0038..=0x0_003B => write_le_word(&mut self.fcr, offset, size, value),
-            0x0_003C..=0x0_003F => write_le_word(&mut self.aux_fcr, offset, size, value),
+            0x0_0034..=0x0_0037 => {
+                let prev = self.mbcr;
+                write_le_word(&mut self.mbcr, offset, size, value)?;
+                if self.mbcr != prev
+                    && self
+                        .trace
+                        .is_enabled(TraceSubsystem::MACIO, TraceLevel::Info)
+                {
+                    self.trace.record(
+                        self.now,
+                        None,
+                        TraceSubsystem::MACIO,
+                        TraceLevel::Info,
+                        TraceKind::Text(format!(
+                            "Heathrow MBCR {prev:#010X} -> {:#010X}",
+                            self.mbcr
+                        )),
+                    );
+                }
+                Ok(())
+            }
+            0x0_0038..=0x0_003B => {
+                let prev = self.fcr;
+                write_le_word(&mut self.fcr, offset, size, value)?;
+                if self.fcr != prev
+                    && self
+                        .trace
+                        .is_enabled(TraceSubsystem::MACIO, TraceLevel::Info)
+                {
+                    self.trace.record(
+                        self.now,
+                        None,
+                        TraceSubsystem::MACIO,
+                        TraceLevel::Info,
+                        TraceKind::Text(format!("Heathrow FCR {prev:#010X} -> {:#010X}", self.fcr)),
+                    );
+                }
+                Ok(())
+            }
+            0x0_003C..=0x0_003F => {
+                let prev = self.aux_fcr;
+                write_le_word(&mut self.aux_fcr, offset, size, value)?;
+                if self.aux_fcr != prev
+                    && self
+                        .trace
+                        .is_enabled(TraceSubsystem::MACIO, TraceLevel::Info)
+                {
+                    self.trace.record(
+                        self.now,
+                        None,
+                        TraceSubsystem::MACIO,
+                        TraceLevel::Info,
+                        TraceKind::Text(format!(
+                            "Heathrow AUX_FCR {prev:#010X} -> {:#010X}",
+                            self.aux_fcr
+                        )),
+                    );
+                }
+                Ok(())
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 self.write_escc(ch, is_data, value);
@@ -369,6 +433,7 @@ impl PciDevice for Heathrow {
 
     fn tick(&mut self, now: VirtTime) {
         self.now = now;
+        self.scc.set_now(now);
         self.via_cuda.tick(now);
         self.scc.poll_rx();
     }
