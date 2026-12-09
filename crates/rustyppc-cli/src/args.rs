@@ -20,7 +20,7 @@ pub enum Command {
     /// Lists all registered machine boards and their hardware constraints.
     ListMachines,
     /// Boots a virtual machine from a firmware ROM image.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -37,9 +37,13 @@ pub struct RunArgs {
     #[arg(long)]
     pub rom: PathBuf,
 
-    /// Optional path to an existing NVRAM image file.
+    /// Optional path to a persistent NVRAM image file (created on exit if absent).
     #[arg(long)]
     pub nvram: Option<PathBuf>,
+
+    /// Optional path to a persistent PRAM image file (created on exit if absent).
+    #[arg(long)]
+    pub pram: Option<PathBuf>,
 
     /// Total system RAM in MiB, distributed across the board's DIMM slots.
     #[arg(long, default_value_t = 128)]

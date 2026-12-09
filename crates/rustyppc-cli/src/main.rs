@@ -8,6 +8,8 @@ mod gdb_tcp;
 mod serial;
 
 use std::fs;
+use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
@@ -64,7 +66,7 @@ fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Run(args) => run_vm(&mut vmm, args),
+        Command::Run(args) => run_vm(&mut vmm, *args),
     }
 }
 
@@ -95,10 +97,15 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
     spec.rom_size_bytes = Some(rom_len);
 
     let mut resources = BuildResources::with_rom(Arc::from(rom_bytes));
-    if let Some(nvram_path) = &args.nvram {
-        let nvram_bytes = fs::read(nvram_path)
-            .map_err(|e| format!("failed to read NVRAM '{}': {e}", nvram_path.display()))?;
+    if let Some(nvram_path) = &args.nvram
+        && let Some(nvram_bytes) = read_optional_state_file(nvram_path, "NVRAM")?
+    {
         resources = resources.with_nvram(nvram_bytes);
+    }
+    if let Some(pram_path) = &args.pram
+        && let Some(pram_bytes) = read_optional_state_file(pram_path, "PRAM")?
+    {
+        resources = resources.with_pram(pram_bytes);
     }
     if let Some(rtc_secs) = args.rtc_mac_secs {
         resources = resources.with_rtc(rtc_secs);
@@ -153,7 +160,7 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
             );
         }
 
-        loop {
+        let run_result = loop {
             if let Some(srv) = &mut gdb_server {
                 srv.poll(handle);
             }
@@ -180,9 +187,79 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break Ok(()),
             }
-        }
+        };
+
+        let persist_result = persist_vm_state(handle, args.nvram.as_deref(), args.pram.as_deref());
+        run_result.and(persist_result)
     };
 
     let _ = vmm.destroy_vm(vm_id);
     result
+}
+
+fn read_optional_state_file(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            eprintln!(
+                "[state] {label} file '{}' not found; starting blank and saving on exit",
+                path.display()
+            );
+            Ok(None)
+        }
+        Err(err) => Err(format!(
+            "failed to read {label} '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn persist_vm_state(
+    handle: &rustyppc_vmm::handle::VmHandle,
+    nvram_path: Option<&Path>,
+    pram_path: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(path) = nvram_path
+        && let Some(bytes) = handle
+            .export_nvram()
+            .map_err(|e| format!("failed to export NVRAM: {e}"))?
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create NVRAM directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        fs::write(path, &bytes)
+            .map_err(|e| format!("failed to write NVRAM '{}': {e}", path.display()))?;
+        eprintln!(
+            "[state] saved {} bytes of NVRAM to '{}'",
+            bytes.len(),
+            path.display()
+        );
+    }
+    if let Some(path) = pram_path
+        && let Some(bytes) = handle
+            .export_pram()
+            .map_err(|e| format!("failed to export PRAM: {e}"))?
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create PRAM directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        fs::write(path, &bytes)
+            .map_err(|e| format!("failed to write PRAM '{}': {e}", path.display()))?;
+        eprintln!(
+            "[state] saved {} bytes of PRAM to '{}'",
+            bytes.len(),
+            path.display()
+        );
+    }
+    Ok(())
 }
