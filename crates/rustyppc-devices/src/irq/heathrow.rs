@@ -23,7 +23,7 @@
 //!   owned by sibling modules and the enclosing Heathrow ASIC.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rustyppc_core::bus::{BusFault, BusResult};
@@ -144,6 +144,7 @@ impl IrqBank {
 pub struct HeathrowIrq {
     low: IrqBank,
     high: IrqBank,
+    any_pending: AtomicBool,
     clock_ns: AtomicU64,
     trace: OnceLock<Arc<dyn TraceSink>>,
 }
@@ -172,9 +173,16 @@ impl HeathrowIrq {
         Self {
             low: IrqBank::new(level_mask_low),
             high: IrqBank::new(level_mask_high),
+            any_pending: AtomicBool::new(false),
             clock_ns: AtomicU64::new(0),
             trace: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn refresh_pending(&self) {
+        let pending = self.low.has_pending() || self.high.has_pending();
+        self.any_pending.store(pending, Ordering::Release);
     }
 
     pub fn attach_trace(&self, trace: Arc<dyn TraceSink>) {
@@ -218,6 +226,7 @@ impl HeathrowIrq {
             0x10 | 0x1C | 0x20 | 0x2C => Ok(()), // Events and Levels are read-only.
             0x14 => {
                 let prev = self.high.mask.swap(val, Ordering::AcqRel);
+                self.refresh_pending();
                 if prev != val
                     && let Some(trace) = self.trace.get()
                     && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Debug)
@@ -234,10 +243,12 @@ impl HeathrowIrq {
             }
             0x18 => {
                 self.high.clear_events(val);
+                self.refresh_pending();
                 Ok(())
             }
             0x24 => {
                 let prev = self.low.mask.swap(val, Ordering::AcqRel);
+                self.refresh_pending();
                 if prev != val
                     && let Some(trace) = self.trace.get()
                     && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Debug)
@@ -254,6 +265,7 @@ impl HeathrowIrq {
             }
             0x28 => {
                 self.low.clear_events(val);
+                self.refresh_pending();
                 Ok(())
             }
             _ => Err(BusFault::Unmapped),
@@ -275,12 +287,15 @@ impl HeathrowIrq {
             });
         }
         self.low.load_state(reader)?;
-        self.high.load_state(reader)
+        self.high.load_state(reader)?;
+        self.refresh_pending();
+        Ok(())
     }
 
     pub fn reset_shared(&self) {
         self.low.reset();
         self.high.reset();
+        self.any_pending.store(false, Ordering::Release);
     }
 }
 
@@ -291,6 +306,7 @@ impl IrqSink for HeathrowIrq {
         } else if irq.0 < 64 {
             self.high.set_level(1u32 << (irq.0 - 32), high);
         }
+        self.refresh_pending();
         if let Some(trace) = self.trace.get()
             && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Trace)
         {
@@ -310,6 +326,7 @@ impl IrqSink for HeathrowIrq {
         } else if irq.0 < 64 {
             self.high.pulse(1u32 << (irq.0 - 32));
         }
+        self.refresh_pending();
         if let Some(trace) = self.trace.get()
             && trace.is_enabled(TraceSubsystem::IRQ, TraceLevel::Trace)
         {
@@ -340,8 +357,9 @@ impl Snapshotable for HeathrowIrq {
 }
 
 impl InterruptController for HeathrowIrq {
+    #[inline]
     fn is_pending_for(&self, cpu: CpuId) -> bool {
-        cpu == CpuId(0) && (self.low.has_pending() || self.high.has_pending())
+        cpu == CpuId(0) && self.any_pending.load(Ordering::Acquire)
     }
 
     fn acknowledge(&mut self, cpu: CpuId) -> Option<IrqId> {

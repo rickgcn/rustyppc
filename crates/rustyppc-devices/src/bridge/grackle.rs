@@ -411,8 +411,15 @@ impl Grackle {
 
     /// Lock-free check returning `true` when at least one attached PCI device has a deadline due
     /// at or before `now`.
+    #[inline]
     pub fn is_tick_due(&self, now: VirtTime) -> bool {
         now.as_nanos() >= self.next_deadline_ns.load(Ordering::Acquire)
+    }
+
+    /// Returns the cached earliest PCI device deadline in virtual nanoseconds (`u64::MAX` if none).
+    #[inline]
+    pub fn next_deadline_ns(&self) -> u64 {
+        self.next_deadline_ns.load(Ordering::Acquire)
     }
 
     /// Advances all devices attached to Grackle's PCI bus up to virtual timestamp `now` and
