@@ -1586,7 +1586,7 @@ impl TraceSnapshot {
                 title,
                 is_live: false,
                 paused: false,
-                filter: TraceFilter::default(),
+                filter: profile.debug.trace_filter(),
             }
         }
     }
@@ -1628,6 +1628,7 @@ struct TraceWindowState {
     mono_font: HFONT,
     edit_bg_brush: HBRUSH,
     title: String,
+    has_vm: bool,
     is_live: bool,
     paused: bool,
     filter: TraceFilter,
@@ -1738,8 +1739,13 @@ impl TraceWindowState {
                 let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
             }
         }
-        if self.is_live != snap.is_live || self.paused != snap.paused || self.filter != snap.filter
+        let has_vm = !snap.slug.is_empty();
+        if self.has_vm != has_vm
+            || self.is_live != snap.is_live
+            || self.paused != snap.paused
+            || self.filter != snap.filter
         {
+            self.has_vm = has_vm;
             self.is_live = snap.is_live;
             self.paused = snap.paused;
             self.filter = snap.filter;
@@ -1843,11 +1849,12 @@ impl TraceWindowState {
             .map_or("Info", |(_, s)| *s);
         let level_rect = RectF::new(all_rect.x - 114.0, btn_y, 106.0, 26.0);
 
+        let has_vm = self.has_vm;
         self.draw_btn(
             level_rect,
             &format!("Level: {level_label} \u{25BE}"),
             TraceTarget::LevelDropdown,
-            self.is_live,
+            has_vm,
             false,
             None,
         );
@@ -1855,7 +1862,7 @@ impl TraceWindowState {
             all_rect,
             "All",
             TraceTarget::AllSubsystems,
-            self.is_live,
+            has_vm,
             false,
             None,
         );
@@ -1863,7 +1870,7 @@ impl TraceWindowState {
             none_rect,
             "None",
             TraceTarget::NoSubsystems,
-            self.is_live,
+            has_vm,
             false,
             None,
         );
@@ -1895,7 +1902,7 @@ impl TraceWindowState {
                 RectF::new(px, py, pill_w, pill_h),
                 name,
                 TraceTarget::ToggleSubsystem(idx),
-                self.is_live,
+                has_vm,
                 active,
                 None,
             );
@@ -2062,6 +2069,7 @@ unsafe extern "system" fn trace_wnd_proc(
                 mono_font: HFONT::default(),
                 edit_bg_brush: HBRUSH::default(),
                 title: String::new(),
+                has_vm: false,
                 is_live: false,
                 paused: false,
                 filter: TraceFilter::default(),

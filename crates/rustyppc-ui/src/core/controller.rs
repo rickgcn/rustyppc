@@ -447,6 +447,16 @@ impl AppController {
         self.runtime.live(slug)
     }
 
+    /// Returns the active trace filter for the selected VM (live filter when running,
+    /// persisted `machine.toml` filter otherwise).
+    pub fn selected_trace_filter(&self) -> TraceFilter {
+        if let Some(live) = self.selected_live() {
+            return live.trace_filter;
+        }
+        self.selected_profile()
+            .map_or_else(TraceFilter::default, |p| p.debug.trace_filter())
+    }
+
     pub fn selected_snapshots(&self) -> Vec<SnapshotEntry> {
         let Some(slug) = self.selected_slug.as_deref() else {
             return Vec::new();
@@ -1317,6 +1327,17 @@ impl AppController {
             AppAction::TraceSetFilter(filter) => {
                 if let Some(slug) = self.selected_slug.clone() {
                     self.runtime.apply_trace_filter(&slug, filter);
+                    if let Some(mut profile) = self.library.get(&slug).cloned()
+                        && profile.debug.trace_filter() != filter
+                    {
+                        profile.debug.set_trace_filter(filter);
+                        let _ = self.library.save_profile(&profile);
+                    }
+                    if let Some(st) = &mut self.settings
+                        && st.profile.slug == slug
+                    {
+                        st.profile.debug.set_trace_filter(filter);
+                    }
                     self.status_message = "Updated trace filter.".to_owned();
                 }
             }
@@ -2021,8 +2042,14 @@ impl AppController {
         let mut updated = st.profile.clone();
         updated.vm.name = updated.vm.name.trim().to_owned();
         let slug = updated.slug.clone();
+        let prev = self.library.get(&slug).cloned();
+        if let Some(ref prev) = prev {
+            // Trace filter is managed directly from the Debug Trace panel, not Settings.
+            updated.debug.trace_level = prev.debug.trace_level;
+            updated.debug.trace_subsystems = prev.debug.trace_subsystems.clone();
+        }
         if self.runtime.is_live(&slug)
-            && let Some(prev) = self.library.get(&slug).cloned()
+            && let Some(prev) = prev
         {
             for slot in &updated.hardware.slots {
                 if slot.device_id != ATAPI_CDROM_ID.0 {
@@ -2515,6 +2542,25 @@ mod tests {
                 .unwrap()
                 .storage_image_raw("ide0-master"),
             new_disk.display().to_string()
+        );
+
+        // Per-VM Debug Trace filter persists in machine.toml and survives Settings saves.
+        let custom_filter = rustyppc_debug::trace::TraceFilter::new(
+            rustyppc_debug::trace::TraceSubsystem::STORAGE
+                | rustyppc_debug::trace::TraceSubsystem::DBDMA,
+            rustyppc_debug::trace::TraceLevel::Debug,
+        );
+        let _ = ctrl.apply(AppAction::TraceSetFilter(custom_filter));
+        assert_eq!(ctrl.selected_trace_filter(), custom_filter);
+        assert_eq!(
+            ctrl.selected_profile().unwrap().debug.trace_filter(),
+            custom_filter
+        );
+        let _ = ctrl.apply(AppAction::Command(CommandId::OpenSettings));
+        let _ = ctrl.apply(AppAction::SettingsSave);
+        assert_eq!(
+            ctrl.selected_profile().unwrap().debug.trace_filter(),
+            custom_filter
         );
 
         // Insert & eject optical disc via Machine menu commands updates persisted profile.

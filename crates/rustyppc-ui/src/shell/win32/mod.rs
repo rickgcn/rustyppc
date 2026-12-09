@@ -1261,56 +1261,48 @@ unsafe extern "system" fn wnd_proc(
                                 copy_to_clipboard(hwnd, &live.trace_channel.dump_string());
                             }
                         }
-                        HitTarget::DockTraceLevel => {
-                            if let Some(live) = st.ctrl.selected_live() {
-                                let filter = live.trace_filter;
-                                let labels: Vec<String> =
-                                    TRACE_LEVELS.iter().map(|(_, s)| (*s).to_owned()).collect();
-                                let cur_idx = TRACE_LEVELS
-                                    .iter()
-                                    .position(|(l, _)| *l == filter.max_level)
-                                    .unwrap_or(2);
-                                if let Some(idx) = show_popup_choices(
-                                    hwnd,
-                                    hit.rect,
-                                    st.dpi_scale(),
-                                    &labels,
-                                    Some(cur_idx),
-                                ) {
-                                    let mut next = filter;
-                                    next.max_level = TRACE_LEVELS[idx].0;
-                                    st.dispatch(AppAction::TraceSetFilter(next));
-                                }
-                            }
-                        }
-                        HitTarget::DockTraceAll => {
-                            if let Some(live) = st.ctrl.selected_live() {
-                                let next = TraceFilter::new(
-                                    TraceSubsystem::ALL,
-                                    live.trace_filter.max_level,
-                                );
+                        HitTarget::DockTraceLevel if st.ctrl.selected_profile().is_some() => {
+                            let filter = st.ctrl.selected_trace_filter();
+                            let labels: Vec<String> =
+                                TRACE_LEVELS.iter().map(|(_, s)| (*s).to_owned()).collect();
+                            let cur_idx = TRACE_LEVELS
+                                .iter()
+                                .position(|(l, _)| *l == filter.max_level)
+                                .unwrap_or(2);
+                            if let Some(idx) = show_popup_choices(
+                                hwnd,
+                                hit.rect,
+                                st.dpi_scale(),
+                                &labels,
+                                Some(cur_idx),
+                            ) {
+                                let mut next = filter;
+                                next.max_level = TRACE_LEVELS[idx].0;
                                 st.dispatch(AppAction::TraceSetFilter(next));
                             }
                         }
-                        HitTarget::DockTraceNone => {
-                            if let Some(live) = st.ctrl.selected_live() {
-                                let next = TraceFilter::new(
-                                    TraceSubsystem::NONE,
-                                    live.trace_filter.max_level,
-                                );
-                                st.dispatch(AppAction::TraceSetFilter(next));
-                            }
+                        HitTarget::DockTraceAll if st.ctrl.selected_profile().is_some() => {
+                            let next = TraceFilter::new(
+                                TraceSubsystem::ALL,
+                                st.ctrl.selected_trace_filter().max_level,
+                            );
+                            st.dispatch(AppAction::TraceSetFilter(next));
                         }
-                        HitTarget::DockTraceSub(sub) => {
-                            if let Some(live) = st.ctrl.selected_live() {
-                                let mut next = live.trace_filter;
-                                next.subsystems = if next.subsystems.contains(sub) {
-                                    next.subsystems.without(sub)
-                                } else {
-                                    next.subsystems.union(sub)
-                                };
-                                st.dispatch(AppAction::TraceSetFilter(next));
-                            }
+                        HitTarget::DockTraceNone if st.ctrl.selected_profile().is_some() => {
+                            let next = TraceFilter::new(
+                                TraceSubsystem::NONE,
+                                st.ctrl.selected_trace_filter().max_level,
+                            );
+                            st.dispatch(AppAction::TraceSetFilter(next));
+                        }
+                        HitTarget::DockTraceSub(sub) if st.ctrl.selected_profile().is_some() => {
+                            let mut next = st.ctrl.selected_trace_filter();
+                            next.subsystems = if next.subsystems.contains(sub) {
+                                next.subsystems.without(sub)
+                            } else {
+                                next.subsystems.union(sub)
+                            };
+                            st.dispatch(AppAction::TraceSetFilter(next));
                         }
                         _ => {}
                     }

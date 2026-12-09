@@ -9,6 +9,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
 use rustyppc_machine::catalog::device::{BusKind, ParamValue};
 use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
@@ -276,12 +277,67 @@ pub struct DevicesSection {
     pub serial_a: SerialPortConfig,
 }
 
+const TRACE_SUBSYSTEM_NAMES: [(TraceSubsystem, &str); 16] = [
+    (TraceSubsystem::CPU, "cpu"),
+    (TraceSubsystem::MMU, "mmu"),
+    (TraceSubsystem::EXC, "exc"),
+    (TraceSubsystem::BRIDGE, "bridge"),
+    (TraceSubsystem::PCI, "pci"),
+    (TraceSubsystem::MACIO, "macio"),
+    (TraceSubsystem::DBDMA, "dbdma"),
+    (TraceSubsystem::PMU, "pmu"),
+    (TraceSubsystem::SERIAL, "serial"),
+    (TraceSubsystem::STORAGE, "storage"),
+    (TraceSubsystem::VIDEO, "video"),
+    (TraceSubsystem::AUDIO, "audio"),
+    (TraceSubsystem::NET, "net"),
+    (TraceSubsystem::IRQ, "irq"),
+    (TraceSubsystem::MACHINE, "machine"),
+    (TraceSubsystem::VMM, "vmm"),
+];
+
+/// Trace verbosity level persisted under `[debug]` in `machine.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoredTraceLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl StoredTraceLevel {
+    pub const fn to_trace_level(self) -> TraceLevel {
+        match self {
+            Self::Error => TraceLevel::Error,
+            Self::Warn => TraceLevel::Warn,
+            Self::Info => TraceLevel::Info,
+            Self::Debug => TraceLevel::Debug,
+            Self::Trace => TraceLevel::Trace,
+        }
+    }
+
+    pub const fn from_trace_level(level: TraceLevel) -> Self {
+        match level {
+            TraceLevel::Error => Self::Error,
+            TraceLevel::Warn => Self::Warn,
+            TraceLevel::Info => Self::Info,
+            TraceLevel::Debug => Self::Debug,
+            TraceLevel::Trace => Self::Trace,
+        }
+    }
+}
+
 /// `[debug]` section of `machine.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DebugSection {
     pub fast_idle: bool,
     pub gdb_port: u16,
+    pub trace_level: StoredTraceLevel,
+    pub trace_subsystems: Vec<String>,
 }
 
 impl Default for DebugSection {
@@ -289,7 +345,40 @@ impl Default for DebugSection {
         Self {
             fast_idle: false,
             gdb_port: 1234,
+            trace_level: StoredTraceLevel::Info,
+            trace_subsystems: TRACE_SUBSYSTEM_NAMES
+                .iter()
+                .map(|(_, name)| (*name).to_owned())
+                .collect(),
         }
+    }
+}
+
+impl DebugSection {
+    /// Decodes the persisted trace verbosity and subsystem mask into a live [`TraceFilter`].
+    pub fn trace_filter(&self) -> TraceFilter {
+        let mut mask = TraceSubsystem::NONE;
+        for raw in &self.trace_subsystems {
+            let name = raw.trim().to_ascii_lowercase();
+            if name == "all" {
+                mask = TraceSubsystem::ALL;
+                break;
+            }
+            if let Some((bit, _)) = TRACE_SUBSYSTEM_NAMES.iter().find(|(_, n)| *n == name) {
+                mask |= *bit;
+            }
+        }
+        TraceFilter::new(mask, self.trace_level.to_trace_level())
+    }
+
+    /// Updates persisted trace fields from a live [`TraceFilter`].
+    pub fn set_trace_filter(&mut self, filter: TraceFilter) {
+        self.trace_level = StoredTraceLevel::from_trace_level(filter.max_level);
+        self.trace_subsystems = TRACE_SUBSYSTEM_NAMES
+            .iter()
+            .filter(|(bit, _)| filter.subsystems.contains(*bit))
+            .map(|(_, name)| (*name).to_owned())
+            .collect();
     }
 }
 
@@ -1211,5 +1300,34 @@ mod tests {
             format_utc_timestamp(1_700_000_000),
             "2023-11-14 22:13:20 UTC"
         );
+    }
+
+    #[test]
+    fn debug_trace_filter_persists_custom_empty_and_legacy_profiles() {
+        let legacy: VmProfile = toml::from_str(
+            r#"
+            [debug]
+            fast_idle = true
+            gdb_port = 4444
+            "#,
+        )
+        .expect("parse legacy profile without trace keys");
+        assert_eq!(legacy.debug.trace_filter(), TraceFilter::default());
+
+        let mut custom = VmProfile::default();
+        let wanted = TraceFilter::new(
+            TraceSubsystem::STORAGE | TraceSubsystem::DBDMA | TraceSubsystem::IRQ,
+            TraceLevel::Debug,
+        );
+        custom.debug.set_trace_filter(wanted);
+        let text = toml::to_string_pretty(&custom).expect("serialize custom filter");
+        let reloaded: VmProfile = toml::from_str(&text).expect("reload custom filter");
+        assert_eq!(reloaded.debug.trace_filter(), wanted);
+
+        let empty = TraceFilter::new(TraceSubsystem::NONE, TraceLevel::Warn);
+        custom.debug.set_trace_filter(empty);
+        let empty_text = toml::to_string_pretty(&custom).expect("serialize empty filter");
+        let reloaded_empty: VmProfile = toml::from_str(&empty_text).expect("reload empty filter");
+        assert_eq!(reloaded_empty.debug.trace_filter(), empty);
     }
 }

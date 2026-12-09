@@ -4,7 +4,7 @@
 //! right workspace pane (Welcome / Stopped Machine Summary / Active Display), and bottom
 //! 86Box-style status bar with clickable hardware activity LEDs.
 
-use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
+use rustyppc_debug::trace::{TraceLevel, TraceSubsystem};
 use rustyppc_ui::core::controller::{
     AppController, CommandId, LiveDisplayModel, MachineSummary, RightPaneView, SidebarRow,
     StatusBarModel, ToolbarItem,
@@ -1889,7 +1889,7 @@ fn render_dock_trace_toolbar(
     let live = ctrl.selected_live();
     let is_live = live.is_some();
     let paused = live.is_some_and(|v| v.trace_paused);
-    let filter = live.map_or_else(TraceFilter::default, |v| v.trace_filter);
+    let filter = ctrl.selected_trace_filter();
 
     // Row 1: Action bar (Live/Paused + Clear + Export + Copy | Level + All + None).
     let bar = RectF::new(zrect.x, zrect.y + DOCK_TAB_H, zrect.w, DOCK_BAR_H);

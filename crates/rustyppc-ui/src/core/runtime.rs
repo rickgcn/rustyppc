@@ -682,6 +682,7 @@ impl VmRuntime {
                 }
             },
             telemetry_interval: Some(Duration::from_millis(250)),
+            trace_filter: profile.debug.trace_filter(),
             ..VmOptions::default()
         };
 
