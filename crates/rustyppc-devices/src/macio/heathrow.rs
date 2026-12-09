@@ -5,11 +5,14 @@
 //!
 //! - `0x00010..=0x0002F`: 64-line interrupt controller ([`HeathrowIrq`])
 //! - `0x00034..=0x0003F`: Media Bay Control (`MBCR`), Feature Control (`FCR`), and `Aux FCR`
+//! - `0x08000..=0x08FFF`: 16-channel `DBDMA` controller ([`DbdmaController`], `0x100`-byte stride)
 //! - `0x12000..=0x12FFF`: `Z85C30` ESCC legacy 68k-compatible alias (`+0` B ctrl, `+2` A ctrl,
 //!   `+4` B data, `+6` A data)
 //! - `0x13000..=0x13FFF`: `Z85C30` ESCC `MacRISC` 16-byte stride (`+0x00` B ctrl, `+0x10` B data,
 //!   `+0x20` A ctrl, `+0x30` A data)
 //! - `0x16000..=0x17FFF`: `VIA1` + Apple `Cuda` ([`ViaCuda`]) with 512-byte register stride
+//! - `0x20000..=0x20FFF`: Internal `IDE0` channel ([`AppleIdeChannel`], `IRQ 13`, `DBDMA` Ch 11)
+//! - `0x21000..=0x21FFF`: Internal `IDE1` channel ([`AppleIdeChannel`], `IRQ 14`, `DBDMA` Ch 12)
 //! - `0x60000..=0x7FFFF`: 8 KiB strided NVRAM ([`HeathrowNvram`])
 //!
 //! # Unimplemented Hardware Scope
@@ -17,21 +20,20 @@
 //! The following internal Heathrow functional blocks currently decode as zero-returning stubs
 //! (writes ignored) so firmware device probing completes without bus faults:
 //!
-//! - **`DBDMA` channels** (`0x08000..=0x08FFF`): 16 descriptor-based DMA channel engines.
 //! - **`MESH` SCSI controller** (`0x10000..=0x10FFF`): 8-bit `NCR53C94`-lineage SCSI cell.
 //! - **`BMAC` Ethernet controller** (`0x11000..=0x11FFF`): 10Base-T Ethernet MAC and PHY.
 //! - **`Screamer` / `AWACS` audio interface** (`0x14000..=0x14FFF`): Sound codec control and
 //!   audio `DMA` are unimplemented; `0x14020` (`CODEC_STATUS`) temporarily returns `VALID` +
 //!   `Screamer` Rev 3 (`0x0040_3000`) so firmware audio probing does not spin on a missing codec.
 //! - **`SWIM3` floppy controller** (`0x15000..=0x15FFF`): Internal floppy drive interface.
-//! - **Internal `ATA`/`IDE` controllers** (`0x20000..=0x21FFF`): `IDE0` and `IDE1` task files.
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
 //!   for readback without gating clocks or holding sub-cells in reset.
 
 use std::sync::{Arc, Mutex};
 
-use rustyppc_core::bus::{BusFault, BusResult};
+use rustyppc_core::bus::{BusFault, BusResult, DmaBus};
 use rustyppc_core::endian::AccessSize;
+use rustyppc_core::irq::{IrqId, IrqSink};
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
@@ -39,6 +41,7 @@ use rustyppc_core::time::VirtTime;
 use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::adb::AdbBus;
+use crate::dma::dbdma::{DbdmaChannel, DbdmaController, DrainDbdmaTarget, NullDbdmaTarget};
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
@@ -47,6 +50,7 @@ use crate::pmu::PowerSink;
 use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE, ViaCuda};
 use crate::serial::z8530::{Channel, Z8530};
 use crate::serial::{NullSerial, SerialBackend};
+use crate::storage::apple_ide::{AppleIdeChannel, IdeDevice};
 
 /// Standard PCI slot for Apple Heathrow on Gossamer (`00:10.0`).
 pub const HEATHROW_PCI_ADDR: PciAddress = PciAddress {
@@ -65,19 +69,62 @@ pub mod offset {
     pub const MBCR: u64 = 0x0_0034;
     pub const FCR: u64 = 0x0_0038;
     pub const AUX_FCR: u64 = 0x0_003C;
+    pub const DBDMA_START: u64 = 0x0_8000;
+    pub const DBDMA_END: u64 = 0x0_8FFF;
     pub const ESCC_LEGACY_START: u64 = 0x1_2000;
     pub const ESCC_LEGACY_END: u64 = 0x1_2FFF;
     pub const ESCC_START: u64 = 0x1_3000;
     pub const ESCC_END: u64 = 0x1_3FFF;
     pub const VIA1_START: u64 = 0x1_6000;
     pub const VIA1_END: u64 = 0x1_7FFF;
+    pub const IDE0_START: u64 = 0x2_0000;
+    pub const IDE0_END: u64 = 0x2_0FFF;
+    pub const IDE1_START: u64 = 0x2_1000;
+    pub const IDE1_END: u64 = 0x2_1FFF;
     pub const NVRAM_START: u64 = 0x6_0000;
     pub const NVRAM_END: u64 = 0x7_FFFF;
 }
 
+/// Heathrow 16-channel `DBDMA` slot indices (`0x08000 + index * 0x100`).
+pub mod dbdma_channel {
+    pub const MESH_SCSI: usize = 0;
+    pub const SWIM3: usize = 1;
+    pub const BMAC_TX: usize = 2;
+    pub const BMAC_RX: usize = 3;
+    pub const SCC_A_TX: usize = 4;
+    pub const SCC_A_RX: usize = 5;
+    pub const SCC_B_TX: usize = 6;
+    pub const SCC_B_RX: usize = 7;
+    pub const AUDIO_OUT: usize = 8;
+    pub const AUDIO_IN: usize = 9;
+    pub const IDE0: usize = 11;
+    pub const IDE1: usize = 12;
+}
+
+/// Heathrow `DBDMA` channel -> Heathrow IRQ line assignment table (16 channels).
+const HEATHROW_DBDMA_IRQS: [IrqId; 16] = [
+    IrqId(0),  // Ch 0: MESH SCSI
+    IrqId(1),  // Ch 1: SWIM3 Floppy
+    IrqId(32), // Ch 2: BMAC TX
+    IrqId(33), // Ch 3: BMAC RX
+    IrqId(4),  // Ch 4: SCC-A TX
+    IrqId(5),  // Ch 5: SCC-A RX
+    IrqId(6),  // Ch 6: SCC-B TX
+    IrqId(7),  // Ch 7: SCC-B RX
+    IrqId(8),  // Ch 8: Audio Out
+    IrqId(9),  // Ch 9: Audio In
+    IrqId(10), // Ch 10: Reserved
+    IrqId(2),  // Ch 11: IDE0 (0x08B00)
+    IrqId(3),  // Ch 12: IDE1 (0x08C00)
+    IrqId(11), // Ch 13: Reserved
+    IrqId(11), // Ch 14: Reserved
+    IrqId(11), // Ch 15: Reserved
+];
+
 /// Initialization parameters for constructing a [`Heathrow`] ASIC instance.
 pub struct HeathrowConfig {
     pub irq: Arc<HeathrowIrq>,
+    pub dma: Option<Arc<dyn DmaBus>>,
     pub serial_a: Box<dyn SerialBackend>,
     pub serial_b: Box<dyn SerialBackend>,
     pub power_sink: Option<Arc<dyn PowerSink>>,
@@ -86,14 +133,17 @@ pub struct HeathrowConfig {
     pub initial_pram: Option<Vec<u8>>,
     pub i2c_bus: I2cBus,
     pub adb_bus: Arc<Mutex<AdbBus>>,
+    pub ide0_drives: [Option<IdeDevice>; 2],
+    pub ide1_drives: [Option<IdeDevice>; 2],
     pub trace: Arc<dyn TraceSink>,
 }
 
 impl HeathrowConfig {
-    /// Builds a minimal configuration with unconnected serial ports and default RTC/NVRAM.
+    /// Builds a minimal configuration with unconnected serial ports, no drives, and default RTC/NVRAM.
     pub fn minimal(irq: Arc<HeathrowIrq>) -> Self {
         Self {
             irq,
+            dma: None,
             serial_a: Box::new(NullSerial),
             serial_b: Box::new(NullSerial),
             power_sink: None,
@@ -102,6 +152,8 @@ impl HeathrowConfig {
             initial_pram: None,
             i2c_bus: I2cBus::new(),
             adb_bus: Arc::new(Mutex::new(AdbBus::new())),
+            ide0_drives: [None, None],
+            ide1_drives: [None, None],
             trace: Arc::new(NullTrace),
         }
     }
@@ -115,8 +167,12 @@ pub struct Heathrow {
     fcr: u32,
     aux_fcr: u32,
     irq: Arc<HeathrowIrq>,
+    dma: Option<Arc<dyn DmaBus>>,
+    dbdma: DbdmaController,
     scc: Z8530,
     via_cuda: ViaCuda,
+    ide0: Arc<Mutex<AppleIdeChannel>>,
+    ide1: Arc<Mutex<AppleIdeChannel>>,
     nvram: Arc<Mutex<HeathrowNvram>>,
     trace: Arc<dyn TraceSink>,
 }
@@ -144,18 +200,25 @@ impl Heathrow {
         }];
         let config = PciConfigSpace::new(header, &bars, None);
 
-        let scc_irq: Arc<dyn rustyppc_core::irq::IrqSink> = cfg.irq.clone();
-        let via_irq: Arc<dyn rustyppc_core::irq::IrqSink> = cfg.irq.clone();
+        let irq_sink: Arc<dyn IrqSink> = cfg.irq.clone();
+        let dbdma_channels = HEATHROW_DBDMA_IRQS
+            .iter()
+            .enumerate()
+            .map(|(idx, &irq_id)| DbdmaChannel::new(idx as u8, Some(Arc::clone(&irq_sink)), irq_id))
+            .collect();
+        let mut dbdma = DbdmaController::with_channels(dbdma_channels);
+        dbdma.set_trace(Arc::clone(&cfg.trace));
+
         let mut scc = Z8530::new(
             cfg.serial_a,
             cfg.serial_b,
-            Some(scc_irq),
+            Some(Arc::clone(&irq_sink)),
             line::SCC_A,
             line::SCC_B,
         );
         scc.set_trace(Arc::clone(&cfg.trace));
         let mut via_cuda = ViaCuda::with_buses(
-            Some(via_irq),
+            Some(Arc::clone(&irq_sink)),
             line::VIA_CUDA,
             cfg.power_sink,
             cfg.initial_rtc_mac_secs,
@@ -164,6 +227,13 @@ impl Heathrow {
             cfg.initial_pram.as_deref(),
         );
         via_cuda.set_trace(Arc::clone(&cfg.trace));
+
+        let mut ide0 =
+            AppleIdeChannel::new(0, cfg.ide0_drives, Some(Arc::clone(&irq_sink)), line::IDE0);
+        ide0.set_trace(Arc::clone(&cfg.trace));
+        let mut ide1 = AppleIdeChannel::new(1, cfg.ide1_drives, Some(irq_sink), line::IDE1);
+        ide1.set_trace(Arc::clone(&cfg.trace));
+
         let nvram = Arc::new(Mutex::new(match cfg.initial_nvram {
             Some(bytes) => HeathrowNvram::from_bytes(&bytes),
             None => HeathrowNvram::new(),
@@ -176,8 +246,12 @@ impl Heathrow {
             fcr: 0,
             aux_fcr: 0,
             irq: cfg.irq,
+            dma: cfg.dma,
+            dbdma,
             scc,
             via_cuda,
+            ide0: Arc::new(Mutex::new(ide0)),
+            ide1: Arc::new(Mutex::new(ide1)),
             nvram,
             trace: cfg.trace,
         }
@@ -185,6 +259,50 @@ impl Heathrow {
 
     pub fn irq(&self) -> &Arc<HeathrowIrq> {
         &self.irq
+    }
+
+    pub fn dbdma(&self) -> &DbdmaController {
+        &self.dbdma
+    }
+
+    pub fn dbdma_mut(&mut self) -> &mut DbdmaController {
+        &mut self.dbdma
+    }
+
+    pub fn ide_channel(&self, bus_id: usize) -> Option<Arc<Mutex<AppleIdeChannel>>> {
+        match bus_id {
+            0 => Some(Arc::clone(&self.ide0)),
+            1 => Some(Arc::clone(&self.ide1)),
+            _ => None,
+        }
+    }
+
+    fn step_dbdma_channel(&mut self, channel_idx: usize) {
+        let Some(ref dma) = self.dma else {
+            return;
+        };
+        let Some(ch) = self.dbdma.channel_mut(channel_idx) else {
+            return;
+        };
+        match channel_idx {
+            dbdma_channel::AUDIO_OUT => {
+                // TODO: Route Channel 8 to the Screamer / AWACS audio mixer once implemented.
+                let mut drain = DrainDbdmaTarget;
+                ch.step(dma.as_ref(), &mut drain, self.now);
+            }
+            dbdma_channel::IDE0 => {
+                let mut target = self.ide0.lock().unwrap();
+                ch.step(dma.as_ref(), &mut *target, self.now);
+            }
+            dbdma_channel::IDE1 => {
+                let mut target = self.ide1.lock().unwrap();
+                ch.step(dma.as_ref(), &mut *target, self.now);
+            }
+            _ => {
+                let mut null = NullDbdmaTarget;
+                ch.step(dma.as_ref(), &mut null, self.now);
+            }
+        }
     }
 
     pub fn scc(&self) -> &Z8530 {
@@ -296,6 +414,9 @@ impl PciDevice for Heathrow {
             0x0_0034..=0x0_0037 => read_le_word(self.mbcr, offset, size),
             0x0_0038..=0x0_003B => read_le_word(self.fcr, offset, size),
             0x0_003C..=0x0_003F => read_le_word(self.aux_fcr, offset, size),
+            offset::DBDMA_START..=offset::DBDMA_END => {
+                self.dbdma.read(offset - offset::DBDMA_START, size)
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 Ok(self.read_escc(ch, is_data))
@@ -307,6 +428,18 @@ impl PciDevice for Heathrow {
             offset::VIA1_START..=offset::VIA1_END => {
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
                 Ok(u64::from(self.via_cuda.read_reg(reg_idx, self.now)))
+            }
+            offset::IDE0_START..=offset::IDE0_END => {
+                self.ide0
+                    .lock()
+                    .unwrap()
+                    .read(offset - offset::IDE0_START, size, self.now)
+            }
+            offset::IDE1_START..=offset::IDE1_END => {
+                self.ide1
+                    .lock()
+                    .unwrap()
+                    .read(offset - offset::IDE1_START, size, self.now)
             }
             // TODO: Replace this minimal stub with the full `Screamer` / `AWACS` audio codec model
             // (`G3DEVNOTE §2`). Reports `VALID` (bit 22) + `Screamer` Rev 3 (`0x3000`) on
@@ -394,6 +527,15 @@ impl PciDevice for Heathrow {
                 }
                 Ok(())
             }
+            offset::DBDMA_START..=offset::DBDMA_END => {
+                if let Some(ch_idx) = self
+                    .dbdma
+                    .write(offset - offset::DBDMA_START, size, value)?
+                {
+                    self.step_dbdma_channel(ch_idx);
+                }
+                Ok(())
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 self.write_escc(ch, is_data, value);
@@ -407,6 +549,30 @@ impl PciDevice for Heathrow {
             offset::VIA1_START..=offset::VIA1_END => {
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
                 self.via_cuda.write_reg(reg_idx, value as u8, self.now);
+                Ok(())
+            }
+            offset::IDE0_START..=offset::IDE0_END => {
+                let dma_ready = self.ide0.lock().unwrap().write(
+                    offset - offset::IDE0_START,
+                    size,
+                    value,
+                    self.now,
+                )?;
+                if dma_ready {
+                    self.step_dbdma_channel(dbdma_channel::IDE0);
+                }
+                Ok(())
+            }
+            offset::IDE1_START..=offset::IDE1_END => {
+                let dma_ready = self.ide1.lock().unwrap().write(
+                    offset - offset::IDE1_START,
+                    size,
+                    value,
+                    self.now,
+                )?;
+                if dma_ready {
+                    self.step_dbdma_channel(dbdma_channel::IDE1);
+                }
                 Ok(())
             }
             offset::NVRAM_START..=offset::NVRAM_END => {
@@ -427,8 +593,11 @@ impl PciDevice for Heathrow {
         self.fcr = 0;
         self.aux_fcr = 0;
         self.irq.reset_shared();
+        self.dbdma.reset();
         self.scc.reset();
         self.via_cuda.reset(self.now);
+        self.ide0.lock().unwrap().reset();
+        self.ide1.lock().unwrap().reset();
     }
 
     fn tick(&mut self, now: VirtTime) {
@@ -457,10 +626,20 @@ impl Snapshotable for Heathrow {
         writer.write_u32(self.aux_fcr)?;
         writer.write_u32(self.irq.snapshot_version())?;
         self.irq.save_state(writer)?;
+        writer.write_u32(self.dbdma.snapshot_version())?;
+        self.dbdma.save_state(writer)?;
         writer.write_u32(self.scc.snapshot_version())?;
         self.scc.save_state(writer)?;
         writer.write_u32(self.via_cuda.snapshot_version())?;
         self.via_cuda.save_state(writer)?;
+        let ide0 = self.ide0.lock().unwrap();
+        writer.write_u32(ide0.snapshot_version())?;
+        ide0.save_state(writer)?;
+        drop(ide0);
+        let ide1 = self.ide1.lock().unwrap();
+        writer.write_u32(ide1.snapshot_version())?;
+        ide1.save_state(writer)?;
+        drop(ide1);
         let nvram = self.nvram.lock().unwrap();
         writer.write_u32(nvram.snapshot_version())?;
         nvram.save_state(writer)
@@ -482,10 +661,16 @@ impl Snapshotable for Heathrow {
         self.aux_fcr = reader.read_u32()?;
         let irq_ver = reader.read_u32()?;
         self.irq.load_state_shared(irq_ver, reader)?;
+        let dbdma_ver = reader.read_u32()?;
+        self.dbdma.load_state(dbdma_ver, reader)?;
         let scc_ver = reader.read_u32()?;
         self.scc.load_state(scc_ver, reader)?;
         let via_ver = reader.read_u32()?;
         self.via_cuda.load_state(via_ver, reader)?;
+        let ide0_ver = reader.read_u32()?;
+        self.ide0.lock().unwrap().load_state(ide0_ver, reader)?;
+        let ide1_ver = reader.read_u32()?;
+        self.ide1.lock().unwrap().load_state(ide1_ver, reader)?;
         let nvram_ver = reader.read_u32()?;
         self.nvram.lock().unwrap().load_state(nvram_ver, reader)
     }

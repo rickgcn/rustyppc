@@ -4,7 +4,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use rustyppc_core::bus::MmioDevice;
+use rustyppc_core::addr::PhysAddr;
+use rustyppc_core::bus::{BusFault, BusResult, DmaBus, MmioDevice};
 use rustyppc_core::endian::{self, AccessSize};
 use rustyppc_core::irq::{CpuId, InterruptController};
 use rustyppc_core::snapshot::{
@@ -13,17 +14,25 @@ use rustyppc_core::snapshot::{
 use rustyppc_core::time::VirtTime;
 use rustyppc_devices::adb::AdbBus;
 use rustyppc_devices::bridge::grackle::{Grackle, GrackleWindow, PCI_MEM_BASE};
+use rustyppc_devices::dma::dbdma::{
+    CHANNEL_STRIDE, cmd as dma_cmd, cond as dma_cond, key as dma_key, reg as dma_reg,
+    status as dma_status,
+};
 use rustyppc_devices::i2c::I2cBus;
 use rustyppc_devices::i2c::spd::SdramSpdEeprom;
 use rustyppc_devices::irq::heathrow::HeathrowIrq;
 use rustyppc_devices::macio::heathrow::{
-    HEATHROW_BAR0_SIZE, HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig, offset,
+    HEATHROW_BAR0_SIZE, HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig, dbdma_channel, offset,
 };
 use rustyppc_devices::pci::{CMD_BUS_MASTER, CMD_MEM_ENABLE, PciAddress};
 use rustyppc_devices::pmu::cuda::DEFAULT_RTC_MAC_SECS;
 use rustyppc_devices::pmu::via6522::{irq_bit, reg as via_reg};
 use rustyppc_devices::pmu::{PowerSignal, PowerSink};
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
+use rustyppc_devices::storage::MemoryBlock;
+use rustyppc_devices::storage::apple_ide::{IdeDevice, reg as ide_reg};
+use rustyppc_devices::storage::ata::{ATA_SECTOR_SIZE, AtaDisk};
+use rustyppc_devices::storage::atapi::{ATAPI_SECTOR_SIZE, AtapiCdrom};
 
 const HEATHROW_BAR0_ADDR: u32 = 0xF300_0000;
 
@@ -312,6 +321,7 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
     let grackle = Grackle::new(64);
     let heathrow = Heathrow::new(HeathrowConfig {
         irq: Arc::clone(&irq),
+        dma: None,
         serial_a: Box::new(SharedSerial(Arc::clone(&serial_a))),
         serial_b: Box::new(NullSerial),
         power_sink: Some(power.clone()),
@@ -320,6 +330,8 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         initial_pram: None,
         i2c_bus,
         adb_bus: Arc::new(Mutex::new(AdbBus::new())),
+        ide0_drives: [None, None],
+        ide1_drives: [None, None],
         trace: Arc::new(rustyppc_debug::trace::NullTrace),
     });
     assert!(grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)));
@@ -468,5 +480,260 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
     assert_eq!(
         cuda_exchange_over_mmio(&grackle, &mut pci_mem, &[0x01, 0x07, 0x00, 0x10], &mut now),
         vec![0x01, 0x00, 0x07, 0xFE]
+    );
+}
+
+struct TestDmaRam(Mutex<Vec<u8>>);
+
+impl TestDmaRam {
+    fn new(size: usize) -> Self {
+        Self(Mutex::new(vec![0; size]))
+    }
+}
+
+impl DmaBus for TestDmaRam {
+    fn read_bytes(&self, addr: PhysAddr, dst: &mut [u8]) -> BusResult<()> {
+        let guard = self.0.lock().unwrap();
+        let start = addr.raw() as usize;
+        let end = start.checked_add(dst.len()).ok_or(BusFault::Unmapped)?;
+        if end > guard.len() {
+            return Err(BusFault::Unmapped);
+        }
+        dst.copy_from_slice(&guard[start..end]);
+        Ok(())
+    }
+
+    fn write_bytes(&self, addr: PhysAddr, src: &[u8]) -> BusResult<()> {
+        let mut guard = self.0.lock().unwrap();
+        let start = addr.raw() as usize;
+        let end = start.checked_add(src.len()).ok_or(BusFault::Unmapped)?;
+        if end > guard.len() {
+            return Err(BusFault::Unmapped);
+        }
+        guard[start..end].copy_from_slice(src);
+        Ok(())
+    }
+}
+
+fn write_dbdma_desc(ram: &TestDmaRam, pa: u32, req_count: u16, command: u16, buf_pa: u32) {
+    let mut raw = [0u8; 16];
+    raw[0..2].copy_from_slice(&req_count.to_le_bytes());
+    raw[2..4].copy_from_slice(&command.to_le_bytes());
+    raw[4..8].copy_from_slice(&buf_pa.to_le_bytes());
+    ram.write_bytes(PhysAddr::from_u32(pa), &raw).unwrap();
+}
+
+#[test]
+fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
+    let irq = Arc::new(HeathrowIrq::new());
+    let ram = Arc::new(TestDmaRam::new(0x1_0000));
+
+    let disk = AtaDisk::new(Box::new(MemoryBlock::new(
+        16 * ATA_SECTOR_SIZE,
+        ATA_SECTOR_SIZE as u32,
+        false,
+    )));
+    let mut cd_bytes = vec![0u8; 4 * ATAPI_SECTOR_SIZE];
+    for (i, b) in cd_bytes.iter_mut().enumerate() {
+        *b = ((i * 5) ^ (i >> 7)) as u8;
+    }
+    let cdrom = AtapiCdrom::new(Some(Box::new(MemoryBlock::from_bytes(
+        cd_bytes.clone(),
+        ATAPI_SECTOR_SIZE as u32,
+        true,
+    ))));
+
+    let grackle = Grackle::new(64);
+    let mut cfg = HeathrowConfig::minimal(Arc::clone(&irq));
+    cfg.dma = Some(Arc::clone(&ram) as Arc<dyn DmaBus>);
+    cfg.ide0_drives = [Some(IdeDevice::Disk(disk)), None];
+    cfg.ide1_drives = [Some(IdeDevice::Cdrom(cdrom)), None];
+    assert!(grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(Heathrow::new(cfg))));
+
+    let mut cfg_addr = grackle.config_addr_window();
+    let mut cfg_data = grackle.config_data_window();
+    let mut pci_mem = grackle.pci_mem_window();
+
+    cpu_pci_cfg_write_u32(
+        &mut cfg_addr,
+        &mut cfg_data,
+        HEATHROW_PCI_ADDR,
+        0x10,
+        HEATHROW_BAR0_ADDR,
+    );
+    cpu_pci_cfg_write_u32(
+        &mut cfg_addr,
+        &mut cfg_data,
+        HEATHROW_PCI_ADDR,
+        0x04,
+        u32::from(CMD_MEM_ENABLE | CMD_BUS_MASTER),
+    );
+
+    // 1. IDE0 Master PIO IDENTIFY DEVICE via 60x BE -> Grackle -> Heathrow (+0x20000).
+    heathrow_write_u8(
+        &mut pci_mem,
+        offset::IDE0_START + ide_reg::DEVICE_HEAD,
+        0x00,
+    );
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xEC);
+    // Heathrow IRQ 13 (IDE0) is latched in EVENTS low bank.
+    assert_ne!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
+    // Reading Status clears IDE0 IRQ line.
+    assert_eq!(
+        heathrow_read_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD),
+        0x58
+    );
+    assert_eq!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
+
+    // Read 256 16-bit LE words via 60x lhbrx-style byte-swapped U16 reads.
+    let mut identify = [0u8; 512];
+    for w in 0..256 {
+        let raw_be = pci_mem
+            .read(
+                bar0_offset(offset::IDE0_START + ide_reg::DATA),
+                AccessSize::U16,
+            )
+            .unwrap();
+        let word_le = endian::swap_for_size(raw_be, AccessSize::U16) as u16;
+        identify[w * 2..w * 2 + 2].copy_from_slice(&word_le.to_le_bytes());
+    }
+    assert_eq!(identify[510], 0xA5);
+    assert_eq!(identify.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+
+    // 2. IDE0 WRITE DMA + READ DMA via Heathrow DBDMA Ch 11 (0x08B00, IRQ 2) and IDE0 (IRQ 13).
+    let mut sector_payload = vec![0u8; 2 * ATA_SECTOR_SIZE];
+    for (i, b) in sector_payload.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(17) ^ 0x3C) as u8;
+    }
+    ram.write_bytes(PhysAddr::from_u32(0x2000), &sector_payload)
+        .unwrap();
+    let ch11_base = offset::DBDMA_START + (dbdma_channel::IDE0 as u64) * CHANNEL_STRIDE;
+    let out_cmd = (u16::from(dma_cmd::OUTPUT_LAST) << 12)
+        | (u16::from(dma_key::STREAM0) << 8)
+        | (u16::from(dma_cond::ALWAYS) << 4);
+    let in_cmd = (u16::from(dma_cmd::INPUT_LAST) << 12)
+        | (u16::from(dma_key::STREAM0) << 8)
+        | (u16::from(dma_cond::ALWAYS) << 4);
+    let stop_cmd = u16::from(dma_cmd::STOP) << 12;
+
+    write_dbdma_desc(&ram, 0x0100, 1024, out_cmd, 0x2000);
+    write_dbdma_desc(&ram, 0x0110, 0, stop_cmd, 0);
+    heathrow_write_le32(&mut pci_mem, ch11_base + dma_reg::COMMAND_PTR_LO, 0x0100);
+    let run_wake = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
+        | u32::from(dma_status::RUN);
+    heathrow_write_le32(&mut pci_mem, ch11_base + dma_reg::CHANNEL_CONTROL, run_wake);
+
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::SECTOR_COUNT, 2);
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::SECTOR_NUMBER, 4);
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::CYL_LOW, 0);
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::CYL_HIGH, 0);
+    heathrow_write_u8(
+        &mut pci_mem,
+        offset::IDE0_START + ide_reg::DEVICE_HEAD,
+        0x40,
+    );
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xCA);
+
+    // Both DBDMA Ch 11 (IRQ 2) and IDE0 (IRQ 13) fired on completion.
+    let ev_low = heathrow_read_le32(&mut pci_mem, 0x20);
+    assert_ne!(ev_low & (1 << 2), 0);
+    assert_ne!(ev_low & (1 << 13), 0);
+    heathrow_write_le32(&mut pci_mem, 0x28, 1 << 2);
+    let _ = heathrow_read_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD);
+
+    // Read those 2 sectors back via READ DMA into 0x3000.
+    write_dbdma_desc(&ram, 0x0200, 1024, in_cmd, 0x3000);
+    write_dbdma_desc(&ram, 0x0210, 0, stop_cmd, 0);
+    heathrow_write_le32(
+        &mut pci_mem,
+        ch11_base + dma_reg::CHANNEL_CONTROL,
+        u32::from(dma_status::RUN) << 16,
+    );
+    heathrow_write_le32(&mut pci_mem, ch11_base + dma_reg::COMMAND_PTR_LO, 0x0200);
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::SECTOR_COUNT, 2);
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::SECTOR_NUMBER, 4);
+    heathrow_write_u8(
+        &mut pci_mem,
+        offset::IDE0_START + ide_reg::DEVICE_HEAD,
+        0x40,
+    );
+    heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xC8);
+    // Starting DBDMA AFTER writing IDE command also completes immediately.
+    heathrow_write_le32(&mut pci_mem, ch11_base + dma_reg::CHANNEL_CONTROL, run_wake);
+
+    let mut read_back = vec![0u8; 1024];
+    ram.read_bytes(PhysAddr::from_u32(0x3000), &mut read_back)
+        .unwrap();
+    assert_eq!(read_back, sector_payload);
+
+    // 3. IDE1 ATAPI CD-ROM READ(10) via DBDMA Ch 12 (0x08C00, IRQ 3) and IDE1 (IRQ 14).
+    assert_eq!(
+        heathrow_read_u8(&mut pci_mem, offset::IDE1_START + ide_reg::CYL_LOW),
+        0x14
+    );
+    assert_eq!(
+        heathrow_read_u8(&mut pci_mem, offset::IDE1_START + ide_reg::CYL_HIGH),
+        0xEB
+    );
+    let ch12_base = offset::DBDMA_START + (dbdma_channel::IDE1 as u64) * CHANNEL_STRIDE;
+    write_dbdma_desc(&ram, 0x0300, ATAPI_SECTOR_SIZE as u16, in_cmd, 0x4000);
+    write_dbdma_desc(&ram, 0x0310, 0, stop_cmd, 0);
+    heathrow_write_le32(&mut pci_mem, ch12_base + dma_reg::COMMAND_PTR_LO, 0x0300);
+    heathrow_write_le32(&mut pci_mem, ch12_base + dma_reg::CHANNEL_CONTROL, run_wake);
+
+    heathrow_write_u8(
+        &mut pci_mem,
+        offset::IDE1_START + ide_reg::ERROR_FEATURES,
+        0x01,
+    ); // DMA
+    heathrow_write_u8(&mut pci_mem, offset::IDE1_START + ide_reg::CYL_LOW, 0xFE);
+    heathrow_write_u8(&mut pci_mem, offset::IDE1_START + ide_reg::CYL_HIGH, 0xFF);
+    heathrow_write_u8(&mut pci_mem, offset::IDE1_START + ide_reg::STATUS_CMD, 0xA0);
+
+    // Write 12-byte READ(10) CDB for LBA 2, 1 block (2048 bytes).
+    let mut cdb = [0u8; 12];
+    cdb[0] = 0x28;
+    cdb[2..6].copy_from_slice(&2u32.to_be_bytes());
+    cdb[7..9].copy_from_slice(&1u16.to_be_bytes());
+    for &pair in cdb.as_chunks::<2>().0 {
+        let word_le = u16::from_le_bytes(pair);
+        pci_mem
+            .write(
+                bar0_offset(offset::IDE1_START + ide_reg::DATA),
+                AccessSize::U16,
+                endian::swap_for_size(u64::from(word_le), AccessSize::U16),
+            )
+            .unwrap();
+    }
+    let ev_cd = heathrow_read_le32(&mut pci_mem, 0x20);
+    assert_ne!(ev_cd & (1 << 3), 0);
+    assert_ne!(ev_cd & (1 << 14), 0);
+    let mut cd_read = vec![0u8; ATAPI_SECTOR_SIZE];
+    ram.read_bytes(PhysAddr::from_u32(0x4000), &mut cd_read)
+        .unwrap();
+    assert_eq!(
+        cd_read,
+        cd_bytes[2 * ATAPI_SECTOR_SIZE..3 * ATAPI_SECTOR_SIZE]
+    );
+
+    // 4. Snapshot roundtrip preserves IDE timing/controller registers.
+    heathrow_write_le32(
+        &mut pci_mem,
+        offset::IDE0_START + ide_reg::TIMING_CONFIG,
+        0x1234_5678,
+    );
+    let mut snap = MemSnapshot::default();
+    cfg_addr.save_state(&mut snap).unwrap();
+    heathrow_write_le32(
+        &mut pci_mem,
+        offset::IDE0_START + ide_reg::TIMING_CONFIG,
+        0x0000_0000,
+    );
+    cfg_addr
+        .load_state(cfg_addr.snapshot_version(), &mut snap)
+        .unwrap();
+    assert_eq!(
+        heathrow_read_le32(&mut pci_mem, offset::IDE0_START + ide_reg::TIMING_CONFIG),
+        0x1234_5678
     );
 }

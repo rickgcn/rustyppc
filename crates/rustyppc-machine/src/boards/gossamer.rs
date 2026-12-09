@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustyppc_core::addr::{AddrRange, PhysAddr};
-use rustyppc_core::bus::{BusFault, BusResult, MemoryBus, MmioDevice};
+use rustyppc_core::bus::{BusFault, BusResult, DmaBus, MemoryBus, MmioDevice};
 use rustyppc_core::endian::{self, AccessSize};
 use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::{
@@ -861,6 +861,7 @@ impl MachineBuilder for GossamerBuilder {
 
         let heathrow = Heathrow::new(HeathrowConfig {
             irq: Arc::clone(&irq),
+            dma: Some(Arc::clone(&ram) as Arc<dyn DmaBus>),
             serial_a,
             serial_b,
             power_sink: Some(power_sink),
@@ -871,6 +872,8 @@ impl MachineBuilder for GossamerBuilder {
             initial_pram: resources.pram.take(),
             i2c_bus,
             adb_bus: Arc::clone(&adb_bus),
+            ide0_drives: [None, None],
+            ide1_drives: [None, None],
             trace: Arc::clone(&trace),
         });
         let nvram = heathrow.nvram_handle();
