@@ -16,8 +16,8 @@
 //! - **Onboard video, audio, storage, and Ethernet cells**: Handled as zero-returning stubs inside
 //!   Heathrow until their respective device models land.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustyppc_core::addr::AddrRange;
 use rustyppc_core::bus::{BusFault, BusResult, MmioDevice};
@@ -30,16 +30,21 @@ use rustyppc_core::time::{ClockDomain, VirtTime};
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
 use rustyppc_cpu::ppc::exception::msr;
 use rustyppc_cpu::ppc::{Ppc32Cpu, mpc750};
+use rustyppc_devices::adb::AdbBus;
+use rustyppc_devices::adb::keyboard::AdbKeyboard;
+use rustyppc_devices::adb::mouse::AdbMouse;
 use rustyppc_devices::bridge::grackle::{
     DEFAULT_REVISION_ID, Grackle, config_addr_range, config_data_range, pci_io_range,
     pci_low_mem_range, pci_mem_range,
 };
 use rustyppc_devices::i2c::I2cBus;
 use rustyppc_devices::i2c::spd::SdramSpdEeprom;
+use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::irq::heathrow::HeathrowIrq;
 use rustyppc_devices::macio::heathrow::{HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig};
+use rustyppc_devices::macio::nvram::HeathrowNvram;
 use rustyppc_devices::pmu::PowerSink;
-use rustyppc_devices::pmu::cuda::DEFAULT_RTC_MAC_SECS;
+use rustyppc_devices::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE};
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
 
 use crate::catalog::device::BusKind;
@@ -189,6 +194,9 @@ pub struct GossamerBoard {
     irq: Arc<HeathrowIrq>,
     power: Arc<PowerControl>,
     io_wake: Arc<AtomicBool>,
+    adb_bus: Arc<Mutex<AdbBus>>,
+    nvram: Arc<Mutex<HeathrowNvram>>,
+    pram: Arc<Mutex<[u8; PRAM_SIZE]>>,
     now: VirtTime,
     cpu_cycles: u64,
     last_tb_tick: u64,
@@ -355,6 +363,21 @@ impl Machine for GossamerBoard {
             self.cpu.soft_reset();
         }
     }
+
+    fn inject_input(&mut self, event: HostInputEvent) {
+        if self.adb_bus.lock().unwrap().inject_input(event) {
+            self.grackle.set_now(self.now);
+            self.grackle.tick(self.now);
+        }
+    }
+
+    fn export_nvram(&self) -> Option<Vec<u8>> {
+        Some(self.nvram.lock().unwrap().data().to_vec())
+    }
+
+    fn export_pram(&self) -> Option<Vec<u8>> {
+        Some(self.pram.lock().unwrap().to_vec())
+    }
 }
 
 /// [`MachineBuilder`] constructing [`GossamerBoard`] instances from validated [`MachineSpec`]s.
@@ -426,6 +449,11 @@ impl MachineBuilder for GossamerBuilder {
             );
         }
 
+        let mut adb = AdbBus::new();
+        adb.attach(Box::new(AdbKeyboard::new()));
+        adb.attach(Box::new(AdbMouse::new()));
+        let adb_bus = Arc::new(Mutex::new(adb));
+
         let heathrow = Heathrow::new(HeathrowConfig {
             irq: Arc::clone(&irq),
             serial_a,
@@ -435,8 +463,12 @@ impl MachineBuilder for GossamerBuilder {
                 .initial_rtc_mac_secs
                 .unwrap_or(DEFAULT_RTC_MAC_SECS),
             initial_nvram: resources.nvram.take(),
+            initial_pram: resources.pram.take(),
             i2c_bus,
+            adb_bus: Arc::clone(&adb_bus),
         });
+        let nvram = heathrow.nvram_handle();
+        let pram = heathrow.pram_handle();
 
         let grackle = Grackle::new(DEFAULT_REVISION_ID);
         assert!(
@@ -508,6 +540,9 @@ impl MachineBuilder for GossamerBuilder {
             irq,
             power,
             io_wake,
+            adb_bus,
+            nvram,
+            pram,
             now: VirtTime::ZERO,
             cpu_cycles: 0,
             last_tb_tick: 0,

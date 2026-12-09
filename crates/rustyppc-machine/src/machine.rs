@@ -12,6 +12,7 @@ use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::Snapshotable;
 use rustyppc_core::time::VirtTime;
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
+use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::serial::SerialBackend;
 
 use crate::catalog::device::DeviceCatalog;
@@ -37,6 +38,7 @@ pub struct StepOutcome {
 pub struct BuildResources {
     pub rom: Option<Arc<[u8]>>,
     pub nvram: Option<Vec<u8>>,
+    pub pram: Option<Vec<u8>>,
     pub initial_rtc_mac_secs: Option<u32>,
     /// Indexed host serial backends (`0` = primary port, `1` = secondary port).
     pub serial_ports: BTreeMap<usize, Box<dyn SerialBackend>>,
@@ -52,6 +54,11 @@ impl BuildResources {
 
     pub fn with_nvram(mut self, nvram: Vec<u8>) -> Self {
         self.nvram = Some(nvram);
+        self
+    }
+
+    pub fn with_pram(mut self, pram: Vec<u8>) -> Self {
+        self.pram = Some(pram);
         self
     }
 
@@ -121,6 +128,19 @@ pub trait Machine: Snapshotable + Send {
 
     /// Resets the board (`hard == true` performs full power-on reset; `false` asserts `SRESET`).
     fn reset(&mut self, hard: bool);
+
+    /// Delivers a bus-agnostic host keyboard or mouse event to the board's attached input bus.
+    fn inject_input(&mut self, _event: HostInputEvent) {}
+
+    /// Exports the board's current battery-backed NVRAM contents for host persistence, if present.
+    fn export_nvram(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Exports the board's current battery-backed PRAM contents for host persistence, if present.
+    fn export_pram(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Board constructor paired with its static [`MachineDescriptor`].

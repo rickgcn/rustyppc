@@ -11,6 +11,7 @@ use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
 use rustyppc_core::time::VirtTime;
+use rustyppc_devices::adb::AdbBus;
 use rustyppc_devices::bridge::grackle::{Grackle, GrackleWindow, PCI_MEM_BASE};
 use rustyppc_devices::i2c::I2cBus;
 use rustyppc_devices::i2c::spd::SdramSpdEeprom;
@@ -316,7 +317,9 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         power_sink: Some(power.clone()),
         initial_rtc_mac_secs: DEFAULT_RTC_MAC_SECS,
         initial_nvram: None,
+        initial_pram: None,
         i2c_bus,
+        adb_bus: Arc::new(Mutex::new(AdbBus::new())),
     });
     assert!(grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)));
 

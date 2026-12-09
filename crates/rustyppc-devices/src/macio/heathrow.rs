@@ -28,7 +28,7 @@
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
 //!   for readback without gating clocks or holding sub-cells in reset.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustyppc_core::bus::{BusFault, BusResult};
 use rustyppc_core::endian::AccessSize;
@@ -37,12 +37,13 @@ use rustyppc_core::snapshot::{
 };
 use rustyppc_core::time::VirtTime;
 
+use crate::adb::AdbBus;
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
 use crate::pci::{BarKind, BarSpec, PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
 use crate::pmu::PowerSink;
-use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, ViaCuda};
+use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE, ViaCuda};
 use crate::serial::z8530::{Channel, Z8530};
 use crate::serial::{NullSerial, SerialBackend};
 
@@ -81,7 +82,9 @@ pub struct HeathrowConfig {
     pub power_sink: Option<Arc<dyn PowerSink>>,
     pub initial_rtc_mac_secs: u32,
     pub initial_nvram: Option<Vec<u8>>,
+    pub initial_pram: Option<Vec<u8>>,
     pub i2c_bus: I2cBus,
+    pub adb_bus: Arc<Mutex<AdbBus>>,
 }
 
 impl HeathrowConfig {
@@ -94,7 +97,9 @@ impl HeathrowConfig {
             power_sink: None,
             initial_rtc_mac_secs: DEFAULT_RTC_MAC_SECS,
             initial_nvram: None,
+            initial_pram: None,
             i2c_bus: I2cBus::new(),
+            adb_bus: Arc::new(Mutex::new(AdbBus::new())),
         }
     }
 }
@@ -109,7 +114,7 @@ pub struct Heathrow {
     irq: Arc<HeathrowIrq>,
     scc: Z8530,
     via_cuda: ViaCuda,
-    nvram: HeathrowNvram,
+    nvram: Arc<Mutex<HeathrowNvram>>,
 }
 
 impl Heathrow {
@@ -144,17 +149,19 @@ impl Heathrow {
             line::SCC_A,
             line::SCC_B,
         );
-        let via_cuda = ViaCuda::with_i2c_bus(
+        let via_cuda = ViaCuda::with_buses(
             Some(via_irq),
             line::VIA_CUDA,
             cfg.power_sink,
             cfg.initial_rtc_mac_secs,
             cfg.i2c_bus,
+            cfg.adb_bus,
+            cfg.initial_pram.as_deref(),
         );
-        let nvram = match cfg.initial_nvram {
+        let nvram = Arc::new(Mutex::new(match cfg.initial_nvram {
             Some(bytes) => HeathrowNvram::from_bytes(&bytes),
             None => HeathrowNvram::new(),
-        };
+        }));
 
         Self {
             config,
@@ -189,12 +196,16 @@ impl Heathrow {
         &mut self.via_cuda
     }
 
-    pub fn nvram(&self) -> &HeathrowNvram {
-        &self.nvram
+    pub fn nvram_handle(&self) -> Arc<Mutex<HeathrowNvram>> {
+        Arc::clone(&self.nvram)
     }
 
-    pub fn nvram_mut(&mut self) -> &mut HeathrowNvram {
-        &mut self.nvram
+    pub fn pram_handle(&self) -> Arc<Mutex<[u8; PRAM_SIZE]>> {
+        self.via_cuda.pram_handle()
+    }
+
+    pub fn adb_bus(&self) -> &Arc<Mutex<AdbBus>> {
+        self.via_cuda.adb_bus()
     }
 
     pub fn fcr(&self) -> u32 {
@@ -297,7 +308,7 @@ impl PciDevice for Heathrow {
             offset::NVRAM_START..=offset::NVRAM_END => {
                 let rel = offset - offset::NVRAM_START;
                 debug_assert!(rel < NVRAM_WINDOW_SIZE);
-                self.nvram.read_mmio(rel, size)
+                self.nvram.lock().unwrap().read_mmio(rel, size)
             }
             _ => Ok(0),
         }
@@ -337,7 +348,7 @@ impl PciDevice for Heathrow {
             offset::NVRAM_START..=offset::NVRAM_END => {
                 let rel = offset - offset::NVRAM_START;
                 debug_assert!(rel < NVRAM_WINDOW_SIZE);
-                self.nvram.write_mmio(rel, size, value)
+                self.nvram.lock().unwrap().write_mmio(rel, size, value)
             }
             _ => Ok(()),
         }
@@ -385,8 +396,9 @@ impl Snapshotable for Heathrow {
         self.scc.save_state(writer)?;
         writer.write_u32(self.via_cuda.snapshot_version())?;
         self.via_cuda.save_state(writer)?;
-        writer.write_u32(self.nvram.snapshot_version())?;
-        self.nvram.save_state(writer)
+        let nvram = self.nvram.lock().unwrap();
+        writer.write_u32(nvram.snapshot_version())?;
+        nvram.save_state(writer)
     }
 
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
@@ -410,6 +422,6 @@ impl Snapshotable for Heathrow {
         let via_ver = reader.read_u32()?;
         self.via_cuda.load_state(via_ver, reader)?;
         let nvram_ver = reader.read_u32()?;
-        self.nvram.load_state(nvram_ver, reader)
+        self.nvram.lock().unwrap().load_state(nvram_ver, reader)
     }
 }
