@@ -19,6 +19,8 @@
 use std::sync::Arc;
 
 use rustyppc_core::addr::AddrRange;
+use rustyppc_core::bus::{BusFault, BusResult, MmioDevice};
+use rustyppc_core::endian::{self, AccessSize};
 use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
@@ -53,6 +55,12 @@ pub const GOSSAMER_ID: MachineId = MachineId("apple.gossamer-rev-bc");
 
 /// Expected size of the Old World Gossamer system ROM image (4 MiB).
 pub const GOSSAMER_ROM_SIZE: usize = 4 * 1024 * 1024;
+
+const BOARD_ID_BASE: u64 = 0xFF00_0000;
+const BOARD_ID_SIZE: u64 = 0x10;
+/// Gossamer Rev B/C board strap register at `0xFF00_0004`:
+/// desktop family (`0x3`), SDRAM, Audio I/O personality, and `66.82 MHz` bus strap (`bits 3:1 = 6`).
+const GOSSAMER_BOARD_ID: u16 = 0x300C;
 
 const ROM_MIRROR_BASE: u64 = 0xFF80_0000;
 const ROM_MAIN_BASE: u64 = 0xFFC0_0000;
@@ -122,6 +130,50 @@ pub const GOSSAMER_DESCRIPTOR: MachineDescriptor = MachineDescriptor {
     },
     slots: &GOSSAMER_SLOTS,
 };
+
+/// Read-only Gossamer motherboard configuration / personality ID strap register (`0xFF00_0004`).
+struct GossamerBoardId {
+    id: u16,
+}
+
+impl Snapshotable for GossamerBoardId {
+    fn snapshot_id(&self) -> &'static str {
+        "boards.gossamer.board_id"
+    }
+
+    fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+        writer.write_u16(self.id)
+    }
+
+    fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
+        if version != self.snapshot_version() {
+            return Err(SnapshotError::VersionMismatch {
+                id: self.snapshot_id(),
+                expected: self.snapshot_version(),
+                found: version,
+            });
+        }
+        self.id = reader.read_u16()?;
+        Ok(())
+    }
+}
+
+impl MmioDevice for GossamerBoardId {
+    fn read(&mut self, offset: u64, size: AccessSize) -> BusResult<u64> {
+        let mut regs = [0u8; 16];
+        regs[4..6].copy_from_slice(&self.id.to_be_bytes());
+        let pos = offset as usize;
+        let end = pos + size.byte_len();
+        let slice = regs.get(pos..end).ok_or(BusFault::Unmapped)?;
+        Ok(endian::read_be(slice, size))
+    }
+
+    fn write(&mut self, _offset: u64, _size: AccessSize, _value: u64) -> BusResult<()> {
+        Ok(())
+    }
+
+    fn reset(&mut self, _hard: bool) {}
+}
 
 /// Executable Power Macintosh G3 (Beige) board instance.
 pub struct GossamerBoard {
@@ -380,6 +432,15 @@ impl MachineBuilder for GossamerBuilder {
             config_data_range(),
             10,
             Box::new(grackle.config_data_window()),
+        );
+
+        // Priority 20: Gossamer motherboard configuration / personality ID register (`0xFF00_0004`).
+        bus.map_mmio(
+            AddrRange::new(BOARD_ID_BASE, BOARD_ID_SIZE).expect("valid board ID range"),
+            20,
+            Box::new(GossamerBoardId {
+                id: GOSSAMER_BOARD_ID,
+            }),
         );
 
         // Priority 20: 4 MiB Old World ROM at `0xFFC0_0000` plus 8 MiB `RCS0#` low-half mirror.
