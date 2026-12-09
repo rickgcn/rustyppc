@@ -19,8 +19,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+use rustyppc_debug::trace::{TraceFilter, TraceSubsystem};
 use rustyppc_devices::input::MouseButton;
 use rustyppc_ui::core::controller::{AppAction, AppController, CommandId, SubWindow};
+use rustyppc_ui::core::dock::{DockDropTarget, DockSide, hit_test_drop_target};
 use rustyppc_ui::core::keymap::PhysicalKey;
 use rustyppc_ui::core::runtime::WakeSink;
 use rustyppc_ui::core::store::{VmLibrary, WindowGeometry};
@@ -51,37 +53,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE, EN_KILLFOCUS,
     EN_SETFOCUS, ES_AUTOHSCROLL, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
-    HMENU, IDC_ARROW, IDC_HAND, IDC_SIZEWE, IsZoomed, KillTimer, LoadCursorW, MSG, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE,
-    SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetMenu, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOVE, WM_NCACTIVATE, WM_NCPAINT, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    HMENU, IDC_ARROW, IDC_HAND, IDC_SIZENS, IDC_SIZEWE, IsZoomed, KillTimer, LoadCursorW, MSG,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_MAXIMIZE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetMenu, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCPAINT, WM_PAINT,
+    WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PWSTR, w};
 
-use crate::shell::win32::effects::{ShellHooks, execute_effects, show_alert};
-use crate::shell::win32::gfx::D2dCanvas;
+use crate::shell::win32::effects::{ShellHooks, copy_to_clipboard, execute_effects, show_alert};
+use crate::shell::win32::form_view::show_popup_choices;
+use crate::shell::win32::gfx::{D2dCanvas, RectF};
 use crate::shell::win32::input::{
     CaptureGuard, WM_APP_WINKEY, decode_key_lparam, read_raw_mouse_delta, register_raw_mouse,
     scancode_to_physical_key,
 };
 use crate::shell::win32::layout::{
-    FrameLayout, HitTarget, PointerState, SIDEBAR_DEFAULT_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W,
-    STATUSBAR_H, TOOLBAR_H, render_main_window,
+    CursorKind, FrameLayout, HitTarget, PointerState, SIDEBAR_DEFAULT_W, SIDEBAR_MAX_W,
+    SIDEBAR_MIN_W, STATUSBAR_H, TOOLBAR_H, render_main_window,
 };
 use crate::shell::win32::menu::{
     build_main_menu, client_to_screen, handle_dark_menubar_message, id_to_cmd,
     paint_menubar_bottom_line, show_context_menu, sync_popup_menu, to_wide,
 };
 use crate::shell::win32::theme::{WinPalette, apply_titlebar_dark_mode, set_process_dark_menus};
-use crate::shell::win32::tools::{ToolActionQueue, ToolWindows, WM_APP_TOOL_ACTION};
+use crate::shell::win32::tools::{TRACE_LEVELS, ToolActionQueue, ToolWindows, WM_APP_TOOL_ACTION};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const TIMER_POLL_ID: usize = 1;
@@ -285,6 +288,16 @@ impl MainWindowState {
         }
     }
 
+    fn sync_docked_controls(&mut self) {
+        let hiding = self.pointer.dragging_dock_panel.is_some();
+        self.tools.sync_docked_rects(
+            self.layout.docked_serial_edit_rect,
+            self.layout.docked_trace_edit_rect,
+            self.dpi_scale(),
+            hiding,
+        );
+    }
+
     fn apply_fullscreen(&mut self, enable: bool) {
         // SAFETY: Standard Win32 borderless fullscreen toggle.
         unsafe {
@@ -450,6 +463,7 @@ impl MainWindowState {
         let mut capture_change: Option<bool> = None;
         let mut resize_req: Option<(u32, u32)> = None;
         let mut open_tools: Vec<SubWindow> = Vec::new();
+        let mut close_tools: Vec<SubWindow> = Vec::new();
         let hwnd = self.hwnd;
         let palette = self.palette;
         {
@@ -470,6 +484,9 @@ impl MainWindowState {
                 on_open_tool: &mut |sub| {
                     open_tools.push(sub);
                 },
+                on_close_tool: &mut |sub| {
+                    close_tools.push(sub);
+                },
             };
             execute_effects(hwnd, &mut self.ctrl, effects, &mut hooks);
         }
@@ -484,6 +501,13 @@ impl MainWindowState {
         }
         if let Some(on) = capture_change {
             self.apply_capture(on);
+        }
+        for sub in close_tools {
+            match sub {
+                SubWindow::SerialConsole => self.tools.close_serial(),
+                SubWindow::DebugTrace => self.tools.close_trace(),
+                _ => {}
+            }
         }
         for sub in open_tools {
             match sub {
@@ -741,7 +765,7 @@ fn run_inner() -> ExitCode {
                 SW_SHOWNORMAL
             },
         );
-        let _ = SetTimer(Some(hwnd), TIMER_POLL_ID, 250, None);
+        let _ = SetTimer(Some(hwnd), TIMER_POLL_ID, 100, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
@@ -785,7 +809,8 @@ unsafe extern "system" fn wnd_proc(
             register_raw_mouse(hwnd);
             let edit_bg_brush = CreateSolidBrush(payload.palette.bg_input.colorref());
             let tool_queue: ToolActionQueue = Rc::new(RefCell::new(VecDeque::new()));
-            let tools = ToolWindows::new(hwnd, Rc::clone(&tool_queue));
+            let tools =
+                ToolWindows::new(hwnd, Rc::clone(&tool_queue), dpi, payload.palette.is_dark);
             let mut state = Box::new(MainWindowState {
                 hwnd,
                 menu: payload.menu,
@@ -842,6 +867,7 @@ unsafe extern "system" fn wnd_proc(
             if search_moved {
                 st.sync_search_control();
             }
+            st.sync_docked_controls();
             LRESULT(0)
         }
         WM_PRINTCLIENT => {
@@ -869,6 +895,7 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             st.canvas.set_dpi(new_dpi);
             st.rebuild_search_font(new_dpi);
+            st.tools.on_dpi_changed(new_dpi);
             // SAFETY: `lparam` points to Windows' suggested DPI-scaled `RECT`.
             unsafe {
                 let rc = &*(lparam.0 as *const RECT);
@@ -889,9 +916,9 @@ unsafe extern "system" fn wnd_proc(
             st.refresh_theme();
             LRESULT(0)
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-            // SAFETY: Sets Fluent foreground and background colors for the child search `EDIT`.
+            // SAFETY: Sets Fluent foreground and background colors for child `EDIT` controls.
             unsafe {
                 SetTextColor(hdc, st.palette.text_primary.colorref());
                 SetBkColor(hdc, st.palette.bg_input.colorref());
@@ -964,6 +991,39 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
 
+            if let Some(side) = st.pointer.dragging_dock_splitter {
+                if let Some(ws) = st.layout.right_workspace_rect {
+                    let raw = match side {
+                        DockSide::Left => x_dip - ws.x,
+                        DockSide::Right => ws.right() - x_dip,
+                        DockSide::Top => y_dip - ws.y,
+                        DockSide::Bottom => ws.bottom() - y_dip,
+                    };
+                    let size_dip = raw.round().max(0.0) as u32;
+                    if st.ctrl.dock().zone(side).size_dip != size_dip {
+                        st.dispatch(AppAction::DockResizeSide { side, size_dip });
+                    }
+                }
+                return LRESULT(0);
+            }
+
+            if let Some((panel, sx, sy)) = st.pointer.pending_dock_drag
+                && (x_dip - sx).hypot(y_dip - sy) >= 6.0
+            {
+                st.pointer.pending_dock_drag = None;
+                st.pointer.dragging_dock_panel = Some(panel);
+            }
+
+            if let Some(panel) = st.pointer.dragging_dock_panel {
+                if let Some(ref solved) = st.layout.solved_dock {
+                    st.pointer.dock_drop_preview =
+                        Some(hit_test_drop_target(solved, panel, x_dip, y_dip));
+                }
+                st.sync_docked_controls();
+                st.invalidate();
+                return LRESULT(0);
+            }
+
             let hit = st.layout.hit_test(x_dip, y_dip);
             let next_hover = hit.map(|h| h.target.clone());
             let next_tip = hit.and_then(|h| h.tooltip.clone());
@@ -992,19 +1052,26 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(1);
             }
             if (lparam.0 & 0xFFFF) == 1 {
-                let (hand, resize) = if st.pointer.dragging_splitter {
-                    (false, true)
+                let cursor_kind = if st.pointer.dragging_splitter {
+                    CursorKind::SizeWE
+                } else if let Some(side) = st.pointer.dragging_dock_splitter {
+                    if side.is_horizontal() {
+                        CursorKind::SizeWE
+                    } else {
+                        CursorKind::SizeNS
+                    }
+                } else if st.pointer.dragging_dock_panel.is_some() {
+                    CursorKind::Hand
                 } else {
                     st.layout
                         .hit_test(st.pointer.mouse_x, st.pointer.mouse_y)
-                        .map_or((false, false), |h| (h.hand_cursor, h.resize_cursor))
+                        .map_or(CursorKind::Arrow, |h| h.cursor)
                 };
-                let cursor_id = if resize {
-                    IDC_SIZEWE
-                } else if hand {
-                    IDC_HAND
-                } else {
-                    IDC_ARROW
+                let cursor_id = match cursor_kind {
+                    CursorKind::Arrow => IDC_ARROW,
+                    CursorKind::Hand => IDC_HAND,
+                    CursorKind::SizeWE => IDC_SIZEWE,
+                    CursorKind::SizeNS => IDC_SIZENS,
                 };
                 // SAFETY: Sets standard OS cursor.
                 unsafe {
@@ -1058,6 +1125,21 @@ unsafe extern "system" fn wnd_proc(
                             let _ = SetCapture(hwnd);
                         }
                     }
+                    HitTarget::DockSplitter(side) => {
+                        st.pointer.dragging_dock_splitter = Some(side);
+                        // SAFETY: Captures pointer until `WM_LBUTTONUP` while resizing dock zone.
+                        unsafe {
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
+                    HitTarget::DockTab { side, panel } => {
+                        st.dispatch(AppAction::DockSelectTab { side, panel });
+                        st.pointer.pending_dock_drag = Some((panel, x_dip, y_dip));
+                        // SAFETY: Captures pointer to distinguish click vs tab drag-and-drop.
+                        unsafe {
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
                     HitTarget::SelectVm(slug) => {
                         st.dispatch(AppAction::SelectVm(slug));
                     }
@@ -1091,6 +1173,39 @@ unsafe extern "system" fn wnd_proc(
                 st.invalidate();
                 return LRESULT(0);
             }
+            if st.pointer.dragging_dock_splitter.take().is_some() {
+                // SAFETY: Releases dock splitter pointer capture.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                st.invalidate();
+                return LRESULT(0);
+            }
+            if let Some(panel) = st.pointer.dragging_dock_panel.take() {
+                let preview = st.pointer.dock_drop_preview.take();
+                st.pointer.pending_dock_drag = None;
+                // SAFETY: Releases tab drag pointer capture.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(p) = preview {
+                    st.dispatch(AppAction::DockMovePanel {
+                        panel,
+                        target: p.target,
+                    });
+                }
+                st.sync_docked_controls();
+                st.invalidate();
+                return LRESULT(0);
+            }
+            if st.pointer.pending_dock_drag.take().is_some() {
+                // SAFETY: Releases pointer capture from short tab click.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                st.invalidate();
+                return LRESULT(0);
+            }
             if let Some(pressed) = st.pointer.pressed.take() {
                 // SAFETY: Releases button pointer capture.
                 unsafe {
@@ -1113,6 +1228,88 @@ unsafe extern "system" fn wnd_proc(
                                 commands.into_iter().map(Some).collect();
                             if let Some(cmd) = show_context_menu(hwnd, sx, sy, &items, &st.ctrl) {
                                 st.dispatch(AppAction::Command(cmd));
+                            }
+                        }
+                        HitTarget::DockPopOut(panel) => {
+                            st.dispatch(AppAction::DockMovePanel {
+                                panel,
+                                target: DockDropTarget::Float,
+                            });
+                        }
+                        HitTarget::DockClose(panel) => {
+                            st.dispatch(AppAction::DockClosePanel(panel));
+                        }
+                        HitTarget::DockSerialCopy => {
+                            if let Some(live) = st.ctrl.selected_live() {
+                                copy_to_clipboard(hwnd, &live.serial_text_cache);
+                            }
+                        }
+                        HitTarget::DockSerialClear => {
+                            st.dispatch(AppAction::SerialClear);
+                        }
+                        HitTarget::DockTraceTogglePause => {
+                            st.dispatch(AppAction::TraceTogglePause);
+                        }
+                        HitTarget::DockTraceClear => {
+                            st.dispatch(AppAction::TraceClear);
+                        }
+                        HitTarget::DockTraceExport => {
+                            st.dispatch(AppAction::TraceExport);
+                        }
+                        HitTarget::DockTraceCopy => {
+                            if let Some(live) = st.ctrl.selected_live() {
+                                copy_to_clipboard(hwnd, &live.trace_channel.dump_string());
+                            }
+                        }
+                        HitTarget::DockTraceLevel => {
+                            if let Some(live) = st.ctrl.selected_live() {
+                                let filter = live.trace_filter;
+                                let labels: Vec<String> =
+                                    TRACE_LEVELS.iter().map(|(_, s)| (*s).to_owned()).collect();
+                                let cur_idx = TRACE_LEVELS
+                                    .iter()
+                                    .position(|(l, _)| *l == filter.max_level)
+                                    .unwrap_or(2);
+                                if let Some(idx) = show_popup_choices(
+                                    hwnd,
+                                    hit.rect,
+                                    st.dpi_scale(),
+                                    &labels,
+                                    Some(cur_idx),
+                                ) {
+                                    let mut next = filter;
+                                    next.max_level = TRACE_LEVELS[idx].0;
+                                    st.dispatch(AppAction::TraceSetFilter(next));
+                                }
+                            }
+                        }
+                        HitTarget::DockTraceAll => {
+                            if let Some(live) = st.ctrl.selected_live() {
+                                let next = TraceFilter::new(
+                                    TraceSubsystem::ALL,
+                                    live.trace_filter.max_level,
+                                );
+                                st.dispatch(AppAction::TraceSetFilter(next));
+                            }
+                        }
+                        HitTarget::DockTraceNone => {
+                            if let Some(live) = st.ctrl.selected_live() {
+                                let next = TraceFilter::new(
+                                    TraceSubsystem::NONE,
+                                    live.trace_filter.max_level,
+                                );
+                                st.dispatch(AppAction::TraceSetFilter(next));
+                            }
+                        }
+                        HitTarget::DockTraceSub(sub) => {
+                            if let Some(live) = st.ctrl.selected_live() {
+                                let mut next = live.trace_filter;
+                                next.subsystems = if next.subsystems.contains(sub) {
+                                    next.subsystems.without(sub)
+                                } else {
+                                    next.subsystems.union(sub)
+                                };
+                                st.dispatch(AppAction::TraceSetFilter(next));
                             }
                         }
                         _ => {}
@@ -1164,28 +1361,76 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             let (x_dip, y_dip) = lparam_to_dip(lparam, st.dpi_scale());
-            if let Some(hit) = st.layout.hit_test(x_dip, y_dip).cloned()
-                && let HitTarget::SelectVm(slug) = hit.target
-            {
-                st.dispatch(AppAction::SelectVm(slug));
-                let (px, py) = lparam_to_px(lparam);
-                let (sx, sy) = client_to_screen(hwnd, px, py);
-                let menu_cmds = [
-                    Some(CommandId::PowerOn),
-                    Some(CommandId::BootToOpenFirmware),
-                    Some(CommandId::Pause),
-                    Some(CommandId::Resume),
-                    Some(CommandId::PowerOff),
-                    None,
-                    Some(CommandId::OpenSettings),
-                    Some(CommandId::OpenSnapshots),
-                    Some(CommandId::DuplicateMachine),
-                    Some(CommandId::RevealMachineFolder),
-                    None,
-                    Some(CommandId::DeleteMachine),
-                ];
-                if let Some(cmd) = show_context_menu(hwnd, sx, sy, &menu_cmds, &st.ctrl) {
-                    st.dispatch(AppAction::Command(cmd));
+            if let Some(hit) = st.layout.hit_test(x_dip, y_dip).cloned() {
+                match hit.target {
+                    HitTarget::SelectVm(slug) => {
+                        st.dispatch(AppAction::SelectVm(slug));
+                        let (px, py) = lparam_to_px(lparam);
+                        let (sx, sy) = client_to_screen(hwnd, px, py);
+                        let menu_cmds = [
+                            Some(CommandId::PowerOn),
+                            Some(CommandId::BootToOpenFirmware),
+                            Some(CommandId::Pause),
+                            Some(CommandId::Resume),
+                            Some(CommandId::PowerOff),
+                            None,
+                            Some(CommandId::OpenSettings),
+                            Some(CommandId::OpenSnapshots),
+                            Some(CommandId::DuplicateMachine),
+                            Some(CommandId::RevealMachineFolder),
+                            None,
+                            Some(CommandId::DeleteMachine),
+                        ];
+                        if let Some(cmd) = show_context_menu(hwnd, sx, sy, &menu_cmds, &st.ctrl) {
+                            st.dispatch(AppAction::Command(cmd));
+                        }
+                    }
+                    HitTarget::DockTab { side, panel } => {
+                        let choices = vec![
+                            "Dock Left".to_owned(),
+                            "Dock Right".to_owned(),
+                            "Dock Top".to_owned(),
+                            "Dock Bottom".to_owned(),
+                            "Float in Separate Window".to_owned(),
+                            "Close Panel".to_owned(),
+                        ];
+                        let cur = match side {
+                            DockSide::Left => Some(0),
+                            DockSide::Right => Some(1),
+                            DockSide::Top => Some(2),
+                            DockSide::Bottom => Some(3),
+                        };
+                        let anchor = RectF::new(x_dip, y_dip, 1.0, 1.0);
+                        if let Some(idx) =
+                            show_popup_choices(hwnd, anchor, st.dpi_scale(), &choices, cur)
+                        {
+                            match idx {
+                                0 => st.dispatch(AppAction::DockMovePanel {
+                                    panel,
+                                    target: DockDropTarget::DockSide(DockSide::Left),
+                                }),
+                                1 => st.dispatch(AppAction::DockMovePanel {
+                                    panel,
+                                    target: DockDropTarget::DockSide(DockSide::Right),
+                                }),
+                                2 => st.dispatch(AppAction::DockMovePanel {
+                                    panel,
+                                    target: DockDropTarget::DockSide(DockSide::Top),
+                                }),
+                                3 => st.dispatch(AppAction::DockMovePanel {
+                                    panel,
+                                    target: DockDropTarget::DockSide(DockSide::Bottom),
+                                }),
+                                4 => st.dispatch(AppAction::DockMovePanel {
+                                    panel,
+                                    target: DockDropTarget::Float,
+                                }),
+                                5 => st.dispatch(AppAction::DockClosePanel(panel)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
@@ -1243,11 +1488,24 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            st.dispatch(AppAction::WindowFocusLost);
+            if st.pointer.dragging_dock_panel.is_some()
+                || st.pointer.pending_dock_drag.is_some()
+                || st.pointer.dragging_dock_splitter.is_some()
+            {
+                st.pointer.dragging_dock_panel = None;
+                st.pointer.pending_dock_drag = None;
+                st.pointer.dragging_dock_splitter = None;
+                st.pointer.dock_drop_preview = None;
+                st.sync_docked_controls();
+                st.invalidate();
+            }
+            if st.ctrl.is_captured() {
+                st.dispatch(AppAction::WindowFocusLost);
+            }
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) == 0 {
+            if (wparam.0 & 0xFFFF) == 0 && st.ctrl.is_captured() {
                 st.dispatch(AppAction::WindowFocusLost);
             }
             // SAFETY: Default activation handling.
@@ -1273,7 +1531,7 @@ unsafe extern "system" fn wnd_proc(
             if new_frame {
                 st.last_painted_seq = cur_seq;
             }
-            if changed {
+            if changed || msg == WM_TIMER {
                 st.tools.sync(&st.ctrl, st.palette);
             }
             if changed || new_frame {

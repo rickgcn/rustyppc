@@ -4,11 +4,17 @@
 //! right workspace pane (Welcome / Stopped Machine Summary / Active Display), and bottom
 //! 86Box-style status bar with clickable hardware activity LEDs.
 
+use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
 use rustyppc_ui::core::controller::{
     AppController, CommandId, LiveDisplayModel, MachineSummary, RightPaneView, SidebarRow,
     StatusBarModel, ToolbarItem,
 };
+use rustyppc_ui::core::dock::{
+    DockDropPreview, DockDropTarget, DockPanelId, DockRect, DockSide, SolvedDock, SolvedDockZone,
+    solve_dock,
+};
 use rustyppc_ui::core::forms::StatusTone;
+use rustyppc_ui::core::store::SerialBackendKind;
 use rustyppc_vmm::state::VmState;
 
 use crate::shell::win32::gfx::{D2dCanvas, RectF, TextAlign, TextStyle};
@@ -27,6 +33,16 @@ pub const SIDEBAR_MAX_W: f32 = 360.0;
 /// Width of the draggable splitter hit zone in logical DIPs.
 const SPLITTER_HIT_W: f32 = 6.0;
 
+/// Pointer cursor hint associated with a [`HitRegion`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorKind {
+    #[default]
+    Arrow,
+    Hand,
+    SizeWE,
+    SizeNS,
+}
+
 /// Interactive target produced by layout for pointer hover, press, click, and context menus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
@@ -39,6 +55,23 @@ pub enum HitTarget {
     Splitter,
     DisplayArea,
     StatusIndicator(&'static str),
+    DockSplitter(DockSide),
+    DockTab {
+        side: DockSide,
+        panel: DockPanelId,
+    },
+    DockPopOut(DockPanelId),
+    DockClose(DockPanelId),
+    DockSerialCopy,
+    DockSerialClear,
+    DockTraceTogglePause,
+    DockTraceClear,
+    DockTraceExport,
+    DockTraceCopy,
+    DockTraceLevel,
+    DockTraceAll,
+    DockTraceNone,
+    DockTraceSub(TraceSubsystem),
 }
 
 /// One clickable or hoverable rectangle in logical DIPs.
@@ -47,8 +80,7 @@ pub struct HitRegion {
     pub rect: RectF,
     pub target: HitTarget,
     pub enabled: bool,
-    pub hand_cursor: bool,
-    pub resize_cursor: bool,
+    pub cursor: CursorKind,
     pub tooltip: Option<String>,
 }
 
@@ -60,6 +92,10 @@ pub struct PointerState {
     pub hovered: Option<HitTarget>,
     pub pressed: Option<HitTarget>,
     pub dragging_splitter: bool,
+    pub dragging_dock_splitter: Option<DockSide>,
+    pub pending_dock_drag: Option<(DockPanelId, f32, f32)>,
+    pub dragging_dock_panel: Option<DockPanelId>,
+    pub dock_drop_preview: Option<DockDropPreview>,
     pub search_focused: bool,
 }
 
@@ -69,6 +105,10 @@ pub struct FrameLayout {
     pub hits: Vec<HitRegion>,
     pub search_edit_rect: RectF,
     pub display_rect: Option<RectF>,
+    pub right_workspace_rect: Option<RectF>,
+    pub solved_dock: Option<SolvedDock>,
+    pub docked_serial_edit_rect: Option<RectF>,
+    pub docked_trace_edit_rect: Option<RectF>,
 }
 
 impl FrameLayout {
@@ -138,7 +178,16 @@ pub fn render_main_window(
             );
         }
         RightPaneView::Display(disp) => {
-            render_live_display(canvas, ctrl, palette, right_rect, &disp, &mut layout);
+            layout.right_workspace_rect = Some(right_rect);
+            render_docked_display_workspace(
+                canvas,
+                ctrl,
+                palette,
+                pointer,
+                right_rect,
+                &disp,
+                &mut layout,
+            );
         }
     }
 
@@ -190,8 +239,7 @@ pub fn render_main_window(
         rect: splitter_rect,
         target: HitTarget::Splitter,
         enabled: true,
-        hand_cursor: false,
-        resize_cursor: true,
+        cursor: CursorKind::SizeWE,
         tooltip: None,
     });
 
@@ -267,6 +315,7 @@ fn render_toolbar(
             item.primary,
             item.destructive,
             enabled,
+            item.state.checked,
             main_hot || drop_hot,
             main_down || drop_down,
         );
@@ -317,8 +366,11 @@ fn render_toolbar(
             rect: main_rect,
             target: main_target,
             enabled,
-            hand_cursor: enabled,
-            resize_cursor: false,
+            cursor: if enabled {
+                CursorKind::Hand
+            } else {
+                CursorKind::Arrow
+            },
             tooltip: Some(command_tooltip(item.command, item.label)),
         });
 
@@ -336,8 +388,11 @@ fn render_toolbar(
                 rect: drop_rect,
                 target: drop_target,
                 enabled,
-                hand_cursor: enabled,
-                resize_cursor: false,
+                cursor: if enabled {
+                    CursorKind::Hand
+                } else {
+                    CursorKind::Arrow
+                },
                 tooltip: Some(format!("{} Options", item.label)),
             });
         }
@@ -463,8 +518,7 @@ fn render_sidebar(
         rect: add_rect,
         target: add_target,
         enabled: true,
-        hand_cursor: true,
-        resize_cursor: false,
+        cursor: CursorKind::Hand,
         tooltip: Some("New Virtual Machine (Ctrl+N)".to_owned()),
     });
 
@@ -556,8 +610,7 @@ fn render_sidebar(
                 rect: row_rect,
                 target,
                 enabled: true,
-                hand_cursor: true,
-                resize_cursor: false,
+                cursor: CursorKind::Hand,
                 tooltip: None,
             });
             y += row_h + 3.0;
@@ -961,8 +1014,7 @@ fn render_firmware_card(
         rect: mgr_rect,
         target: mgr_target,
         enabled: true,
-        hand_cursor: true,
-        resize_cursor: false,
+        cursor: CursorKind::Hand,
         tooltip: Some("Open Snapshot Manager".to_owned()),
     });
 }
@@ -1165,6 +1217,681 @@ fn render_hardware_card(
     }
 }
 
+fn render_docked_display_workspace(
+    canvas: &mut D2dCanvas,
+    ctrl: &AppController,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    workspace: RectF,
+    disp: &LiveDisplayModel,
+    layout: &mut FrameLayout,
+) {
+    let solved = solve_dock(
+        DockRect::new(workspace.x, workspace.y, workspace.w, workspace.h),
+        ctrl.dock(),
+    );
+    let disp_rect = from_dock_rect(solved.display_rect);
+    render_live_display(canvas, ctrl, palette, disp_rect, disp, layout);
+
+    for zone in &solved.zones {
+        render_dock_zone(canvas, ctrl, palette, pointer, zone, layout);
+    }
+
+    if let Some(drag_panel) = pointer.dragging_dock_panel
+        && let Some(ref preview) = pointer.dock_drop_preview
+    {
+        render_dock_drag_overlay(canvas, palette, drag_panel, preview, pointer);
+    }
+
+    layout.solved_dock = Some(solved);
+}
+
+fn from_dock_rect(r: DockRect) -> RectF {
+    RectF::new(r.x, r.y, r.w, r.h)
+}
+
+const DOCK_TAB_H: f32 = 28.0;
+const DOCK_BAR_H: f32 = 30.0;
+
+const DOCK_TRACE_SUBSYSTEMS: [(TraceSubsystem, &str); 16] = [
+    (TraceSubsystem::CPU, "CPU"),
+    (TraceSubsystem::MMU, "MMU"),
+    (TraceSubsystem::EXC, "EXC"),
+    (TraceSubsystem::BRIDGE, "BRIDGE"),
+    (TraceSubsystem::PCI, "PCI"),
+    (TraceSubsystem::MACIO, "MACIO"),
+    (TraceSubsystem::DBDMA, "DBDMA"),
+    (TraceSubsystem::PMU, "PMU"),
+    (TraceSubsystem::SERIAL, "SERIAL"),
+    (TraceSubsystem::STORAGE, "STORAGE"),
+    (TraceSubsystem::VIDEO, "VIDEO"),
+    (TraceSubsystem::AUDIO, "AUDIO"),
+    (TraceSubsystem::NET, "NET"),
+    (TraceSubsystem::IRQ, "IRQ"),
+    (TraceSubsystem::MACHINE, "MACHINE"),
+    (TraceSubsystem::VMM, "VMM"),
+];
+
+fn render_dock_zone(
+    canvas: &D2dCanvas,
+    ctrl: &AppController,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    zone: &SolvedDockZone,
+    layout: &mut FrameLayout,
+) {
+    let zrect = from_dock_rect(zone.rect);
+    let srect = from_dock_rect(zone.splitter_rect);
+
+    // 1. Splitter bar separating dock zone from display viewport.
+    let split_target = HitTarget::DockSplitter(zone.side);
+    let split_hot = pointer.dragging_dock_splitter == Some(zone.side)
+        || pointer.hovered.as_ref() == Some(&split_target);
+    canvas.fill_rect(srect, palette.bg_sidebar.d2d());
+    if split_hot {
+        if zone.side.is_horizontal() {
+            canvas.fill_rect(
+                RectF::new(srect.x + 1.5, srect.y, 2.0, srect.h),
+                palette.accent.d2d_alpha(0.85),
+            );
+        } else {
+            canvas.fill_rect(
+                RectF::new(srect.x, srect.y + 1.5, srect.w, 2.0),
+                palette.accent.d2d_alpha(0.85),
+            );
+        }
+    } else if zone.side.is_horizontal() {
+        let lx = srect.x + srect.w * 0.5;
+        canvas.draw_line(lx, srect.y, lx, srect.bottom(), 1.0, palette.border.d2d());
+    } else {
+        let ly = srect.y + srect.h * 0.5;
+        canvas.draw_line(srect.x, ly, srect.right(), ly, 1.0, palette.border.d2d());
+    }
+    layout.hits.push(HitRegion {
+        rect: srect,
+        target: split_target,
+        enabled: true,
+        cursor: if zone.side.is_horizontal() {
+            CursorKind::SizeWE
+        } else {
+            CursorKind::SizeNS
+        },
+        tooltip: None,
+    });
+
+    // 2. Zone surface background (terminal input surface).
+    canvas.fill_rect(zrect, palette.bg_input.d2d());
+
+    // 3. Fluent Tab Bar.
+    let tab_bar = RectF::new(zrect.x, zrect.y, zrect.w, DOCK_TAB_H);
+    canvas.fill_rect(tab_bar, palette.bg_sidebar.d2d());
+    canvas.draw_line(
+        tab_bar.x,
+        tab_bar.bottom() - 0.5,
+        tab_bar.right(),
+        tab_bar.bottom() - 0.5,
+        1.0,
+        palette.border.d2d(),
+    );
+
+    // Right-aligned Pop-Out (Float) and Close icon buttons.
+    let icon_sz = 22.0;
+    let icon_y = tab_bar.y + (tab_bar.h - icon_sz) * 0.5;
+    let close_rect = RectF::new(tab_bar.right() - icon_sz - 4.0, icon_y, icon_sz, icon_sz);
+    let pop_rect = RectF::new(close_rect.x - icon_sz - 2.0, icon_y, icon_sz, icon_sz);
+
+    draw_dock_icon_btn(
+        canvas,
+        palette,
+        pointer,
+        pop_rect,
+        "\u{E8A7}",
+        HitTarget::DockPopOut(zone.active_panel),
+        "Float in Separate Window",
+        layout,
+    );
+    draw_dock_icon_btn(
+        canvas,
+        palette,
+        pointer,
+        close_rect,
+        "\u{E8BB}",
+        HitTarget::DockClose(zone.active_panel),
+        "Close Panel",
+        layout,
+    );
+
+    // Tabs on the left of tab bar.
+    let tabs_right_limit = (pop_rect.x - 6.0).max(tab_bar.x + 40.0);
+    let mut tx = tab_bar.x + 6.0;
+    for &panel in &zone.panels {
+        let is_active = panel == zone.active_panel;
+        let label = panel.title();
+        let tw = (canvas.measure_text_width(label, TextStyle::Caption) + 22.0)
+            .clamp(74.0, 140.0)
+            .min((tabs_right_limit - tx).max(0.0));
+        if tw < 32.0 {
+            break;
+        }
+        let trect = RectF::new(tx, tab_bar.y + 3.0, tw, DOCK_TAB_H - 3.0);
+        let target = HitTarget::DockTab {
+            side: zone.side,
+            panel,
+        };
+        let hot = pointer.hovered.as_ref() == Some(&target);
+        if is_active {
+            canvas.fill_rounded_rect(trect, 4.0, palette.bg_card.d2d());
+            canvas.fill_rect(
+                RectF::new(trect.x + 4.0, trect.bottom() - 2.0, trect.w - 8.0, 2.0),
+                palette.accent.d2d(),
+            );
+        } else if hot {
+            canvas.fill_rounded_rect(trect, 4.0, palette.bg_hover.d2d());
+        }
+        canvas.draw_text(
+            label,
+            trect,
+            TextStyle::Caption,
+            TextAlign::Center,
+            true,
+            if is_active {
+                palette.text_primary.d2d()
+            } else {
+                palette.text_secondary.d2d()
+            },
+        );
+        layout.hits.push(HitRegion {
+            rect: trect,
+            target,
+            enabled: true,
+            cursor: CursorKind::Hand,
+            tooltip: Some(format!(
+                "{label} — Drag tab to dock on any side or float (Right-click for options)"
+            )),
+        });
+        tx += tw + 4.0;
+    }
+
+    // 4. Active Panel Toolbar + Body Rect for native Win32 EDIT.
+    let body_top = match zone.active_panel {
+        DockPanelId::SerialConsole => {
+            render_dock_serial_toolbar(canvas, ctrl, palette, pointer, zrect, layout)
+        }
+        DockPanelId::DebugTrace => {
+            render_dock_trace_toolbar(canvas, ctrl, palette, pointer, zrect, layout)
+        }
+    };
+
+    let pad = 6.0;
+    let body_w = (zrect.w - pad * 2.0).max(0.0);
+    let body_h = (zrect.bottom() - body_top - pad * 2.0).max(0.0);
+    if body_w >= 24.0 && body_h >= 24.0 {
+        let edit_rect = RectF::new(zrect.x + pad, body_top + pad, body_w, body_h);
+        match zone.active_panel {
+            DockPanelId::SerialConsole => layout.docked_serial_edit_rect = Some(edit_rect),
+            DockPanelId::DebugTrace => layout.docked_trace_edit_rect = Some(edit_rect),
+        }
+    }
+}
+
+fn render_dock_serial_toolbar(
+    canvas: &D2dCanvas,
+    ctrl: &AppController,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    zrect: RectF,
+    layout: &mut FrameLayout,
+) -> f32 {
+    let bar = RectF::new(zrect.x, zrect.y + DOCK_TAB_H, zrect.w, DOCK_BAR_H);
+    canvas.fill_rect(bar, palette.bg_canvas.d2d());
+    canvas.draw_line(
+        bar.x,
+        bar.bottom() - 0.5,
+        bar.right(),
+        bar.bottom() - 0.5,
+        1.0,
+        palette.border.d2d(),
+    );
+
+    let (status_text, connected, can_send, has_text) = match ctrl.selected_profile() {
+        Some(p) => match p.devices.serial_a.backend {
+            SerialBackendKind::Console => {
+                if let Some(live) = ctrl.selected_live()
+                    && live.serial_console.is_some()
+                {
+                    (
+                        "SCC A · Connected".to_owned(),
+                        true,
+                        true,
+                        !live.serial_text_cache.is_empty(),
+                    )
+                } else {
+                    ("SCC A · Powered Off".to_owned(), false, false, false)
+                }
+            }
+            SerialBackendKind::Tcp => (
+                format!("SCC A · TCP :{}", p.devices.serial_a.tcp_port),
+                false,
+                false,
+                false,
+            ),
+            SerialBackendKind::File => ("SCC A · File Log".to_owned(), false, false, false),
+            SerialBackendKind::None => ("SCC A · Disabled".to_owned(), false, false, false),
+        },
+        None => ("No Machine".to_owned(), false, false, false),
+    };
+
+    let dot_col = if connected {
+        palette.running
+    } else {
+        palette.stopped
+    };
+    canvas.fill_circle(bar.x + 12.0, bar.y + bar.h * 0.5, 3.5, dot_col.d2d());
+
+    let btn_h = 22.0;
+    let btn_y = bar.y + (bar.h - btn_h) * 0.5;
+    let clear_r = RectF::new(bar.right() - 56.0, btn_y, 50.0, btn_h);
+    let copy_r = RectF::new(clear_r.x - 54.0, btn_y, 48.0, btn_h);
+
+    let status_w = (copy_r.x - (bar.x + 22.0) - 6.0).max(20.0);
+    canvas.draw_text(
+        &status_text,
+        RectF::new(bar.x + 22.0, bar.y, status_w, bar.h),
+        TextStyle::Caption,
+        TextAlign::Left,
+        true,
+        palette.text_secondary.d2d(),
+    );
+
+    draw_dock_pill_btn(
+        canvas,
+        palette,
+        pointer,
+        copy_r,
+        "Copy",
+        HitTarget::DockSerialCopy,
+        has_text,
+        false,
+        None,
+        layout,
+    );
+    draw_dock_pill_btn(
+        canvas,
+        palette,
+        pointer,
+        clear_r,
+        "Clear",
+        HitTarget::DockSerialClear,
+        can_send && has_text,
+        false,
+        None,
+        layout,
+    );
+
+    bar.bottom()
+}
+
+fn render_dock_trace_toolbar(
+    canvas: &D2dCanvas,
+    ctrl: &AppController,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    zrect: RectF,
+    layout: &mut FrameLayout,
+) -> f32 {
+    let live = ctrl.selected_live();
+    let is_live = live.is_some();
+    let paused = live.is_some_and(|v| v.trace_paused);
+    let filter = live.map_or_else(TraceFilter::default, |v| v.trace_filter);
+
+    // Row 1: Action bar (Live/Paused + Clear + Export + Copy | Level + All + None).
+    let bar = RectF::new(zrect.x, zrect.y + DOCK_TAB_H, zrect.w, DOCK_BAR_H);
+    canvas.fill_rect(bar, palette.bg_canvas.d2d());
+    canvas.draw_line(
+        bar.x,
+        bar.bottom() - 0.5,
+        bar.right(),
+        bar.bottom() - 0.5,
+        1.0,
+        palette.border.d2d(),
+    );
+
+    let btn_h = 22.0;
+    let btn_y = bar.y + (bar.h - btn_h) * 0.5;
+    let mut x = bar.x + 8.0;
+
+    // Live / Paused streaming toggle pill with colored status dot.
+    let live_w = 66.0;
+    let live_r = RectF::new(x, btn_y, live_w, btn_h);
+    let live_label = if paused { "Paused" } else { "Live" };
+    let live_dot = if !is_live {
+        Some(palette.stopped)
+    } else if paused {
+        Some(palette.paused)
+    } else {
+        Some(palette.running)
+    };
+    draw_dock_pill_btn(
+        canvas,
+        palette,
+        pointer,
+        live_r,
+        live_label,
+        HitTarget::DockTraceTogglePause,
+        is_live,
+        false,
+        live_dot,
+        layout,
+    );
+    x += live_w + 5.0;
+
+    let level_label = match filter.max_level {
+        TraceLevel::Error => "Error",
+        TraceLevel::Warn => "Warn",
+        TraceLevel::Info => "Info",
+        TraceLevel::Debug => "Debug",
+        TraceLevel::Trace => "Trace",
+    };
+    let lvl_text = format!("{level_label} \u{25BE}");
+    let lvl_w = 64.0;
+    if x + lvl_w < bar.right() - 6.0 {
+        draw_dock_pill_btn(
+            canvas,
+            palette,
+            pointer,
+            RectF::new(x, btn_y, lvl_w, btn_h),
+            &lvl_text,
+            HitTarget::DockTraceLevel,
+            is_live,
+            false,
+            None,
+            layout,
+        );
+        x += lvl_w + 5.0;
+    }
+
+    for (label, w, target) in [
+        ("Clear", 48.0, HitTarget::DockTraceClear),
+        ("Export", 54.0, HitTarget::DockTraceExport),
+        ("Copy", 46.0, HitTarget::DockTraceCopy),
+    ] {
+        if x + w > bar.right() - 88.0 {
+            break;
+        }
+        draw_dock_pill_btn(
+            canvas,
+            palette,
+            pointer,
+            RectF::new(x, btn_y, w, btn_h),
+            label,
+            target,
+            is_live,
+            false,
+            None,
+            layout,
+        );
+        x += w + 5.0;
+    }
+
+    // Right-aligned All / None quick toggles.
+    let none_r = RectF::new(bar.right() - 48.0, btn_y, 42.0, btn_h);
+    let all_r = RectF::new(none_r.x - 38.0, btn_y, 34.0, btn_h);
+    if all_r.x > x {
+        draw_dock_pill_btn(
+            canvas,
+            palette,
+            pointer,
+            all_r,
+            "All",
+            HitTarget::DockTraceAll,
+            is_live,
+            false,
+            None,
+            layout,
+        );
+        draw_dock_pill_btn(
+            canvas,
+            palette,
+            pointer,
+            none_r,
+            "None",
+            HitTarget::DockTraceNone,
+            is_live,
+            false,
+            None,
+            layout,
+        );
+    }
+
+    // Row 2+: Responsive 16-subsystem toggle pill strip (1 row if wide, 2 or 4 rows if narrow).
+    let cols = if zrect.w >= 860.0 {
+        16usize
+    } else if zrect.w >= 460.0 {
+        8usize
+    } else {
+        4usize
+    };
+    let rows = 16usize.div_ceil(cols);
+    let pill_h = 19.0;
+    let gap = 4.0;
+    let strip_h = 8.0 + (rows as f32) * pill_h + ((rows.saturating_sub(1)) as f32) * gap;
+    let strip = RectF::new(zrect.x, bar.bottom(), zrect.w, strip_h);
+    canvas.fill_rect(strip, palette.bg_sidebar.d2d());
+    canvas.draw_line(
+        strip.x,
+        strip.bottom() - 0.5,
+        strip.right(),
+        strip.bottom() - 0.5,
+        1.0,
+        palette.border.d2d(),
+    );
+
+    let pad_x = 8.0;
+    let pill_w = ((zrect.w - pad_x * 2.0 - gap * ((cols - 1) as f32)) / (cols as f32)).max(36.0);
+    for (idx, (sub, name)) in DOCK_TRACE_SUBSYSTEMS.iter().enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let px = zrect.x + pad_x + (c as f32) * (pill_w + gap);
+        let py = strip.y + 4.0 + (r as f32) * (pill_h + gap);
+        let active = filter.subsystems.contains(*sub);
+        draw_dock_pill_btn(
+            canvas,
+            palette,
+            pointer,
+            RectF::new(px, py, pill_w, pill_h),
+            name,
+            HitTarget::DockTraceSub(*sub),
+            is_live,
+            active,
+            None,
+            layout,
+        );
+    }
+
+    strip.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dock_icon_btn(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    rect: RectF,
+    glyph: &str,
+    target: HitTarget,
+    tooltip: &str,
+    layout: &mut FrameLayout,
+) {
+    let hot = pointer.hovered.as_ref() == Some(&target);
+    let down = pointer.pressed.as_ref() == Some(&target);
+    if down {
+        canvas.fill_rounded_rect(rect, 3.0, palette.bg_pressed.d2d());
+    } else if hot {
+        canvas.fill_rounded_rect(rect, 3.0, palette.bg_hover.d2d());
+    }
+    canvas.draw_text(
+        glyph,
+        rect,
+        TextStyle::IconSmall,
+        TextAlign::Center,
+        true,
+        if hot {
+            palette.text_primary.d2d()
+        } else {
+            palette.text_secondary.d2d()
+        },
+    );
+    layout.hits.push(HitRegion {
+        rect,
+        target,
+        enabled: true,
+        cursor: CursorKind::Hand,
+        tooltip: Some(tooltip.to_owned()),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dock_pill_btn(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    rect: RectF,
+    label: &str,
+    target: HitTarget,
+    enabled: bool,
+    active: bool,
+    dot: Option<Rgb>,
+    layout: &mut FrameLayout,
+) {
+    let hot = enabled && pointer.hovered.as_ref() == Some(&target);
+    let down = enabled && pointer.pressed.as_ref() == Some(&target);
+    let (fill, text_col, border_col) = if !enabled {
+        (palette.bg_control, palette.text_muted, Some(palette.border))
+    } else if active {
+        let f = if down {
+            palette.accent_pressed
+        } else if hot {
+            palette.accent_hover
+        } else {
+            palette.accent
+        };
+        (f, palette.accent_text, None)
+    } else {
+        let f = if down {
+            palette.bg_pressed
+        } else if hot {
+            palette.bg_hover
+        } else {
+            palette.bg_card
+        };
+        (f, palette.text_primary, Some(palette.border))
+    };
+
+    canvas.fill_rounded_rect(rect, 3.5, fill.d2d());
+    if let Some(bc) = border_col {
+        canvas.stroke_rounded_rect(rect, 3.5, 1.0, bc.d2d());
+    }
+    if let Some(dcol) = dot {
+        canvas.fill_circle(rect.x + 10.0, rect.y + rect.h * 0.5, 3.2, dcol.d2d());
+        canvas.draw_text(
+            label,
+            RectF::new(rect.x + 16.0, rect.y, (rect.w - 18.0).max(12.0), rect.h),
+            TextStyle::Caption,
+            TextAlign::Center,
+            true,
+            text_col.d2d(),
+        );
+    } else {
+        canvas.draw_text(
+            label,
+            rect,
+            TextStyle::Caption,
+            TextAlign::Center,
+            true,
+            text_col.d2d(),
+        );
+    }
+    layout.hits.push(HitRegion {
+        rect,
+        target,
+        enabled,
+        cursor: if enabled {
+            CursorKind::Hand
+        } else {
+            CursorKind::Arrow
+        },
+        tooltip: None,
+    });
+}
+
+fn render_dock_drag_overlay(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    drag_panel: DockPanelId,
+    preview: &DockDropPreview,
+    pointer: &PointerState,
+) {
+    // 1. Translucent preview ghost over target dock region or tab-merge zone.
+    if let Some(pr) = preview.preview_rect {
+        let r = from_dock_rect(pr).inset(3.0, 3.0);
+        canvas.fill_rounded_rect(r, 6.0, palette.accent.d2d_alpha(0.22));
+        canvas.stroke_rounded_rect(r, 6.0, 2.0, palette.accent.d2d_alpha(0.90));
+    }
+
+    // 2. 4-way Fluent compass drop guide badges centered over the display viewport.
+    for g in &preview.guides {
+        let r = from_dock_rect(g.rect);
+        let is_hot = preview.target == DockDropTarget::DockSide(g.side);
+        let fill = if is_hot {
+            palette.accent.d2d_alpha(0.92)
+        } else {
+            palette.bg_card.d2d_alpha(0.88)
+        };
+        let border = if is_hot {
+            palette.accent.d2d()
+        } else {
+            palette.border_strong.d2d()
+        };
+        let fg = if is_hot {
+            palette.accent_text.d2d()
+        } else {
+            palette.text_primary.d2d()
+        };
+        canvas.fill_rounded_rect(r, 6.0, fill);
+        canvas.stroke_rounded_rect(r, 6.0, 1.2, border);
+        let glyph = match g.side {
+            DockSide::Left => "\u{E76B}",
+            DockSide::Right => "\u{E76C}",
+            DockSide::Top => "\u{E70E}",
+            DockSide::Bottom => "\u{E70D}",
+        };
+        canvas.draw_text(glyph, r, TextStyle::IconSmall, TextAlign::Center, true, fg);
+    }
+
+    // 3. Floating drag label pill following cursor.
+    let hint = match preview.target {
+        DockDropTarget::DockSide(side) => {
+            format!("{} -> Dock {}", drag_panel.title(), side.label())
+        }
+        DockDropTarget::TabMerge(side) => {
+            format!("{} -> Tab ({})", drag_panel.title(), side.label())
+        }
+        DockDropTarget::Float => format!("{} -> Float Window", drag_panel.title()),
+    };
+    let pill_w = canvas.measure_text_width(&hint, TextStyle::Caption) + 22.0;
+    let pill = RectF::new(pointer.mouse_x + 14.0, pointer.mouse_y + 14.0, pill_w, 24.0);
+    canvas.fill_rounded_rect(pill, 5.0, palette.bg_card.d2d_alpha(0.95));
+    canvas.stroke_rounded_rect(pill, 5.0, 1.2, palette.accent.d2d());
+    canvas.draw_text(
+        &hint,
+        pill,
+        TextStyle::Caption,
+        TextAlign::Center,
+        true,
+        palette.text_primary.d2d(),
+    );
+}
+
 fn render_live_display(
     canvas: &mut D2dCanvas,
     ctrl: &AppController,
@@ -1179,8 +1906,7 @@ fn render_live_display(
         rect,
         target: HitTarget::DisplayArea,
         enabled: true,
-        hand_cursor: false,
-        resize_cursor: false,
+        cursor: CursorKind::Arrow,
         tooltip: None,
     });
 
@@ -1287,8 +2013,11 @@ fn render_status_bar(
             rect: led_rect,
             target: hit_target,
             enabled: clickable,
-            hand_cursor: clickable,
-            resize_cursor: false,
+            cursor: if clickable {
+                CursorKind::Hand
+            } else {
+                CursorKind::Arrow
+            },
             tooltip: Some(led.tooltip.clone()),
         });
         led_right -= led_w + led_gap;
@@ -1368,8 +2097,11 @@ fn draw_action_button(
         rect,
         target,
         enabled,
-        hand_cursor: enabled,
-        resize_cursor: false,
+        cursor: if enabled {
+            CursorKind::Hand
+        } else {
+            CursorKind::Arrow
+        },
         tooltip: None,
     });
 }
@@ -1489,6 +2221,7 @@ fn command_icon(cmd: CommandId) -> &'static str {
         CommandId::DuplicateMachine => "\u{E8C8}",  // Copy / Clone
         CommandId::DeleteMachine => "\u{E74D}",     // Delete / Trash
         CommandId::OpenSerialConsole => "\u{E756}", // CommandPrompt
+        CommandId::OpenDebugTrace => "\u{E9D9}",    // Diagnostic
         _ => "\u{E712}",                            // More
     }
 }
@@ -1510,6 +2243,7 @@ fn toolbar_icon_colors(
     primary: bool,
     destructive: bool,
     enabled: bool,
+    checked: bool,
     hot: bool,
     down: bool,
 ) -> (Option<Rgb>, Option<Rgb>, Rgb) {
@@ -1533,6 +2267,16 @@ fn toolbar_icon_colors(
             palette.danger_border.lerp(palette.bg_control, 0.78)
         };
         return (Some(bg), Some(palette.danger_border), palette.faulted);
+    }
+    if checked {
+        let bg = if down {
+            palette.bg_pressed
+        } else if hot {
+            palette.bg_hover
+        } else {
+            palette.bg_selected
+        };
+        return (Some(bg), Some(palette.accent), palette.accent);
     }
     if down {
         (

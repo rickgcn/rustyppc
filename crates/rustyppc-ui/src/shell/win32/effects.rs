@@ -37,6 +37,7 @@ pub struct ShellHooks<'a> {
     pub on_capture_changed: &'a mut dyn FnMut(bool),
     pub on_resize_to_display: &'a mut dyn FnMut(u32, u32),
     pub on_open_tool: &'a mut dyn FnMut(SubWindow),
+    pub on_close_tool: &'a mut dyn FnMut(SubWindow),
 }
 
 /// Executes every [`Effect`] emitted by [`AppController`], recursively dispatching follow-up actions.
@@ -115,6 +116,9 @@ pub fn execute_effects(
             Effect::SetCapture(on) => (hooks.on_capture_changed)(on),
             Effect::ResizeWindowToDisplay { guest_w, guest_h } => {
                 (hooks.on_resize_to_display)(guest_w, guest_h);
+            }
+            Effect::CloseSubWindow(sub @ (SubWindow::SerialConsole | SubWindow::DebugTrace)) => {
+                (hooks.on_close_tool)(sub);
             }
             Effect::CloseSubWindow(_) => {}
             Effect::Quit => {
