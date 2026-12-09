@@ -8,10 +8,12 @@ use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
 use rustyppc_core::time::VirtTime;
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
+use rustyppc_cpu::inspect::{self, WritePolicy};
 use rustyppc_debug::breakpoint::BreakpointSet;
-use rustyppc_debug::gdb::{DebugTarget, GdbAction, GdbSession, StopReason};
-use rustyppc_debug::inspect::{self, InspectError, WritePolicy};
-use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceRing, TraceSubsystem};
+use rustyppc_debug::gdb::{
+    DebugError, DebugTarget, GdbAction, GdbSession, MemoryWritePolicy, StopReason,
+};
+use rustyppc_debug::trace::{TraceChannel, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_machine::machine::{Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
@@ -38,11 +40,6 @@ pub(crate) enum WorkerCommand {
         reply: SyncSender<Result<(), VmmError>>,
     },
     Telemetry(SyncSender<VmTelemetry>),
-    DumpTrace(SyncSender<String>),
-    SetTraceFilter {
-        filter: TraceFilter,
-        reply: SyncSender<()>,
-    },
     AddExecBreakpoint {
         addr: EffAddr,
         cpu: Option<CpuId>,
@@ -73,20 +70,50 @@ impl DebugTarget for WorkerDebugTarget<'_> {
         self.machine.cpu_ids()
     }
 
-    fn cpu(&self, id: CpuId) -> Option<&Cpu> {
-        self.machine.cpu(id)
+    fn target_xml(&self) -> &str {
+        inspect::ppc32_gdb_target_xml()
     }
 
-    fn cpu_mut(&mut self, id: CpuId) -> Option<&mut Cpu> {
-        self.machine.cpu_mut(id)
+    fn read_all_regs(&self, cpu: CpuId) -> Result<Vec<u8>, DebugError> {
+        let core = self.machine.cpu(cpu).ok_or(DebugError::UnknownCpu)?;
+        Ok(inspect::gdb_read_all_regs(core))
     }
 
-    fn read_memory(&mut self, cpu: CpuId, ea: EffAddr, dst: &mut [u8]) -> Result<(), InspectError> {
+    fn write_all_regs(&mut self, cpu: CpuId, raw: &[u8]) -> Result<(), DebugError> {
+        let core = self.machine.cpu_mut(cpu).ok_or(DebugError::UnknownCpu)?;
+        if inspect::gdb_write_all_regs(core, raw) {
+            Ok(())
+        } else {
+            Err(DebugError::InvalidRegister)
+        }
+    }
+
+    fn read_reg(&self, cpu: CpuId, regnum: u32) -> Result<Vec<u8>, DebugError> {
+        let core = self.machine.cpu(cpu).ok_or(DebugError::UnknownCpu)?;
+        inspect::gdb_read_reg(core, regnum).ok_or(DebugError::InvalidRegister)
+    }
+
+    fn write_reg(&mut self, cpu: CpuId, regnum: u32, raw: &[u8]) -> Result<(), DebugError> {
+        let core = self.machine.cpu_mut(cpu).ok_or(DebugError::UnknownCpu)?;
+        if inspect::gdb_write_reg(core, regnum, raw) {
+            Ok(())
+        } else {
+            Err(DebugError::InvalidRegister)
+        }
+    }
+
+    fn set_pc(&mut self, cpu: CpuId, addr: EffAddr) -> Result<(), DebugError> {
+        let core = self.machine.cpu_mut(cpu).ok_or(DebugError::UnknownCpu)?;
+        inspect::gdb_set_pc(core, addr);
+        Ok(())
+    }
+
+    fn read_memory(&mut self, cpu: CpuId, ea: EffAddr, dst: &mut [u8]) -> Result<(), DebugError> {
         let (core, bus) = self
             .machine
             .cpu_and_bus_mut(cpu)
-            .ok_or(InspectError::Bus(rustyppc_core::bus::BusFault::Unmapped))?;
-        inspect::read_virtual(core, ea, dst, bus)
+            .ok_or(DebugError::UnknownCpu)?;
+        inspect::read_virtual(core, ea, dst, bus).map_err(|_| DebugError::MemoryFault)
     }
 
     fn write_memory(
@@ -94,13 +121,17 @@ impl DebugTarget for WorkerDebugTarget<'_> {
         cpu: CpuId,
         ea: EffAddr,
         src: &[u8],
-        policy: WritePolicy,
-    ) -> Result<(), InspectError> {
+        policy: MemoryWritePolicy,
+    ) -> Result<(), DebugError> {
         let (core, bus) = self
             .machine
             .cpu_and_bus_mut(cpu)
-            .ok_or(InspectError::Bus(rustyppc_core::bus::BusFault::Unmapped))?;
-        inspect::write_virtual(core, ea, src, policy, bus)
+            .ok_or(DebugError::UnknownCpu)?;
+        let cpu_policy = match policy {
+            MemoryWritePolicy::EnforceGuest => WritePolicy::EnforceGuest,
+            MemoryWritePolicy::BypassProtection => WritePolicy::BypassProtection,
+        };
+        inspect::write_virtual(core, ea, src, cpu_policy, bus).map_err(|_| DebugError::MemoryFault)
     }
 
     fn breakpoints_mut(&mut self) -> &mut BreakpointSet {
@@ -114,7 +145,7 @@ struct VmWorker {
     display: Option<DisplayChannel>,
     state: VmState,
     options: VmOptions,
-    trace: TraceRing,
+    trace: TraceChannel,
     breakpoints: BreakpointSet,
     gdb: GdbSession,
     retired_steps: u64,
@@ -137,10 +168,10 @@ impl VmWorker {
         id: VmId,
         machine: Box<dyn Machine>,
         display: Option<DisplayChannel>,
+        trace: TraceChannel,
         options: VmOptions,
         event_tx: Sender<VmmEvent>,
     ) -> Self {
-        let trace = TraceRing::new(options.trace_capacity, options.trace_filter);
         let init_virt = machine.now();
         let init_frames = display.as_ref().map_or(0, DisplayChannel::presented_frames);
         Self {
@@ -298,7 +329,7 @@ impl VmWorker {
                         Some(out.cpu),
                         TraceSubsystem::MACHINE,
                         TraceLevel::Info,
-                        "guest requested power off",
+                        "guest requested power off".to_owned(),
                     );
                     if let Ok(next) = self.state.on_power_off() {
                         self.set_state(next);
@@ -312,7 +343,7 @@ impl VmWorker {
                         Some(out.cpu),
                         TraceSubsystem::MACHINE,
                         TraceLevel::Info,
-                        "guest requested hard reset",
+                        "guest requested hard reset".to_owned(),
                     );
                     self.machine.reset(true);
                     return;
@@ -323,7 +354,7 @@ impl VmWorker {
                         Some(out.cpu),
                         TraceSubsystem::MACHINE,
                         TraceLevel::Info,
-                        "guest requested soft reset",
+                        "guest requested soft reset".to_owned(),
                     );
                     self.machine.reset(false);
                     return;
@@ -452,13 +483,6 @@ impl VmWorker {
                     }
                 }
                 let _ = reply.send(self.telemetry());
-            }
-            WorkerCommand::DumpTrace(reply) => {
-                let _ = reply.send(self.trace.dump_string());
-            }
-            WorkerCommand::SetTraceFilter { filter, reply } => {
-                self.trace.set_filter(filter);
-                let _ = reply.send(());
             }
             WorkerCommand::AddExecBreakpoint { addr, cpu, reply } => {
                 let added = self.breakpoints.add_exec(addr, cpu);
@@ -590,7 +614,38 @@ impl VmWorker {
                 return false;
             }
 
+            let insn_trace = if self
+                .trace
+                .is_enabled(TraceSubsystem::CPU, TraceLevel::Trace)
+            {
+                let cpu = self.machine.cpu_ids().first().copied().unwrap_or(CpuId(0));
+                self.cpu_pc(cpu).map(|pc| {
+                    let mut word_bytes = [0u8; 4];
+                    let word = if let Some((core, bus)) = self.machine.cpu_and_bus_mut(cpu)
+                        && inspect::read_virtual(core, pc, &mut word_bytes, bus).is_ok()
+                    {
+                        u32::from_be_bytes(word_bytes)
+                    } else {
+                        0
+                    };
+                    (self.machine.now(), cpu, pc.as_u32(), word)
+                })
+            } else {
+                None
+            };
+
             let out = self.machine.step_one();
+            if let Some((ts, cpu, pc, word)) = insn_trace
+                && matches!(out.status, StepStatus::Retired { .. })
+            {
+                self.trace.record(
+                    ts,
+                    Some(cpu),
+                    TraceSubsystem::CPU,
+                    TraceLevel::Trace,
+                    TraceKind::Insn { pc, word },
+                );
+            }
             self.record_step_outcome(out);
 
             if self.state != VmState::Running {
@@ -685,11 +740,12 @@ pub(crate) fn spawn_worker(
     id: VmId,
     machine: Box<dyn Machine>,
     display: Option<DisplayChannel>,
+    trace: TraceChannel,
     options: VmOptions,
 ) -> (Sender<WorkerCommand>, Receiver<VmmEvent>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    let worker = VmWorker::new(id, machine, display, options, event_tx);
+    let worker = VmWorker::new(id, machine, display, trace, options, event_tx);
     let join = thread::Builder::new()
         .name(format!("rustyppc-{id}"))
         .spawn(move || worker.run(cmd_rx))

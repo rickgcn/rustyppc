@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 
 use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
-use rustyppc_debug::trace::TraceFilter;
+use rustyppc_debug::trace::{TraceChannel, TraceFilter};
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_machine::catalog::machine::MachineId;
 use rustyppc_machine::machine::StepOutcome;
@@ -24,6 +24,7 @@ pub struct VmHandle {
     id: VmId,
     machine_id: MachineId,
     display: Option<DisplayChannel>,
+    trace: TraceChannel,
     cmd_tx: Option<Sender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
 }
@@ -33,6 +34,7 @@ impl VmHandle {
         id: VmId,
         machine_id: MachineId,
         display: Option<DisplayChannel>,
+        trace: TraceChannel,
         cmd_tx: Sender<WorkerCommand>,
         join: JoinHandle<()>,
     ) -> Self {
@@ -40,6 +42,7 @@ impl VmHandle {
             id,
             machine_id,
             display,
+            trace,
             cmd_tx: Some(cmd_tx),
             join: Some(join),
         }
@@ -57,6 +60,11 @@ impl VmHandle {
     /// channel, or returns `None` if the VM was created with an externally supplied `DisplaySink`.
     pub fn attach_display(&self) -> Option<DisplayViewport> {
         self.display.as_ref().map(DisplayChannel::attach_viewport)
+    }
+
+    /// Returns a cloneable handle to this VM's streaming [`TraceChannel`].
+    pub fn trace_channel(&self) -> TraceChannel {
+        self.trace.clone()
     }
 
     pub fn start(&self) -> Result<(), VmmError> {
@@ -96,11 +104,16 @@ impl VmHandle {
     }
 
     pub fn dump_trace(&self) -> Result<String, VmmError> {
-        self.call_plain(WorkerCommand::DumpTrace)
+        Ok(self.trace.dump_string())
     }
 
     pub fn set_trace_filter(&self, filter: TraceFilter) -> Result<(), VmmError> {
-        self.call_plain(|reply| WorkerCommand::SetTraceFilter { filter, reply })
+        self.trace.set_filter(filter);
+        Ok(())
+    }
+
+    pub fn clear_trace(&self) {
+        self.trace.clear();
     }
 
     pub fn add_exec_breakpoint(&self, addr: EffAddr, cpu: Option<CpuId>) -> Result<bool, VmmError> {

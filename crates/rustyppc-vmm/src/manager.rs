@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use rustyppc_debug::trace::{TraceChannel, TraceSink};
 use rustyppc_devices::video::DisplaySink;
 use rustyppc_machine::catalog::device::DeviceCatalog;
 use rustyppc_machine::catalog::machine::MachineCatalog;
@@ -77,13 +78,20 @@ impl Vmm {
             None
         };
 
+        let trace = TraceChannel::new(options.trace_capacity, options.trace_filter);
+        if resources.trace.is_none() {
+            let sink: Arc<dyn TraceSink> = Arc::new(trace.clone());
+            resources.trace = Some(sink);
+        }
+
         let machine = self.factory.build(spec, &self.devices, resources)?;
         let machine_id = machine.machine_id();
         let id = VmId(self.next_vm_id);
         self.next_vm_id = self.next_vm_id.checked_add(1).expect("VmId overflow");
 
-        let (cmd_tx, event_rx, join) = spawn_worker(id, machine, display.clone(), options);
-        let handle = VmHandle::new(id, machine_id, display, cmd_tx, join);
+        let (cmd_tx, event_rx, join) =
+            spawn_worker(id, machine, display.clone(), trace.clone(), options);
+        let handle = VmHandle::new(id, machine_id, display, trace, cmd_tx, join);
         self.vms.insert(id, handle);
         Ok((id, event_rx))
     }

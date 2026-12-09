@@ -1,21 +1,27 @@
-//! Side-effect-free CPU, MMU, and virtual-memory inspection helpers.
+//! Side-effect-free CPU, MMU, virtual-memory, and GDB register inspection helpers.
 //!
-//! All virtual address translations go through [`rustyppc_cpu::ppc::mmu::translate_readonly`],
+//! All virtual address translations go through [`crate::ppc::mmu::translate_readonly`],
 //! ensuring page-table `R`/`C` bits are never altered and `DABR` watchpoints never fire
 //! while inspecting guest memory.
 
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::sync::OnceLock;
 
 use rustyppc_core::addr::{EffAddr, PhysAddr};
 use rustyppc_core::bus::{BusFault, MemoryBus};
-use rustyppc_cpu::cpu::Cpu;
-use rustyppc_cpu::ppc::mmu::{self, AccessKind, TranslateError, Translation};
-use rustyppc_cpu::ppc::state::Ppc32State;
+
+use crate::cpu::Cpu;
+use crate::ppc::mmu::{self, AccessKind, TranslateError, Translation};
+use crate::ppc::state::Ppc32State;
 
 const PAGE_SIZE: u32 = 4096;
 
-/// Failure returned by debugger virtual-memory inspection or patching operations.
+/// Byte length of the standard 32-bit `PowerPC` GDB `g`/`G` register packet (`r0..31`, `f0..31`,
+/// `pc`, `msr`, `cr`, `lr`, `ctr`, `xer`, `fpscr`).
+pub const PPC32_GDB_REG_BYTES: usize = 32 * 4 + 32 * 8 + 7 * 4;
+
+/// Failure returned by virtual-memory inspection or patching operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectError {
     /// Guest MMU translation failed (page unmapped, protection denied, or page-table bus fault).
@@ -184,14 +190,192 @@ pub fn format_ppc32_regs(state: &Ppc32State) -> String {
     out
 }
 
+/// Returns the standard 32-bit `PowerPC` GDB `target.xml` description.
+pub fn ppc32_gdb_target_xml() -> &'static str {
+    static XML: OnceLock<String> = OnceLock::new();
+    XML.get_or_init(|| {
+        let mut xml = String::from(
+            "<?xml version=\"1.0\"?>\
+             <!DOCTYPE target SYSTEM \"gdb-target.dtd\">\
+             <target version=\"1.0\">\
+             <architecture>powerpc:common</architecture>\
+             <feature name=\"org.gnu.gdb.power.core\">",
+        );
+        for i in 0..32 {
+            let _ = write!(xml, "<reg name=\"r{i}\" bitsize=\"32\" regnum=\"{i}\"/>");
+        }
+        xml.push_str(
+            "<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\" regnum=\"64\"/>\
+             <reg name=\"msr\" bitsize=\"32\" regnum=\"65\"/>\
+             <reg name=\"cr\" bitsize=\"32\" regnum=\"66\"/>\
+             <reg name=\"lr\" bitsize=\"32\" type=\"code_ptr\" regnum=\"67\"/>\
+             <reg name=\"ctr\" bitsize=\"32\" regnum=\"68\"/>\
+             <reg name=\"xer\" bitsize=\"32\" regnum=\"69\"/>\
+             </feature>\
+             <feature name=\"org.gnu.gdb.power.fpu\">",
+        );
+        for i in 0..32 {
+            let regnum = 32 + i;
+            let _ = write!(
+                xml,
+                "<reg name=\"f{i}\" bitsize=\"64\" type=\"ieee_double\" regnum=\"{regnum}\"/>"
+            );
+        }
+        xml.push_str(
+            "<reg name=\"fpscr\" bitsize=\"32\" group=\"float\" regnum=\"70\"/>\
+             </feature></target>",
+        );
+        xml
+    })
+}
+
+/// Serializes all architectural registers of `cpu` into GDB `g` big-endian byte layout.
+pub fn gdb_read_all_regs(cpu: &Cpu) -> Vec<u8> {
+    match cpu {
+        Cpu::Ppc32(core) => {
+            let st = core.state();
+            let mut raw = Vec::with_capacity(PPC32_GDB_REG_BYTES);
+            for &g in &st.gpr {
+                raw.extend_from_slice(&g.to_be_bytes());
+            }
+            for &f in &st.fpr {
+                raw.extend_from_slice(&f.to_be_bytes());
+            }
+            raw.extend_from_slice(&st.pc.to_be_bytes());
+            raw.extend_from_slice(&st.msr.to_be_bytes());
+            raw.extend_from_slice(&st.cr.to_be_bytes());
+            raw.extend_from_slice(&st.lr.to_be_bytes());
+            raw.extend_from_slice(&st.ctr.to_be_bytes());
+            raw.extend_from_slice(&st.xer.to_be_bytes());
+            raw.extend_from_slice(&st.fpscr.to_be_bytes());
+            raw
+        }
+    }
+}
+
+/// Restores all architectural registers of `cpu` from a GDB `G` payload; returns `false` on size mismatch.
+pub fn gdb_write_all_regs(cpu: &mut Cpu, raw: &[u8]) -> bool {
+    match cpu {
+        Cpu::Ppc32(core) => {
+            if raw.len() != PPC32_GDB_REG_BYTES {
+                return false;
+            }
+            let st = core.state_mut();
+            let mut pos = 0usize;
+            for g in &mut st.gpr {
+                *g = read_be_u32(&raw[pos..pos + 4]);
+                pos += 4;
+            }
+            for f in &mut st.fpr {
+                *f = read_be_u64(&raw[pos..pos + 8]);
+                pos += 8;
+            }
+            st.pc = read_be_u32(&raw[pos..pos + 4]);
+            st.msr = read_be_u32(&raw[pos + 4..pos + 8]);
+            st.cr = read_be_u32(&raw[pos + 8..pos + 12]);
+            st.lr = read_be_u32(&raw[pos + 12..pos + 16]);
+            st.ctr = read_be_u32(&raw[pos + 16..pos + 20]);
+            st.xer = read_be_u32(&raw[pos + 20..pos + 24]);
+            st.fpscr = read_be_u32(&raw[pos + 24..pos + 28]);
+            true
+        }
+    }
+}
+
+/// Reads a single GDB register `regnum` from `cpu` in big-endian byte order.
+pub fn gdb_read_reg(cpu: &Cpu, regnum: u32) -> Option<Vec<u8>> {
+    match cpu {
+        Cpu::Ppc32(core) => {
+            let st = core.state();
+            match regnum {
+                0..=31 => Some(st.gpr[regnum as usize].to_be_bytes().to_vec()),
+                32..=63 => Some(st.fpr[(regnum - 32) as usize].to_be_bytes().to_vec()),
+                64 => Some(st.pc.to_be_bytes().to_vec()),
+                65 => Some(st.msr.to_be_bytes().to_vec()),
+                66 => Some(st.cr.to_be_bytes().to_vec()),
+                67 => Some(st.lr.to_be_bytes().to_vec()),
+                68 => Some(st.ctr.to_be_bytes().to_vec()),
+                69 => Some(st.xer.to_be_bytes().to_vec()),
+                70 => Some(st.fpscr.to_be_bytes().to_vec()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Writes a single GDB register `regnum` on `cpu`; returns `false` if `regnum` or `bytes.len()` is invalid.
+pub fn gdb_write_reg(cpu: &mut Cpu, regnum: u32, bytes: &[u8]) -> bool {
+    match cpu {
+        Cpu::Ppc32(core) => {
+            let st = core.state_mut();
+            match regnum {
+                0..=31 if bytes.len() == 4 => {
+                    st.gpr[regnum as usize] = read_be_u32(bytes);
+                    true
+                }
+                32..=63 if bytes.len() == 8 => {
+                    st.fpr[(regnum - 32) as usize] = read_be_u64(bytes);
+                    true
+                }
+                64 if bytes.len() == 4 => {
+                    st.pc = read_be_u32(bytes);
+                    true
+                }
+                65 if bytes.len() == 4 => {
+                    st.msr = read_be_u32(bytes);
+                    true
+                }
+                66 if bytes.len() == 4 => {
+                    st.cr = read_be_u32(bytes);
+                    true
+                }
+                67 if bytes.len() == 4 => {
+                    st.lr = read_be_u32(bytes);
+                    true
+                }
+                68 if bytes.len() == 4 => {
+                    st.ctr = read_be_u32(bytes);
+                    true
+                }
+                69 if bytes.len() == 4 => {
+                    st.xer = read_be_u32(bytes);
+                    true
+                }
+                70 if bytes.len() == 4 => {
+                    st.fpscr = read_be_u32(bytes);
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Updates the program counter of `cpu`.
+pub fn gdb_set_pc(cpu: &mut Cpu, addr: EffAddr) {
+    match cpu {
+        Cpu::Ppc32(core) => core.state_mut().pc = addr.as_u32(),
+    }
+}
+
+fn read_be_u32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn read_be_u64(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use rustyppc_core::bus::BusResult;
     use rustyppc_core::irq::CpuId;
-    use rustyppc_cpu::ppc::exception::msr;
-    use rustyppc_cpu::ppc::{Ppc32Cpu, mpc750};
 
     use super::*;
+    use crate::ppc::exception::msr;
+    use crate::ppc::{Ppc32Cpu, mpc750};
 
     struct FlatBus {
         ram: Vec<u8>,
@@ -290,13 +474,10 @@ mod tests {
         let sdr1 = 0x0001_0000u32;
         let vsid = 0x15u32;
         core.state_mut().sdr1 = sdr1;
-        core.state_mut().sr[1] = 0x2000_0000 | vsid; // Ku=1
+        core.state_mut().sr[1] = 0x2000_0000 | vsid;
         core.state_mut().msr = msr::DR | msr::PR;
-        // Arm DABR on VA 0x1000_0FFE to verify inspection never triggers DABR.
         core.state_mut().dabr = 0x1000_0FF8 | 0b111;
 
-        // Map page 0 (VA 0x1000_0000 -> PA 0x0002_0000, read-only PP=0b11)
-        // and page 1 (VA 0x1000_1000 -> PA 0x0002_4000, read-write PP=0b10).
         let pteg0 = install_pte(&mut bus, sdr1, vsid, 0x1000_0000, 0x0002_0000, 0b11);
         let pteg1 = install_pte(&mut bus, sdr1, vsid, 0x1000_1000, 0x0002_4000, 0b10);
         let pte1_orig0 = bus.read_be32(pteg0 + 4);
@@ -309,14 +490,12 @@ mod tests {
 
         let cpu = Cpu::ppc32(core);
 
-        // Cross-page read works across non-contiguous physical pages and leaves R/C untouched.
         let mut buf = [0u8; 4];
         read_virtual(&cpu, EffAddr::from_u32(0x1000_0FFE), &mut buf, &mut bus).unwrap();
         assert_eq!(buf, [0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(bus.read_be32(pteg0 + 4), pte1_orig0);
         assert_eq!(bus.read_be32(pteg1 + 4), pte1_orig1);
 
-        // EnforceGuest rejects writing to read-only page 0 and leaves page 1 untouched.
         let err = write_virtual(
             &cpu,
             EffAddr::from_u32(0x1000_0FFE),
@@ -328,7 +507,6 @@ mod tests {
         assert!(matches!(err, InspectError::Translation(_)));
         assert_eq!(bus.ram[0x2_4000], 0xCC);
 
-        // BypassProtection patches across both pages cleanly.
         write_virtual(
             &cpu,
             EffAddr::from_u32(0x1000_0FFE),
@@ -342,7 +520,6 @@ mod tests {
         assert_eq!(bus.ram[0x2_4000], 0x33);
         assert_eq!(bus.ram[0x2_4001], 0x44);
 
-        // Cross-page write where page 2 is unmapped must not modify page 1.
         let err = write_virtual(
             &cpu,
             EffAddr::from_u32(0x1000_1FFE),
@@ -356,11 +533,24 @@ mod tests {
     }
 
     #[test]
-    fn format_ppc32_regs_includes_core_registers() {
+    fn format_ppc32_regs_and_gdb_serialization_roundtrip() {
         let mut core = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
         core.state_mut().gpr[3] = 0x1234_5678;
         let dump = format_ppc32_regs(core.state());
         assert!(dump.contains("PC=0xFFF00100"));
         assert!(dump.contains("r03=0x12345678"));
+
+        let mut cpu = Cpu::ppc32(core);
+        assert!(ppc32_gdb_target_xml().contains("<architecture>powerpc:common</architecture>"));
+        assert!(gdb_write_reg(&mut cpu, 33, &1.5_f64.to_be_bytes()));
+        assert_eq!(
+            gdb_read_reg(&cpu, 33).unwrap(),
+            1.5_f64.to_be_bytes().to_vec()
+        );
+        let blob = gdb_read_all_regs(&cpu);
+        assert_eq!(blob.len(), PPC32_GDB_REG_BYTES);
+        assert!(gdb_write_reg(&mut cpu, 3, &0u32.to_be_bytes()));
+        assert!(gdb_write_all_regs(&mut cpu, &blob));
+        assert_eq!(gdb_read_reg(&cpu, 3).unwrap(), 0x1234_5678u32.to_be_bytes());
     }
 }

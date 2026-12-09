@@ -12,6 +12,7 @@ use rustyppc_core::irq::CpuId;
 use rustyppc_core::snapshot::Snapshotable;
 use rustyppc_core::time::VirtTime;
 use rustyppc_cpu::cpu::{Cpu, StepStatus};
+use rustyppc_debug::trace::TraceSink;
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::serial::SerialBackend;
 use rustyppc_devices::video::DisplaySink;
@@ -45,6 +46,8 @@ pub struct BuildResources {
     pub serial_ports: BTreeMap<usize, Box<dyn SerialBackend>>,
     /// Optional host display consumer for the board's primary video controller.
     pub display: Option<Arc<dyn DisplaySink>>,
+    /// Optional per-VM hardware trace sink shared across CPUs, buses, and devices.
+    pub trace: Option<Arc<dyn TraceSink>>,
 }
 
 impl BuildResources {
@@ -77,6 +80,11 @@ impl BuildResources {
 
     pub fn with_display(mut self, display: Arc<dyn DisplaySink>) -> Self {
         self.display = Some(display);
+        self
+    }
+
+    pub fn with_trace(mut self, trace: Arc<dyn TraceSink>) -> Self {
+        self.trace = Some(trace);
         self
     }
 }

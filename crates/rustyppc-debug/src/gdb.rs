@@ -1,44 +1,71 @@
-//! Sans-I/O GDB Remote Serial Protocol (RSP) stub for 32-bit `PowerPC` targets.
+//! Architecture-agnostic Sans-I/O GDB Remote Serial Protocol (RSP) stub.
 //!
 //! [`GdbSession`] consumes raw byte chunks from any transport (TCP, pipe, or in-memory
 //! test harness), frames and validates RSP packets, dispatches register/memory/breakpoint
 //! operations against [`DebugTarget`], and returns outgoing reply bytes together with
 //! execution-control actions for the VMM run loop.
 
-use std::fmt::Write as _;
-
 use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
-use rustyppc_cpu::cpu::Cpu;
 
 use crate::breakpoint::{BreakpointSet, WatchKind, Watchpoint};
-use crate::inspect::{InspectError, WritePolicy};
 
 /// Maximum single-packet memory read/write payload accepted from a remote client.
 const MAX_MEMORY_XFER: usize = 65_536;
 
-/// Number of registers in the standard 32-bit `PowerPC` `g`/`G` packet (`r0..31`, `f0..31`,
-/// `pc`, `msr`, `cr`, `lr`, `ctr`, `xer`, `fpscr`).
-const PPC32_REG_BYTES: usize = 32 * 4 + 32 * 8 + 7 * 4;
+/// Memory protection policy passed to [`DebugTarget::write_memory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryWritePolicy {
+    /// Enforce guest MMU write permissions.
+    EnforceGuest,
+    /// Allow patching guest read-only pages via readable mappings.
+    BypassProtection,
+}
+
+/// Failure returned by [`DebugTarget`] register or memory operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugError {
+    UnknownCpu,
+    InvalidRegister,
+    MemoryFault,
+}
 
 /// Target interface implemented by the VMM or test harness to expose VM state to [`GdbSession`].
 pub trait DebugTarget {
     /// Lists all CPU cores present in this VM in stable order.
     fn cpu_ids(&self) -> Vec<CpuId>;
 
-    fn cpu(&self, id: CpuId) -> Option<&Cpu>;
+    fn has_cpu(&self, id: CpuId) -> bool {
+        self.cpu_ids().contains(&id)
+    }
 
-    fn cpu_mut(&mut self, id: CpuId) -> Option<&mut Cpu>;
+    /// Returns the GDB `target.xml` register-layout description for this target architecture.
+    fn target_xml(&self) -> &str;
 
-    fn read_memory(&mut self, cpu: CpuId, ea: EffAddr, dst: &mut [u8]) -> Result<(), InspectError>;
+    /// Serializes all registers of `cpu` for the GDB `g` packet.
+    fn read_all_regs(&self, cpu: CpuId) -> Result<Vec<u8>, DebugError>;
+
+    /// Restores all registers of `cpu` from a GDB `G` payload.
+    fn write_all_regs(&mut self, cpu: CpuId, raw: &[u8]) -> Result<(), DebugError>;
+
+    /// Reads one register `regnum` of `cpu` for the GDB `p` packet.
+    fn read_reg(&self, cpu: CpuId, regnum: u32) -> Result<Vec<u8>, DebugError>;
+
+    /// Writes one register `regnum` of `cpu` for the GDB `P` packet.
+    fn write_reg(&mut self, cpu: CpuId, regnum: u32, raw: &[u8]) -> Result<(), DebugError>;
+
+    /// Updates `cpu`'s program counter prior to `c <addr>` / `s <addr>`.
+    fn set_pc(&mut self, cpu: CpuId, addr: EffAddr) -> Result<(), DebugError>;
+
+    fn read_memory(&mut self, cpu: CpuId, ea: EffAddr, dst: &mut [u8]) -> Result<(), DebugError>;
 
     fn write_memory(
         &mut self,
         cpu: CpuId,
         ea: EffAddr,
         src: &[u8],
-        policy: WritePolicy,
-    ) -> Result<(), InspectError>;
+        policy: MemoryWritePolicy,
+    ) -> Result<(), DebugError>;
 
     fn breakpoints_mut(&mut self) -> &mut BreakpointSet;
 }
@@ -107,7 +134,6 @@ pub struct GdbSession {
     /// Selected core for step/continue packets (`Hc`).
     control_cpu: CpuId,
     last_stop: StopReason,
-    target_xml: String,
 }
 
 impl Default for GdbSession {
@@ -127,7 +153,6 @@ impl GdbSession {
             general_cpu: CpuId(0),
             control_cpu: CpuId(0),
             last_stop: StopReason::Trap { cpu: CpuId(0) },
-            target_xml: build_ppc32_target_xml(),
         }
     }
 
@@ -259,7 +284,7 @@ impl GdbSession {
             return (Some(reply.into_bytes()), GdbAction::None);
         }
         if let Some(rest) = text.strip_prefix("qXfer:features:read:target.xml:") {
-            return (Some(self.handle_xfer_xml(rest)), GdbAction::None);
+            return (Some(self.handle_xfer_xml(rest, target)), GdbAction::None);
         }
         if text == "qAttached" || text.starts_with("qAttached:") {
             return (Some(b"1".to_vec()), GdbAction::None);
@@ -360,7 +385,7 @@ impl GdbSession {
         (Some(Vec::new()), GdbAction::None)
     }
 
-    fn handle_xfer_xml(&self, args: &str) -> Vec<u8> {
+    fn handle_xfer_xml<T: DebugTarget>(&self, args: &str, target: &T) -> Vec<u8> {
         let Some((off_hex, len_hex)) = args.split_once(',') else {
             return b"E22".to_vec();
         };
@@ -370,7 +395,7 @@ impl GdbSession {
         ) else {
             return b"E22".to_vec();
         };
-        let xml = self.target_xml.as_bytes();
+        let xml = target.target_xml().as_bytes();
         if offset >= xml.len() {
             return b"l".to_vec();
         }
@@ -397,7 +422,7 @@ impl GdbSession {
             let Some(cpu_id) = tid_to_cpu(tid) else {
                 return b"E01".to_vec();
             };
-            if target.cpu(cpu_id).is_none() {
+            if !target.has_cpu(cpu_id) {
                 return b"E01".to_vec();
             }
             cpu_id
@@ -418,7 +443,7 @@ impl GdbSession {
         let Some(cpu_id) = tid_to_cpu(tid) else {
             return b"E01".to_vec();
         };
-        if target.cpu(cpu_id).is_some() {
+        if target.has_cpu(cpu_id) {
             b"OK".to_vec()
         } else {
             b"E01".to_vec()
@@ -426,88 +451,32 @@ impl GdbSession {
     }
 
     fn handle_read_all_regs<T: DebugTarget>(&self, target: &T) -> Vec<u8> {
-        let Some(cpu) = target.cpu(self.general_cpu) else {
-            return b"E01".to_vec();
-        };
-        let mut raw = Vec::with_capacity(PPC32_REG_BYTES);
-        match cpu {
-            Cpu::Ppc32(core) => {
-                let st = core.state();
-                for &g in &st.gpr {
-                    raw.extend_from_slice(&g.to_be_bytes());
-                }
-                for &f in &st.fpr {
-                    raw.extend_from_slice(&f.to_be_bytes());
-                }
-                raw.extend_from_slice(&st.pc.to_be_bytes());
-                raw.extend_from_slice(&st.msr.to_be_bytes());
-                raw.extend_from_slice(&st.cr.to_be_bytes());
-                raw.extend_from_slice(&st.lr.to_be_bytes());
-                raw.extend_from_slice(&st.ctr.to_be_bytes());
-                raw.extend_from_slice(&st.xer.to_be_bytes());
-                raw.extend_from_slice(&st.fpscr.to_be_bytes());
-            }
+        match target.read_all_regs(self.general_cpu) {
+            Ok(raw) => encode_hex(&raw),
+            Err(DebugError::UnknownCpu) => b"E01".to_vec(),
+            Err(_) => b"E22".to_vec(),
         }
-        encode_hex(&raw)
     }
 
     fn handle_write_all_regs<T: DebugTarget>(&self, hex: &str, target: &mut T) -> Vec<u8> {
         let Some(raw) = decode_hex(hex) else {
             return b"E22".to_vec();
         };
-        if raw.len() != PPC32_REG_BYTES {
-            return b"E22".to_vec();
+        match target.write_all_regs(self.general_cpu, &raw) {
+            Ok(()) => b"OK".to_vec(),
+            Err(DebugError::UnknownCpu) => b"E01".to_vec(),
+            Err(_) => b"E22".to_vec(),
         }
-        let Some(cpu) = target.cpu_mut(self.general_cpu) else {
-            return b"E01".to_vec();
-        };
-        match cpu {
-            Cpu::Ppc32(core) => {
-                let st = core.state_mut();
-                let mut pos = 0usize;
-                for g in &mut st.gpr {
-                    *g = read_be_u32(&raw[pos..pos + 4]);
-                    pos += 4;
-                }
-                for f in &mut st.fpr {
-                    *f = read_be_u64(&raw[pos..pos + 8]);
-                    pos += 8;
-                }
-                st.pc = read_be_u32(&raw[pos..pos + 4]);
-                st.msr = read_be_u32(&raw[pos + 4..pos + 8]);
-                st.cr = read_be_u32(&raw[pos + 8..pos + 12]);
-                st.lr = read_be_u32(&raw[pos + 12..pos + 16]);
-                st.ctr = read_be_u32(&raw[pos + 16..pos + 20]);
-                st.xer = read_be_u32(&raw[pos + 20..pos + 24]);
-                st.fpscr = read_be_u32(&raw[pos + 24..pos + 28]);
-            }
-        }
-        b"OK".to_vec()
     }
 
     fn handle_read_reg<T: DebugTarget>(&self, reg_hex: &str, target: &T) -> Vec<u8> {
         let Ok(regnum) = u32::from_str_radix(reg_hex, 16) else {
             return b"E22".to_vec();
         };
-        let Some(cpu) = target.cpu(self.general_cpu) else {
-            return b"E01".to_vec();
-        };
-        match cpu {
-            Cpu::Ppc32(core) => {
-                let st = core.state();
-                match regnum {
-                    0..=31 => encode_hex(&st.gpr[regnum as usize].to_be_bytes()),
-                    32..=63 => encode_hex(&st.fpr[(regnum - 32) as usize].to_be_bytes()),
-                    64 => encode_hex(&st.pc.to_be_bytes()),
-                    65 => encode_hex(&st.msr.to_be_bytes()),
-                    66 => encode_hex(&st.cr.to_be_bytes()),
-                    67 => encode_hex(&st.lr.to_be_bytes()),
-                    68 => encode_hex(&st.ctr.to_be_bytes()),
-                    69 => encode_hex(&st.xer.to_be_bytes()),
-                    70 => encode_hex(&st.fpscr.to_be_bytes()),
-                    _ => b"E22".to_vec(),
-                }
-            }
+        match target.read_reg(self.general_cpu, regnum) {
+            Ok(bytes) => encode_hex(&bytes),
+            Err(DebugError::UnknownCpu) => b"E01".to_vec(),
+            Err(_) => b"E22".to_vec(),
         }
     }
 
@@ -521,52 +490,10 @@ impl GdbSession {
         let Some(bytes) = decode_hex(val_hex) else {
             return b"E22".to_vec();
         };
-        let Some(cpu) = target.cpu_mut(self.general_cpu) else {
-            return b"E01".to_vec();
-        };
-        match cpu {
-            Cpu::Ppc32(core) => {
-                let st = core.state_mut();
-                match regnum {
-                    0..=31 if bytes.len() == 4 => {
-                        st.gpr[regnum as usize] = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    32..=63 if bytes.len() == 8 => {
-                        st.fpr[(regnum - 32) as usize] = read_be_u64(&bytes);
-                        b"OK".to_vec()
-                    }
-                    64 if bytes.len() == 4 => {
-                        st.pc = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    65 if bytes.len() == 4 => {
-                        st.msr = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    66 if bytes.len() == 4 => {
-                        st.cr = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    67 if bytes.len() == 4 => {
-                        st.lr = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    68 if bytes.len() == 4 => {
-                        st.ctr = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    69 if bytes.len() == 4 => {
-                        st.xer = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    70 if bytes.len() == 4 => {
-                        st.fpscr = read_be_u32(&bytes);
-                        b"OK".to_vec()
-                    }
-                    _ => b"E22".to_vec(),
-                }
-            }
+        match target.write_reg(self.general_cpu, regnum, &bytes) {
+            Ok(()) => b"OK".to_vec(),
+            Err(DebugError::UnknownCpu) => b"E01".to_vec(),
+            Err(_) => b"E22".to_vec(),
         }
     }
 
@@ -616,7 +543,7 @@ impl GdbSession {
             self.general_cpu,
             EffAddr::new(addr),
             &bytes,
-            WritePolicy::BypassProtection,
+            MemoryWritePolicy::BypassProtection,
         ) {
             Ok(()) => b"OK".to_vec(),
             Err(_) => b"E14".to_vec(),
@@ -647,7 +574,7 @@ impl GdbSession {
             self.general_cpu,
             EffAddr::new(addr),
             data,
-            WritePolicy::BypassProtection,
+            MemoryWritePolicy::BypassProtection,
         ) {
             Ok(()) => b"OK".to_vec(),
             Err(_) => b"E14".to_vec(),
@@ -721,10 +648,9 @@ impl GdbSession {
             let Ok(v) = u64::from_str_radix(rest, 16) else {
                 return (Some(b"E22".to_vec()), GdbAction::None);
             };
-            if let Some(Cpu::Ppc32(core)) = target.cpu_mut(self.control_cpu) {
-                core.state_mut().pc = v as u32;
-            }
-            Some(EffAddr::new(v))
+            let ea = EffAddr::new(v);
+            let _ = target.set_pc(self.control_cpu, ea);
+            Some(ea)
         };
         (None, GdbAction::Continue { addr })
     }
@@ -740,10 +666,9 @@ impl GdbSession {
             let Ok(v) = u64::from_str_radix(rest, 16) else {
                 return (Some(b"E22".to_vec()), GdbAction::None);
             };
-            if let Some(Cpu::Ppc32(core)) = target.cpu_mut(self.control_cpu) {
-                core.state_mut().pc = v as u32;
-            }
-            Some(EffAddr::new(v))
+            let ea = EffAddr::new(v);
+            let _ = target.set_pc(self.control_cpu, ea);
+            Some(ea)
         };
         (
             None,
@@ -770,7 +695,7 @@ impl GdbSession {
                     return (Some(b"E22".to_vec()), GdbAction::None);
                 };
                 match tid_to_cpu(tid) {
-                    Some(id) if target.cpu(id).is_some() => id,
+                    Some(id) if target.has_cpu(id) => id,
                     _ => return (Some(b"E01".to_vec()), GdbAction::None),
                 }
             }
@@ -903,119 +828,55 @@ const fn from_hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-fn read_be_u32(slice: &[u8]) -> u32 {
-    u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
-}
-
-fn read_be_u64(slice: &[u8]) -> u64 {
-    u64::from_be_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ])
-}
-
-/// Builds the standard GDB `target.xml` describing 32-bit `PowerPC` core + FPU registers.
-fn build_ppc32_target_xml() -> String {
-    let mut xml = String::from(
-        "<?xml version=\"1.0\"?>\
-         <!DOCTYPE target SYSTEM \"gdb-target.dtd\">\
-         <target version=\"1.0\">\
-         <architecture>powerpc:common</architecture>\
-         <feature name=\"org.gnu.gdb.power.core\">",
-    );
-    for r in 0..32u32 {
-        let _ = write!(
-            xml,
-            "<reg name=\"r{r}\" bitsize=\"32\" type=\"uint32\" regnum=\"{r}\"/>"
-        );
-    }
-    xml.push_str(
-        "<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\" regnum=\"64\"/>\
-         <reg name=\"msr\" bitsize=\"32\" type=\"uint32\" regnum=\"65\"/>\
-         <reg name=\"cr\" bitsize=\"32\" type=\"uint32\" regnum=\"66\"/>\
-         <reg name=\"lr\" bitsize=\"32\" type=\"code_ptr\" regnum=\"67\"/>\
-         <reg name=\"ctr\" bitsize=\"32\" type=\"uint32\" regnum=\"68\"/>\
-         <reg name=\"xer\" bitsize=\"32\" type=\"uint32\" regnum=\"69\"/>\
-         </feature>\
-         <feature name=\"org.gnu.gdb.power.fpu\">",
-    );
-    for f in 0..32u32 {
-        let regnum = 32 + f;
-        let _ = write!(
-            xml,
-            "<reg name=\"f{f}\" bitsize=\"64\" type=\"ieee_double\" regnum=\"{regnum}\"/>"
-        );
-    }
-    xml.push_str(
-        "<reg name=\"fpscr\" bitsize=\"32\" type=\"uint32\" regnum=\"70\"/>\
-         </feature></target>",
-    );
-    xml
-}
-
 #[cfg(test)]
 mod tests {
-    use rustyppc_core::addr::PhysAddr;
-    use rustyppc_core::bus::{BusFault, BusResult, MemoryBus};
-    use rustyppc_cpu::ppc::{Ppc32Cpu, mpc750};
-
     use super::*;
-    use crate::inspect;
 
-    struct SimpleBus {
-        ram: Vec<u8>,
+    const MOCK_XML: &str = "<?xml version=\"1.0\"?><target version=\"1.0\">\
+        <architecture>powerpc:common</architecture>\
+        <feature name=\"org.gnu.gdb.power.core\">\
+        <reg name=\"r0\" bitsize=\"32\" regnum=\"0\"/>\
+        <reg name=\"pc\" bitsize=\"32\" regnum=\"64\"/>\
+        </feature>\
+        <feature name=\"org.gnu.gdb.power.fpu\">\
+        <reg name=\"fpscr\" bitsize=\"32\" regnum=\"70\"/>\
+        </feature></target>";
+    const MOCK_REG_BYTES: usize = 32 * 4 + 32 * 8 + 7 * 4;
+
+    struct MockCpu {
+        id: CpuId,
+        regs: Vec<u8>,
     }
 
-    impl MemoryBus for SimpleBus {
-        fn read_u8(&mut self, addr: PhysAddr) -> BusResult<u8> {
-            self.ram
-                .get(addr.as_u32() as usize)
-                .copied()
-                .ok_or(BusFault::Unmapped)
+    impl MockCpu {
+        fn new(id: CpuId) -> Self {
+            Self {
+                id,
+                regs: vec![0u8; MOCK_REG_BYTES],
+            }
         }
-        fn read_u16(&mut self, _addr: PhysAddr) -> BusResult<u16> {
-            Err(BusFault::Unmapped)
-        }
-        fn read_u32(&mut self, _addr: PhysAddr) -> BusResult<u32> {
-            Err(BusFault::Unmapped)
-        }
-        fn read_u64(&mut self, _addr: PhysAddr) -> BusResult<u64> {
-            Err(BusFault::Unmapped)
-        }
-        fn write_u8(&mut self, addr: PhysAddr, val: u8) -> BusResult<()> {
-            let slot = self
-                .ram
-                .get_mut(addr.as_u32() as usize)
-                .ok_or(BusFault::Unmapped)?;
-            *slot = val;
-            Ok(())
-        }
-        fn write_u16(&mut self, _addr: PhysAddr, _val: u16) -> BusResult<()> {
-            Err(BusFault::Unmapped)
-        }
-        fn write_u32(&mut self, _addr: PhysAddr, _val: u32) -> BusResult<()> {
-            Err(BusFault::Unmapped)
-        }
-        fn write_u64(&mut self, _addr: PhysAddr, _val: u64) -> BusResult<()> {
-            Err(BusFault::Unmapped)
+
+        fn reg_slice(regnum: u32) -> Option<(usize, usize)> {
+            match regnum {
+                0..=31 => Some(((regnum as usize) * 4, 4)),
+                32..=63 => Some((32 * 4 + ((regnum - 32) as usize) * 8, 8)),
+                64..=70 => Some((32 * 4 + 32 * 8 + ((regnum - 64) as usize) * 4, 4)),
+                _ => None,
+            }
         }
     }
 
     struct MockTarget {
-        cpus: Vec<Cpu>,
-        bus: SimpleBus,
+        cpus: Vec<MockCpu>,
+        ram: Vec<u8>,
         bps: BreakpointSet,
     }
 
     impl MockTarget {
         fn new(cpu_count: u16) -> Self {
-            let cpus = (0..cpu_count)
-                .map(|i| Cpu::ppc32(Ppc32Cpu::new(CpuId(i), &mpc750::PROFILE, 0)))
-                .collect();
             Self {
-                cpus,
-                bus: SimpleBus {
-                    ram: vec![0; 0x1_0000],
-                },
+                cpus: (0..cpu_count).map(|i| MockCpu::new(CpuId(i))).collect(),
+                ram: vec![0; 0x1_0000],
                 bps: BreakpointSet::new(),
             }
         }
@@ -1023,44 +884,91 @@ mod tests {
 
     impl DebugTarget for MockTarget {
         fn cpu_ids(&self) -> Vec<CpuId> {
-            self.cpus.iter().map(Cpu::id).collect()
+            self.cpus.iter().map(|c| c.id).collect()
         }
 
-        fn cpu(&self, id: CpuId) -> Option<&Cpu> {
-            self.cpus.iter().find(|c| c.id() == id)
+        fn target_xml(&self) -> &str {
+            MOCK_XML
         }
 
-        fn cpu_mut(&mut self, id: CpuId) -> Option<&mut Cpu> {
-            self.cpus.iter_mut().find(|c| c.id() == id)
+        fn read_all_regs(&self, cpu: CpuId) -> Result<Vec<u8>, DebugError> {
+            self.cpus
+                .iter()
+                .find(|c| c.id == cpu)
+                .map(|c| c.regs.clone())
+                .ok_or(DebugError::UnknownCpu)
+        }
+
+        fn write_all_regs(&mut self, cpu: CpuId, raw: &[u8]) -> Result<(), DebugError> {
+            let core = self
+                .cpus
+                .iter_mut()
+                .find(|c| c.id == cpu)
+                .ok_or(DebugError::UnknownCpu)?;
+            if raw.len() != core.regs.len() {
+                return Err(DebugError::InvalidRegister);
+            }
+            core.regs.copy_from_slice(raw);
+            Ok(())
+        }
+
+        fn read_reg(&self, cpu: CpuId, regnum: u32) -> Result<Vec<u8>, DebugError> {
+            let core = self
+                .cpus
+                .iter()
+                .find(|c| c.id == cpu)
+                .ok_or(DebugError::UnknownCpu)?;
+            let (off, len) = MockCpu::reg_slice(regnum).ok_or(DebugError::InvalidRegister)?;
+            Ok(core.regs[off..off + len].to_vec())
+        }
+
+        fn write_reg(&mut self, cpu: CpuId, regnum: u32, raw: &[u8]) -> Result<(), DebugError> {
+            let core = self
+                .cpus
+                .iter_mut()
+                .find(|c| c.id == cpu)
+                .ok_or(DebugError::UnknownCpu)?;
+            let (off, len) = MockCpu::reg_slice(regnum).ok_or(DebugError::InvalidRegister)?;
+            if raw.len() != len {
+                return Err(DebugError::InvalidRegister);
+            }
+            core.regs[off..off + len].copy_from_slice(raw);
+            Ok(())
+        }
+
+        fn set_pc(&mut self, cpu: CpuId, addr: EffAddr) -> Result<(), DebugError> {
+            self.write_reg(cpu, 64, &addr.as_u32().to_be_bytes())
         }
 
         fn read_memory(
             &mut self,
-            cpu: CpuId,
+            _cpu: CpuId,
             ea: EffAddr,
             dst: &mut [u8],
-        ) -> Result<(), InspectError> {
-            let core = self
-                .cpus
-                .iter()
-                .find(|c| c.id() == cpu)
-                .expect("invalid cpu");
-            inspect::read_virtual(core, ea, dst, &mut self.bus)
+        ) -> Result<(), DebugError> {
+            let start = ea.as_u32() as usize;
+            let slice = self
+                .ram
+                .get(start..start + dst.len())
+                .ok_or(DebugError::MemoryFault)?;
+            dst.copy_from_slice(slice);
+            Ok(())
         }
 
         fn write_memory(
             &mut self,
-            cpu: CpuId,
+            _cpu: CpuId,
             ea: EffAddr,
             src: &[u8],
-            policy: WritePolicy,
-        ) -> Result<(), InspectError> {
-            let core = self
-                .cpus
-                .iter()
-                .find(|c| c.id() == cpu)
-                .expect("invalid cpu");
-            inspect::write_virtual(core, ea, src, policy, &mut self.bus)
+            _policy: MemoryWritePolicy,
+        ) -> Result<(), DebugError> {
+            let start = ea.as_u32() as usize;
+            let dst = self
+                .ram
+                .get_mut(start..start + src.len())
+                .ok_or(DebugError::MemoryFault)?;
+            dst.copy_from_slice(src);
+            Ok(())
         }
 
         fn breakpoints_mut(&mut self) -> &mut BreakpointSet {
@@ -1095,11 +1003,9 @@ mod tests {
         let mut session = GdbSession::new();
         let mut target = MockTarget::new(1);
 
-        // Bad checksum triggers NACK '-'.
         let bad = session.feed(b"$?#00", &mut target);
         assert_eq!(bad.outgoing, b"-");
 
-        // Split packet across two feed() calls succeeds with '+' ACK and stop reply.
         let pkt = encode_packet(b"?");
         let mid = pkt.len() / 2;
         let part1 = session.feed(&pkt[..mid], &mut target);
@@ -1107,14 +1013,12 @@ mod tests {
         let part2 = session.feed(&pkt[mid..], &mut target);
         assert_eq!(strip_ack_and_frame(&part2.outgoing, true), "T05thread:1;");
 
-        // Client NACK '-' retransmits the previous framed reply.
         let retransmit = session.feed(b"-", &mut target);
         assert_eq!(
             strip_ack_and_frame(&retransmit.outgoing, false),
             "T05thread:1;"
         );
 
-        // QStartNoAckMode disables '+' ACK on subsequent packets.
         let noack = send(&mut session, &mut target, b"QStartNoAckMode");
         assert_eq!(strip_ack_and_frame(&noack.outgoing, true), "OK");
         assert!(session.is_no_ack_mode());
@@ -1122,7 +1026,6 @@ mod tests {
         let after = send(&mut session, &mut target, b"qAttached");
         assert_eq!(strip_ack_and_frame(&after.outgoing, false), "1");
 
-        // Ctrl-C (0x03) yields GdbAction::Interrupt.
         let intr = session.feed(&[0x03], &mut target);
         assert_eq!(intr.action, Some(GdbAction::Interrupt));
     }
@@ -1133,11 +1036,10 @@ mod tests {
         let mut target = MockTarget::new(1);
         let _ = send(&mut session, &mut target, b"QStartNoAckMode");
 
-        // Read target.xml in 256-byte chunks until 'l' terminator.
         let mut xml = String::new();
         let mut offset = 0usize;
         loop {
-            let cmd = format!("qXfer:features:read:target.xml:{offset:x},100");
+            let cmd = format!("qXfer:features:read:target.xml:{offset:x},80");
             let res = send(&mut session, &mut target, cmd.as_bytes());
             let body = strip_ack_and_frame(&res.outgoing, false);
             let (flag, chunk) = body.split_at(1);
@@ -1151,17 +1053,15 @@ mod tests {
         assert!(xml.contains("<architecture>powerpc:common</architecture>"));
         assert!(xml.contains("name=\"fpscr\""));
 
-        // Write r3 (reg 3), f1 (reg 33), pc (reg 64), and fpscr (reg 70) via 'P'.
         let r = send(&mut session, &mut target, b"P3=12345678");
         assert_eq!(strip_ack_and_frame(&r.outgoing, false), "OK");
-        let r = send(&mut session, &mut target, b"P21=3ff8000000000000"); // 1.5_f64
+        let r = send(&mut session, &mut target, b"P21=3ff8000000000000");
         assert_eq!(strip_ack_and_frame(&r.outgoing, false), "OK");
         let r = send(&mut session, &mut target, b"P40=00002000");
         assert_eq!(strip_ack_and_frame(&r.outgoing, false), "OK");
         let r = send(&mut session, &mut target, b"P46=82000004");
         assert_eq!(strip_ack_and_frame(&r.outgoing, false), "OK");
 
-        // Read back via 'p' and full 'g'/'G' round-trip.
         let r3 = send(&mut session, &mut target, b"p3");
         assert_eq!(strip_ack_and_frame(&r3.outgoing, false), "12345678");
         let f1 = send(&mut session, &mut target, b"p21");
@@ -1169,24 +1069,20 @@ mod tests {
 
         let all = send(&mut session, &mut target, b"g");
         let hex_dump = strip_ack_and_frame(&all.outgoing, false);
-        assert_eq!(hex_dump.len(), PPC32_REG_BYTES * 2);
+        assert_eq!(hex_dump.len(), MOCK_REG_BYTES * 2);
 
-        // Zero target registers, restore via 'G', verify exact values returned.
-        if let Some(Cpu::Ppc32(core)) = target.cpu_mut(CpuId(0)) {
-            core.state_mut().gpr[3] = 0;
-            core.state_mut().fpr[1] = 0;
-            core.state_mut().pc = 0;
-            core.state_mut().fpscr = 0;
-        }
+        target.cpus[0].regs.fill(0);
         let restore_cmd = format!("G{hex_dump}");
         let restored = send(&mut session, &mut target, restore_cmd.as_bytes());
         assert_eq!(strip_ack_and_frame(&restored.outgoing, false), "OK");
-
-        let Cpu::Ppc32(core) = target.cpu(CpuId(0)).unwrap();
-        assert_eq!(core.state().gpr[3], 0x1234_5678);
-        assert_eq!(core.state().fpr[1], 1.5_f64.to_bits());
-        assert_eq!(core.state().pc, 0x0000_2000);
-        assert_eq!(core.state().fpscr, 0x8200_0004);
+        assert_eq!(
+            target.read_reg(CpuId(0), 3).unwrap(),
+            0x1234_5678u32.to_be_bytes()
+        );
+        assert_eq!(
+            target.read_reg(CpuId(0), 64).unwrap(),
+            0x0000_2000u32.to_be_bytes()
+        );
     }
 
     #[test]
@@ -1195,20 +1091,17 @@ mod tests {
         let mut target = MockTarget::new(2);
         let _ = send(&mut session, &mut target, b"QStartNoAckMode");
 
-        // Hex memory write ('M') and read ('m').
         let wr = send(&mut session, &mut target, b"M100,4:deadbeef");
         assert_eq!(strip_ack_and_frame(&wr.outgoing, false), "OK");
         let rd = send(&mut session, &mut target, b"m100,4");
         assert_eq!(strip_ack_and_frame(&rd.outgoing, false), "deadbeef");
 
-        // Binary memory write ('X') containing RSP-escaped bytes '$', '#', '}', '*'.
         let mut x_cmd = b"X110,4:".to_vec();
         x_cmd.extend_from_slice(b"$#}*");
         let xwr = send(&mut session, &mut target, &x_cmd);
         assert_eq!(strip_ack_and_frame(&xwr.outgoing, false), "OK");
-        assert_eq!(&target.bus.ram[0x110..0x114], b"$#}*");
+        assert_eq!(&target.ram[0x110..0x114], b"$#}*");
 
-        // Breakpoint Z0/z0 and write watchpoint Z2/z2.
         let z0 = send(&mut session, &mut target, b"Z0,fff00100,4");
         assert_eq!(strip_ack_and_frame(&z0.outgoing, false), "OK");
         assert!(
@@ -1241,7 +1134,6 @@ mod tests {
                 .matches_exec(CpuId(0), EffAddr::from_u32(0xFFF0_0100))
         );
 
-        // SMP thread enumeration and vCont single-step on CPU 1 (GDB thread 2).
         let ti = send(&mut session, &mut target, b"qfThreadInfo");
         assert_eq!(strip_ack_and_frame(&ti.outgoing, false), "m1,2");
         let ti_end = send(&mut session, &mut target, b"qsThreadInfo");

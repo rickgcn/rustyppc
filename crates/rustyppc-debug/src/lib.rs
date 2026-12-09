@@ -6,5 +6,4 @@
 
 pub mod breakpoint;
 pub mod gdb;
-pub mod inspect;
 pub mod trace;

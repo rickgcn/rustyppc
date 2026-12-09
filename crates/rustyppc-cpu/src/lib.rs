@@ -5,5 +5,6 @@
 //! Future 64-bit cores will live in a sibling `ppc64` module under [`cpu::Cpu`].
 
 pub mod cpu;
+pub mod inspect;
 pub mod ppc;
 pub mod softfloat;
