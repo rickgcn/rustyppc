@@ -35,3 +35,7 @@ unsafe_op_in_unsafe_fn = "warn"
 [workspace.lints.clippy]
 doc_markdown = "warn"
 missing_safety_doc = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
