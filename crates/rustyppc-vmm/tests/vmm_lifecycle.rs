@@ -560,5 +560,57 @@ fn gossamer_exports_nvram_pram_and_accepts_host_input_via_handle() {
     let snap = handle.save_snapshot().unwrap();
     handle.restore_snapshot(snap).unwrap();
 
+    // Verify VMM automatically provides an attachable DisplayViewport when caller supplies none.
+    let viewport = handle
+        .attach_display()
+        .expect("vmm-managed display channel");
+    assert_eq!(viewport.latest_seq(), 0);
+    assert_eq!(viewport.resolution(), None);
+    drop(viewport);
+
+    vmm.destroy_vm(vm_id).unwrap();
+}
+
+#[test]
+fn periodic_telemetry_reports_live_rates_and_zeroes_when_paused() {
+    let (mut vmm, spec) = make_vmm_and_spec();
+
+    // Tight spin loop (`b .` = 0x4800_0000) so the VM retires instructions continuously until paused.
+    let rom = make_rom(&[0x4800_0000]);
+    let options = VmOptions {
+        idle_policy: IdlePolicy::InstantFastForward,
+        telemetry_interval: Some(Duration::from_millis(40)),
+        ..VmOptions::default()
+    };
+
+    let (vm_id, events) = vmm
+        .create_vm(&spec, BuildResources::with_rom(rom), options)
+        .unwrap();
+    let handle = vmm.vm(vm_id).unwrap();
+    handle.start().unwrap();
+
+    let ev = wait_for_event(&events, |e| matches!(e, VmmEvent::Telemetry { .. }));
+    match ev {
+        VmmEvent::Telemetry {
+            vm_id: got_id,
+            telemetry,
+        } => {
+            assert_eq!(got_id, vm_id);
+            assert_eq!(telemetry.state, VmState::Running);
+            assert!(telemetry.retired_steps > 0);
+            assert!(telemetry.mips_x10 > 0);
+        }
+        _ => unreachable!(),
+    }
+
+    // Pausing zeroes instantaneous rates while preserving cumulative step counts.
+    handle.pause().unwrap();
+    let paused = handle.telemetry().unwrap();
+    assert_eq!(paused.state, VmState::Paused);
+    assert!(paused.retired_steps > 0);
+    assert_eq!(paused.mips_x10, 0);
+    assert_eq!(paused.speed_percent, 0);
+    assert_eq!(paused.guest_fps_x10, 0);
+
     vmm.destroy_vm(vm_id).unwrap();
 }
