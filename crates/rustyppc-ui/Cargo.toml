@@ -6,6 +6,9 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "rustyppc"
+path = "src/main.rs"
 
 [dependencies]
 directories = { workspace = true }
