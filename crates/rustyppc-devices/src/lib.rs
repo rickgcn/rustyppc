@@ -4,6 +4,7 @@
 //! aggregating sub-components along real hardware bus hierarchies.
 
 pub mod bridge;
+pub mod i2c;
 pub mod irq;
 pub mod macio;
 pub mod pci;
