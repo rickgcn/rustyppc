@@ -4,16 +4,17 @@
 //! Wires an `MPC750` processor (`266.67 MHz`, `66.67 MHz` 60x bus, `16.67 MHz` timebase),
 //! `32..=768 MiB` SDRAM across 3 DIMM slots, a 4 MiB Old World system ROM mapped at
 //! `0xFFC0_0000..0x1_0000_0000` (with 8 MiB `RCS0#` low-half mirror at
-//! `0xFF80_0000..0xFFC0_0000`), an `MPC106` Grackle host bridge (Address Map B), and an Apple
+//! `0xFF80_0000..0xFFC0_0000`), an `MPC106` Grackle host bridge (Address Map B), an Apple
 //! Heathrow Mac I/O ASIC at PCI `00:10.0` providing 64-line IRQ dispatch, `Z85C30` ESCC serial,
-//! `VIA1` + Apple `Cuda` (RTC/PRAM/Power), and 8 KiB NVRAM.
+//! `VIA1` + Apple `Cuda` (`ADB`/RTC/PRAM/Power), and 8 KiB NVRAM, and an onboard ATI 3D RAGE PRO
+//! display controller at PCI `00:12.0` (`6 MiB` SGRAM, Heathrow `IRQ 22`).
 //!
 //! # Unimplemented Hardware Scope
 //!
 //! - **PCI expansion slots (`pci-slot-a/b/c`)**: Declared in [`GOSSAMER_DESCRIPTOR`] for
 //!   configuration validation; pluggable PCI device instantiation will be wired once optional
-//!   cards (such as `ATI 3D RAGE PRO`) are added to `rustyppc-devices`.
-//! - **Onboard video, audio, storage, and Ethernet cells**: Handled as zero-returning stubs inside
+//!   expansion cards are added to `rustyppc-devices`.
+//! - **Onboard audio, storage, and Ethernet cells**: Handled as zero-returning stubs inside
 //!   Heathrow until their respective device models land.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,12 +41,16 @@ use rustyppc_devices::bridge::grackle::{
 use rustyppc_devices::i2c::I2cBus;
 use rustyppc_devices::i2c::spd::SdramSpdEeprom;
 use rustyppc_devices::input::HostInputEvent;
-use rustyppc_devices::irq::heathrow::HeathrowIrq;
+use rustyppc_devices::irq::heathrow::{HeathrowIrq, line};
 use rustyppc_devices::macio::heathrow::{HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig};
 use rustyppc_devices::macio::nvram::HeathrowNvram;
 use rustyppc_devices::pmu::PowerSink;
 use rustyppc_devices::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE};
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
+use rustyppc_devices::video::NullDisplay;
+use rustyppc_devices::video::ati_rage_pro::{
+    ATI_RAGE_PRO_PCI_ADDR, AtiRagePro, AtiRageProConfig, RageProVramSize,
+};
 
 use crate::catalog::device::BusKind;
 use crate::catalog::machine::{
@@ -470,10 +475,26 @@ impl MachineBuilder for GossamerBuilder {
         let nvram = heathrow.nvram_handle();
         let pram = heathrow.pram_handle();
 
+        let display = resources
+            .display
+            .take()
+            .unwrap_or_else(|| Arc::new(NullDisplay));
+        let ati_gpu = AtiRagePro::new(AtiRageProConfig {
+            vram_size: RageProVramSize::Mib6,
+            irq_sink: Some(Arc::clone(&irq) as Arc<dyn rustyppc_core::irq::IrqSink>),
+            irq_id: line::ATI_VIDEO,
+            display,
+            ..AtiRageProConfig::default()
+        });
+
         let grackle = Grackle::new(DEFAULT_REVISION_ID);
         assert!(
             grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)),
             "Heathrow PCI slot 00:10.0 must be free"
+        );
+        assert!(
+            grackle.attach_device(ATI_RAGE_PRO_PCI_ADDR, Box::new(ati_gpu)),
+            "Onboard ATI 3D RAGE PRO PCI slot 00:12.0 must be free"
         );
 
         let mut bus = AddressSpace::new();
