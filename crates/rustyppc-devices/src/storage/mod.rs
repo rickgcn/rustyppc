@@ -3,6 +3,7 @@
 //! Shared by ATA/ATAPI, future SCSI, and floppy controllers without coupling hardware models
 //! to host filesystem I/O or container formats.
 
+pub mod apple_ide;
 pub mod ata;
 pub mod atapi;
 
