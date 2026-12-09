@@ -26,6 +26,19 @@ pub struct SnapshotBlob {
     pub bytes: Vec<u8>,
 }
 
+impl SnapshotBlob {
+    /// Parses and validates raw `RPS1` wire bytes (magic, flags, CRC32, and header metadata).
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, VmmError> {
+        let (machine_id, root_id, root_version, _) = parse_header(&bytes)?;
+        Ok(Self {
+            machine_id,
+            root_id,
+            root_version,
+            bytes,
+        })
+    }
+}
+
 /// In-memory little-endian [`SnapshotWriter`] implementation.
 #[derive(Debug, Default)]
 pub struct MemorySnapshotWriter {
@@ -208,8 +221,7 @@ pub fn decode_machine(machine: &mut dyn Machine, blob: &SnapshotBlob) -> Result<
     decode_bytes(machine, &blob.bytes)
 }
 
-/// Restores `machine` directly from raw `RPS1` wire bytes.
-pub fn decode_bytes(machine: &mut dyn Machine, raw: &[u8]) -> Result<(), VmmError> {
+fn parse_header(raw: &[u8]) -> Result<(String, String, u32, MemorySnapshotReader<'_>), VmmError> {
     if raw.len() < HEADER_PREFIX_LEN {
         return Err(VmmError::CorruptSnapshot("snapshot shorter than header"));
     }
@@ -232,6 +244,14 @@ pub fn decode_bytes(machine: &mut dyn Machine, raw: &[u8]) -> Result<(), VmmErro
 
     let mut reader = MemorySnapshotReader::new(payload);
     let saved_machine_id = read_utf8(&mut reader, "invalid machine_id UTF-8")?;
+    let saved_root_id = read_utf8(&mut reader, "invalid root_id UTF-8")?;
+    let root_version = reader.read_u32()?;
+    Ok((saved_machine_id, saved_root_id, root_version, reader))
+}
+
+/// Restores `machine` directly from raw `RPS1` wire bytes.
+pub fn decode_bytes(machine: &mut dyn Machine, raw: &[u8]) -> Result<(), VmmError> {
+    let (saved_machine_id, saved_root_id, root_version, mut reader) = parse_header(raw)?;
     let expected_machine_id = machine.machine_id().0;
     if saved_machine_id != expected_machine_id {
         return Err(VmmError::MachineMismatch {
@@ -240,7 +260,6 @@ pub fn decode_bytes(machine: &mut dyn Machine, raw: &[u8]) -> Result<(), VmmErro
         });
     }
 
-    let saved_root_id = read_utf8(&mut reader, "invalid root_id UTF-8")?;
     let expected_root_id = machine.snapshot_id();
     if saved_root_id != expected_root_id {
         return Err(VmmError::RootIdMismatch {
@@ -249,7 +268,6 @@ pub fn decode_bytes(machine: &mut dyn Machine, raw: &[u8]) -> Result<(), VmmErro
         });
     }
 
-    let root_version = reader.read_u32()?;
     machine.load_state(root_version, &mut reader)?;
     if !reader.is_exhausted() {
         return Err(VmmError::CorruptSnapshot(
