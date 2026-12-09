@@ -20,7 +20,9 @@
 //! - **`DBDMA` channels** (`0x08000..=0x08FFF`): 16 descriptor-based DMA channel engines.
 //! - **`MESH` SCSI controller** (`0x10000..=0x10FFF`): 8-bit `NCR53C94`-lineage SCSI cell.
 //! - **`BMAC` Ethernet controller** (`0x11000..=0x11FFF`): 10Base-T Ethernet MAC and PHY.
-//! - **`Screamer` / `AWACS` audio interface** (`0x14000..=0x14FFF`): Sound codec control.
+//! - **`Screamer` / `AWACS` audio interface** (`0x14000..=0x14FFF`): Sound codec control and
+//!   audio `DMA` are unimplemented; `0x14020` (`CODEC_STATUS`) temporarily returns `VALID` +
+//!   `Screamer` Rev 3 (`0x0040_3000`) so firmware audio probing does not spin on a missing codec.
 //! - **`SWIM3` floppy controller** (`0x15000..=0x15FFF`): Internal floppy drive interface.
 //! - **Internal `ATA`/`IDE` controllers** (`0x20000..=0x21FFF`): `IDE0` and `IDE1` task files.
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
@@ -284,6 +286,10 @@ impl PciDevice for Heathrow {
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
                 Ok(u64::from(self.via_cuda.read_reg(reg_idx, self.now)))
             }
+            // TODO: Replace this minimal stub with the full `Screamer` / `AWACS` audio codec model
+            // (`G3DEVNOTE §2`). Reports `VALID` (bit 22) + `Screamer` Rev 3 (`0x3000`) on
+            // `CODEC_STATUS` so firmware codec readiness polling completes cleanly.
+            0x1_4020..=0x1_4023 => read_le_word(0x0040_3000, offset, size),
             offset::NVRAM_START..=offset::NVRAM_END => {
                 let rel = offset - offset::NVRAM_START;
                 debug_assert!(rel < NVRAM_WINDOW_SIZE);
