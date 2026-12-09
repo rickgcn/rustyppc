@@ -15,6 +15,7 @@ use rustyppc_cpu::cpu::{Cpu, StepStatus};
 use rustyppc_debug::trace::TraceSink;
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::serial::SerialBackend;
+use rustyppc_devices::storage::BlockBackend;
 use rustyppc_devices::video::DisplaySink;
 
 use crate::catalog::device::DeviceCatalog;
@@ -54,6 +55,8 @@ pub struct BuildResources {
     pub initial_rtc_mac_secs: Option<u32>,
     /// Indexed host serial backends (`0` = primary port, `1` = secondary port).
     pub serial_ports: BTreeMap<usize, Box<dyn SerialBackend>>,
+    /// Block storage backends keyed by board slot identifier (for example `"ide0-master"`).
+    pub block_backends: BTreeMap<String, Box<dyn BlockBackend>>,
     /// Optional host display consumer for the board's primary video controller.
     pub display: Option<Arc<dyn DisplaySink>>,
     /// Optional per-VM hardware trace sink shared across CPUs, buses, and devices.
@@ -85,6 +88,15 @@ impl BuildResources {
 
     pub fn with_serial(mut self, port_index: usize, backend: Box<dyn SerialBackend>) -> Self {
         self.serial_ports.insert(port_index, backend);
+        self
+    }
+
+    pub fn with_block_backend(
+        mut self,
+        slot_id: impl Into<String>,
+        backend: Box<dyn BlockBackend>,
+    ) -> Self {
+        self.block_backends.insert(slot_id.into(), backend);
         self
     }
 
@@ -200,6 +212,34 @@ pub trait Machine: Snapshotable + Send {
     /// Exports the board's current battery-backed PRAM contents for host persistence, if present.
     fn export_pram(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Inserts removable media into the named storage slot (for example `"ide1-master"`).
+    fn insert_media(
+        &mut self,
+        slot_id: &str,
+        _backend: Box<dyn BlockBackend>,
+    ) -> Result<(), String> {
+        Err(format!(
+            "storage slot '{slot_id}' does not support media insertion"
+        ))
+    }
+
+    /// Ejects removable media from the named storage slot.
+    fn eject_media(&mut self, slot_id: &str) -> Result<(), String> {
+        Err(format!(
+            "storage slot '{slot_id}' does not support media ejection"
+        ))
+    }
+
+    /// Drains slot identifiers whose removable media was ejected by guest software since the last poll.
+    fn take_guest_ejected_slots(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Cumulative completed storage I/O operations across all attached storage controllers.
+    fn storage_io_ops(&self) -> u64 {
+        0
     }
 }
 
