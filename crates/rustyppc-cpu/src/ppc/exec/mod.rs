@@ -14,6 +14,7 @@ use crate::ppc::insn::Insn;
 use crate::ppc::mmu::{AccessKind, TranslateError};
 use crate::ppc::profile::Ppc32Profile;
 use crate::ppc::state::Ppc32State;
+use crate::ppc::tlb::SoftTlb;
 
 /// `XER` summary overflow bit (`SO`, MSB-0 bit 0).
 pub const XER_SO: u32 = 1 << 31;
@@ -38,13 +39,28 @@ pub enum ExecOutcome {
     Exception { exc: Exception, resume_pc: u32 },
 }
 
-/// Dispatches and executes one 32-bit instruction word at `pc`.
+/// Dispatches and executes one 32-bit instruction word at `pc` using a fresh [`SoftTlb`].
 pub fn execute<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
     pc: u32,
     insn: Insn,
     bus: &mut B,
+) -> ExecOutcome {
+    let mut tlb = SoftTlb::new();
+    execute_with_tlb(state, profile, pc, insn, bus, &mut tlb)
+}
+
+/// Dispatches and executes one 32-bit instruction word at `pc`, reusing `tlb` for translations
+/// and applying TLB invalidation side effects for `tlbie`, `mtsr`/`mtsrin`, and MMU `mtspr`.
+#[inline]
+pub fn execute_with_tlb<B: MemoryBus>(
+    state: &mut Ppc32State,
+    profile: &Ppc32Profile,
+    pc: u32,
+    insn: Insn,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     match insn.opcd() {
         3 => system::exec_twi(state, pc, insn),
@@ -68,17 +84,54 @@ pub fn execute<B: MemoryBus>(
         21 => integer::exec_rlwinm(state, insn),
         23 => integer::exec_rlwnm(state, insn),
         24..=29 => integer::exec_logical_imm(state, insn),
-        31 => system::try_exec_opcode_31(state, profile, pc, insn, bus)
-            .or_else(|| integer::try_exec_opcode_31(state, insn))
-            .or_else(|| load_store::try_exec_opcode_31(state, profile, pc, insn, bus))
-            .or_else(|| fpu::try_exec_opcode_31(state, profile, pc, insn, bus))
-            .unwrap_or_else(|| illegal_insn(pc)),
-        32..=45 => load_store::exec_scalar_d(state, profile, pc, insn, bus),
-        46 => load_store::exec_lmw(state, profile, pc, insn, bus),
-        47 => load_store::exec_stmw(state, profile, pc, insn, bus),
-        48..=55 => fpu::exec_load_store_d(state, profile, pc, insn, bus),
+        31 => dispatch_opcode_31(state, profile, pc, insn, bus, tlb),
+        32..=45 => load_store::exec_scalar_d(state, profile, pc, insn, bus, tlb),
+        46 => load_store::exec_lmw(state, profile, pc, insn, bus, tlb),
+        47 => load_store::exec_stmw(state, profile, pc, insn, bus, tlb),
+        48..=55 => fpu::exec_load_store_d(state, profile, pc, insn, bus, tlb),
         59 => fpu::exec_opcode_59(state, profile, pc, insn),
         63 => fpu::exec_opcode_63(state, profile, pc, insn),
+        _ => illegal_insn(pc),
+    }
+}
+
+/// Routes Opcode 31 extended opcodes directly to their owning module in a single jump table.
+#[inline]
+fn dispatch_opcode_31<B: MemoryBus>(
+    state: &mut Ppc32State,
+    profile: &Ppc32Profile,
+    pc: u32,
+    insn: Insn,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> ExecOutcome {
+    let xo = insn.xo10();
+    match xo {
+        // Integer X-form and XO-form (with OE=0 and OE=1).
+        0 | 8 | 10 | 11 | 24 | 26 | 28 | 32 | 40 | 60 | 75 | 104 | 124 | 136 | 138 | 200 | 202
+        | 232 | 234 | 235 | 266 | 284 | 316 | 412 | 444 | 459 | 476 | 491 | 520 | 522 | 536
+        | 552 | 616 | 648 | 650 | 712 | 714 | 744 | 746 | 747 | 778 | 792 | 824 | 922 | 954
+        | 971 | 1003 => integer::exec_opcode_31(state, insn),
+
+        // Indexed integer load/store, atomic, string, and dcbz.
+        20 | 23 | 55 | 87 | 119 | 150 | 151 | 183 | 215 | 247 | 279 | 311 | 343 | 375 | 407
+        | 439 | 533 | 534 | 597 | 661 | 662 | 725 | 790 | 918 | 1014 => {
+            load_store::try_exec_opcode_31(state, profile, pc, insn, bus, tlb)
+                .unwrap_or_else(|| illegal_insn(pc))
+        }
+
+        // System, SPR, SR, CR, trap, sync, and cache/TLB management.
+        4 | 19 | 54 | 83 | 86 | 144 | 146 | 210 | 242 | 246 | 278 | 306 | 339 | 371 | 467 | 470
+        | 512 | 566 | 595 | 598 | 659 | 854 | 982 => {
+            system::exec_opcode_31(state, profile, pc, insn, bus, tlb)
+        }
+
+        // Indexed floating-point loads and stores.
+        535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 | 983 => {
+            fpu::try_exec_opcode_31(state, profile, pc, insn, bus, tlb)
+                .unwrap_or_else(|| illegal_insn(pc))
+        }
+
         _ => illegal_insn(pc),
     }
 }
@@ -94,21 +147,21 @@ const fn illegal_insn(pc: u32) -> ExecOutcome {
 }
 
 /// Reads CR field `field` (`0..=7`, MSB-0) as a 4-bit value (`LT|GT|EQ|SO`).
-#[inline]
+#[inline(always)]
 pub const fn cr_field(cr: u32, field: u8) -> u32 {
     let shift = 28 - ((field as u32) * 4);
     (cr >> shift) & 0xF
 }
 
 /// Updates CR field `field` (`0..=7`, MSB-0) with a 4-bit value (`LT|GT|EQ|SO`).
-#[inline]
+#[inline(always)]
 pub fn set_cr_field(state: &mut Ppc32State, field: u8, nib: u32) {
     let shift = 28 - (u32::from(field) * 4);
     state.cr = (state.cr & !(0xF << shift)) | ((nib & 0xF) << shift);
 }
 
 /// Updates `CR0` from signed integer `result` plus `XER[SO]` (`MPCFPE32B §2.1.3`).
-#[inline]
+#[inline(always)]
 pub fn update_cr0(state: &mut Ppc32State, result: u32) {
     let signed = result as i32;
     let mut nib = if signed < 0 {
@@ -125,13 +178,13 @@ pub fn update_cr0(state: &mut Ppc32State, result: u32) {
 }
 
 /// Reads CR bit `bit` (`0..=31`, MSB-0).
-#[inline]
+#[inline(always)]
 pub const fn cr_bit(cr: u32, bit: u8) -> bool {
     (cr & (1u32 << (31 - bit))) != 0
 }
 
 /// Writes CR bit `bit` (`0..=31`, MSB-0).
-#[inline]
+#[inline(always)]
 pub fn set_cr_bit(state: &mut Ppc32State, bit: u8, val: bool) {
     let mask = 1u32 << (31 - bit);
     if val {
@@ -142,7 +195,7 @@ pub fn set_cr_bit(state: &mut Ppc32State, bit: u8, val: bool) {
 }
 
 /// Updates `XER[OV]` and latches `XER[SO]` when `overflow` is set.
-#[inline]
+#[inline(always)]
 pub fn set_xer_ov(state: &mut Ppc32State, overflow: bool) {
     if overflow {
         state.xer |= XER_OV | XER_SO;
@@ -152,7 +205,7 @@ pub fn set_xer_ov(state: &mut Ppc32State, overflow: bool) {
 }
 
 /// Sets or clears `XER[CA]`.
-#[inline]
+#[inline(always)]
 pub fn set_xer_ca(state: &mut Ppc32State, carry: bool) {
     if carry {
         state.xer |= XER_CA;
@@ -353,4 +406,231 @@ pub(crate) const fn bus_fault_to_exc(fault: BusFault) -> Exception {
             srr1_flags: mcheck_srr1::TEA,
         },
     }
+}
+
+#[inline(always)]
+pub(crate) fn load_u8_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<u8, Exception> {
+    let pa = tlb
+        .translate_load(state, profile, ea, bus)
+        .map_err(translate_err_to_exc)?;
+    bus.read_u8(pa).map_err(bus_fault_to_exc)
+}
+
+#[inline(always)]
+pub(crate) fn store_u8_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u8,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<(), Exception> {
+    let pa = tlb
+        .translate_store(state, profile, ea, bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    bus.write_u8(pa, val).map_err(bus_fault_to_exc)
+}
+
+#[inline(always)]
+pub(crate) fn load_u16_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<u16, Exception> {
+    if (ea & 1) == 0 {
+        let pa = tlb
+            .translate_load(state, profile, ea, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.read_u16(pa).map_err(bus_fault_to_exc);
+    }
+    load_u16_misaligned(state, profile, ea, bus, tlb)
+}
+
+#[cold]
+#[inline(never)]
+fn load_u16_misaligned<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<u16, Exception> {
+    let b0 = load_u8_tlb(state, profile, ea, bus, tlb)?;
+    let b1 = load_u8_tlb(state, profile, ea.wrapping_add(1), bus, tlb)?;
+    Ok(u16::from_be_bytes([b0, b1]))
+}
+
+#[inline(always)]
+pub(crate) fn store_u16_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u16,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<(), Exception> {
+    if (ea & 1) == 0 {
+        let pa = tlb
+            .translate_store(state, profile, ea, bus)
+            .map_err(translate_err_to_exc)?
+            .phys;
+        return bus.write_u16(pa, val).map_err(bus_fault_to_exc);
+    }
+    store_u16_misaligned(state, profile, ea, val, bus, tlb)
+}
+
+#[cold]
+#[inline(never)]
+fn store_u16_misaligned<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u16,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<(), Exception> {
+    let p0 = tlb
+        .translate_store(state, profile, ea, bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    let p1 = tlb
+        .translate_store(state, profile, ea.wrapping_add(1), bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    let bytes = val.to_be_bytes();
+    bus.write_u8(p0, bytes[0]).map_err(bus_fault_to_exc)?;
+    bus.write_u8(p1, bytes[1]).map_err(bus_fault_to_exc)
+}
+
+#[inline(always)]
+pub(crate) fn load_u32_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<u32, Exception> {
+    if (ea & 3) == 0 {
+        let pa = tlb
+            .translate_load(state, profile, ea, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.read_u32(pa).map_err(bus_fault_to_exc);
+    }
+    load_u32_misaligned(state, profile, ea, bus, tlb)
+}
+
+#[cold]
+#[inline(never)]
+fn load_u32_misaligned<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<u32, Exception> {
+    let mut bytes = [0u8; 4];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = load_u8_tlb(state, profile, ea.wrapping_add(i as u32), bus, tlb)?;
+    }
+    Ok(u32::from_be_bytes(bytes))
+}
+
+#[inline(always)]
+pub(crate) fn store_u32_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<(), Exception> {
+    if (ea & 3) == 0 {
+        let pa = tlb
+            .translate_store(state, profile, ea, bus)
+            .map_err(translate_err_to_exc)?
+            .phys;
+        return bus.write_u32(pa, val).map_err(bus_fault_to_exc);
+    }
+    store_u32_misaligned(state, profile, ea, val, bus, tlb)
+}
+
+#[cold]
+#[inline(never)]
+fn store_u32_misaligned<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<(), Exception> {
+    let mut addrs = [PhysAddr::from_u32(0); 4];
+    for (i, slot) in addrs.iter_mut().enumerate() {
+        *slot = tlb
+            .translate_store(state, profile, ea.wrapping_add(i as u32), bus)
+            .map_err(translate_err_to_exc)?
+            .phys;
+    }
+    let bytes = val.to_be_bytes();
+    for (pa, byte) in addrs.into_iter().zip(bytes) {
+        bus.write_u8(pa, byte).map_err(bus_fault_to_exc)?;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn load_u64_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<u64, Exception> {
+    if (ea & 7) == 0 {
+        let pa = tlb
+            .translate_load(state, profile, ea, bus)
+            .map_err(translate_err_to_exc)?;
+        return bus.read_u64(pa).map_err(bus_fault_to_exc);
+    }
+    let hi = load_u32_tlb(state, profile, ea, bus, tlb)?;
+    let lo = load_u32_tlb(state, profile, ea.wrapping_add(4), bus, tlb)?;
+    Ok((u64::from(hi) << 32) | u64::from(lo))
+}
+
+#[inline(always)]
+pub(crate) fn store_u64_tlb<B: MemoryBus>(
+    state: &Ppc32State,
+    profile: &Ppc32Profile,
+    ea: u32,
+    val: u64,
+    bus: &mut B,
+    tlb: &mut SoftTlb,
+) -> Result<(), Exception> {
+    if (ea & 7) == 0 {
+        let pa = tlb
+            .translate_store(state, profile, ea, bus)
+            .map_err(translate_err_to_exc)?
+            .phys;
+        return bus.write_u64(pa, val).map_err(bus_fault_to_exc);
+    }
+    let p_hi = tlb
+        .translate_store(state, profile, ea, bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    let p_lo = tlb
+        .translate_store(state, profile, ea.wrapping_add(4), bus)
+        .map_err(translate_err_to_exc)?
+        .phys;
+    bus.write_u32(p_hi, (val >> 32) as u32)
+        .map_err(bus_fault_to_exc)?;
+    bus.write_u32(p_lo, val as u32).map_err(bus_fault_to_exc)
 }

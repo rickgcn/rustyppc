@@ -11,6 +11,7 @@ const BO_IGNORE_CTR: u8 = 0b0_0100;
 const BO_CTR_ZERO: u8 = 0b0_0010;
 
 /// Executes unconditional branch (`b`, `ba`, `bl`, `bla`; Opcode 18).
+#[inline(always)]
 pub(crate) fn exec_b(state: &mut Ppc32State, pc: u32, insn: Insn) -> ExecOutcome {
     if insn.lk() {
         state.lr = pc.wrapping_add(4);
@@ -34,6 +35,7 @@ pub(crate) fn exec_b(state: &mut Ppc32State, pc: u32, insn: Insn) -> ExecOutcome
 /// Updates `LR` unconditionally when `LK = 1` and decrements `CTR` whenever `BO[2] = 0`, even if
 /// the branch is not taken (`MPCFPE32B §8.2`). Always returns [`ExecOutcome::Branch`] with
 /// `is_branch: true` so `MSR[BE]` triggers on both taken and not-taken branches.
+#[inline(always)]
 pub(crate) fn exec_bc(state: &mut Ppc32State, pc: u32, insn: Insn) -> ExecOutcome {
     let next_pc = pc.wrapping_add(4);
     if insn.lk() {

@@ -52,6 +52,7 @@ pub(crate) fn exec_addic(state: &mut Ppc32State, insn: Insn, record: bool) -> Ex
 }
 
 /// Executes `addi` (Opcode 14) and `addis` (Opcode 15), treating `rA = 0` as literal `0`.
+#[inline(always)]
 pub(crate) fn exec_addi(state: &mut Ppc32State, insn: Insn, shifted: bool) -> ExecOutcome {
     let base = if insn.ra() == 0 {
         0
@@ -80,6 +81,7 @@ pub(crate) fn exec_rlwimi(state: &mut Ppc32State, insn: Insn) -> ExecOutcome {
 }
 
 /// Executes `rlwinm` / `rlwinm.` (Opcode 21).
+#[inline(always)]
 pub(crate) fn exec_rlwinm(state: &mut Ppc32State, insn: Insn) -> ExecOutcome {
     let rot = state.gpr[insn.rs()].rotate_left(insn.sh());
     let res = rot & rotate_mask(insn.mb(), insn.me());
@@ -104,6 +106,7 @@ pub(crate) fn exec_rlwnm(state: &mut Ppc32State, insn: Insn) -> ExecOutcome {
 
 /// Executes immediate logical instructions: `ori` (24), `oris` (25), `xori` (26), `xoris` (27),
 /// `andi.` (28), and `andis.` (29).
+#[inline(always)]
 pub(crate) fn exec_logical_imm(state: &mut Ppc32State, insn: Insn) -> ExecOutcome {
     let src = state.gpr[insn.rs()];
     let imm = u32::from(insn.uimm());
@@ -124,9 +127,8 @@ pub(crate) fn exec_logical_imm(state: &mut Ppc32State, insn: Insn) -> ExecOutcom
 }
 
 /// Dispatches integer compare, arithmetic, logical, and shift instructions under Opcode 31.
-///
-/// Returns `None` for extended opcodes owned by other execution modules.
-pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<ExecOutcome> {
+#[inline]
+pub(crate) fn exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> ExecOutcome {
     // 1. X-form instructions (full 10-bit extended opcode, no OE bit).
     match insn.xo10() {
         // cmp crfD, L, rA, rB
@@ -134,7 +136,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             let a = state.gpr[insn.ra()] as i32;
             let b = state.gpr[insn.rb()] as i32;
             set_cmp_cr(state, insn.crfd(), a.cmp(&b));
-            return Some(next_one());
+            return next_one();
         }
         // mulhwu / mulhwu.
         11 => {
@@ -144,7 +146,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         // slw / slw. (uses low 6 bits of rB; shifts >= 32 yield 0)
         24 => {
@@ -158,7 +160,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         // cntlzw / cntlzw.
         26 => {
@@ -167,19 +169,19 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         // and / and.
-        28 => return Some(exec_logic_reg(state, insn, |s, b| s & b)),
+        28 => return exec_logic_reg(state, insn, |s, b| s & b),
         // cmpl crfD, L, rA, rB
         32 => {
             let a = state.gpr[insn.ra()];
             let b = state.gpr[insn.rb()];
             set_cmp_cr(state, insn.crfd(), a.cmp(&b));
-            return Some(next_one());
+            return next_one();
         }
         // andc / andc.
-        60 => return Some(exec_logic_reg(state, insn, |s, b| s & !b)),
+        60 => return exec_logic_reg(state, insn, |s, b| s & !b),
         // mulhw / mulhw.
         75 => {
             let prod =
@@ -189,20 +191,20 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         // nor / nor.
-        124 => return Some(exec_logic_reg(state, insn, |s, b| !(s | b))),
+        124 => return exec_logic_reg(state, insn, |s, b| !(s | b)),
         // eqv / eqv.
-        284 => return Some(exec_logic_reg(state, insn, |s, b| !(s ^ b))),
+        284 => return exec_logic_reg(state, insn, |s, b| !(s ^ b)),
         // xor / xor.
-        316 => return Some(exec_logic_reg(state, insn, |s, b| s ^ b)),
+        316 => return exec_logic_reg(state, insn, |s, b| s ^ b),
         // orc / orc.
-        412 => return Some(exec_logic_reg(state, insn, |s, b| s | !b)),
+        412 => return exec_logic_reg(state, insn, |s, b| s | !b),
         // or / or.
-        444 => return Some(exec_logic_reg(state, insn, |s, b| s | b)),
+        444 => return exec_logic_reg(state, insn, |s, b| s | b),
         // nand / nand.
-        476 => return Some(exec_logic_reg(state, insn, |s, b| !(s & b))),
+        476 => return exec_logic_reg(state, insn, |s, b| !(s & b)),
         // srw / srw. (uses low 6 bits of rB; shifts >= 32 yield 0)
         536 => {
             let sh = state.gpr[insn.rb()] & 0x3F;
@@ -215,18 +217,18 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         // sraw / sraw.
         792 => {
             let sh = state.gpr[insn.rb()] & 0x3F;
             exec_sra(state, insn, sh);
-            return Some(next_one());
+            return next_one();
         }
         // srawi / srawi.
         824 => {
             exec_sra(state, insn, insn.sh());
-            return Some(next_one());
+            return next_one();
         }
         // extsh / extsh.
         922 => {
@@ -235,7 +237,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         // extsb / extsb.
         954 => {
@@ -244,7 +246,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             if insn.rc() {
                 update_cr0(state, res);
             }
-            return Some(next_one());
+            return next_one();
         }
         _ => {}
     }
@@ -327,7 +329,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
             Some(q) => (q as u32, None, false),
             None => (0, None, true),
         },
-        _ => return None,
+        _ => unreachable!(),
     };
 
     state.gpr[insn.rd()] = res;
@@ -340,7 +342,7 @@ pub(crate) fn try_exec_opcode_31(state: &mut Ppc32State, insn: Insn) -> Option<E
     if insn.rc() {
         update_cr0(state, res);
     }
-    Some(next_one())
+    next_one()
 }
 
 #[inline]

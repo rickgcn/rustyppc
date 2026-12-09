@@ -64,7 +64,12 @@ impl Cpu {
         }
     }
 
-    pub fn step<B: MemoryBus>(&mut self, bus: &mut B, irq: &dyn InterruptController) -> StepStatus {
+    #[inline]
+    pub fn step<B: MemoryBus, I: InterruptController + ?Sized>(
+        &mut self,
+        bus: &mut B,
+        irq: &I,
+    ) -> StepStatus {
         match self {
             Self::Ppc32(core) => core.step(bus, irq),
         }

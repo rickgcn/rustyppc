@@ -10,6 +10,7 @@ use crate::ppc::mmu::{self, AccessKind, TranslateError};
 use crate::ppc::profile::Ppc32Profile;
 use crate::ppc::spr;
 use crate::ppc::state::Ppc32State;
+use crate::ppc::tlb::SoftTlb;
 
 const TO_LT_SIGNED: u8 = 0b1_0000;
 const TO_GT_SIGNED: u8 = 0b0_1000;
@@ -57,18 +58,15 @@ pub(crate) const fn exec_isync() -> ExecOutcome {
 }
 
 /// Dispatches system, control, synchronization, and cache/TLB instructions under Opcode 31.
-///
-/// Returns `None` for Opcode 31 extended opcodes owned by other execution modules (and for
-/// unimplemented optional instructions such as `tlbia` on `MPC750`, which raise illegal program
-/// exceptions per `MPC750UM §2.3.1.2`).
-pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
+pub(crate) fn exec_opcode_31<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
     pc: u32,
     insn: Insn,
     bus: &mut B,
-) -> Option<ExecOutcome> {
-    let outcome = match insn.xo10() {
+    tlb: &mut SoftTlb,
+) -> ExecOutcome {
+    match insn.xo10() {
         // tw TO, rA, rB
         4 => exec_trap(state.gpr[insn.ra()], state.gpr[insn.rb()], insn.to(), pc),
         // mfcr rD
@@ -81,7 +79,7 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         // mfmsr rD (supervisor)
         83 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             state.gpr[insn.rd()] = state.msr;
             next_one()
@@ -103,7 +101,7 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         // mtmsr rS (supervisor)
         146 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             state.msr = state.gpr[insn.rs()] & msr::WRITABLE_MASK;
             next_one()
@@ -111,27 +109,30 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         // mtsr SR, rS (supervisor)
         210 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             state.sr[insn.sr()] = state.gpr[insn.rs()];
+            tlb.invalidate_all();
             next_one()
         }
         // mtsrin rS, rB (supervisor)
         242 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             let sr_idx = (state.gpr[insn.rb()] >> 28) as usize;
             state.sr[sr_idx] = state.gpr[insn.rs()];
+            tlb.invalidate_all();
             next_one()
         }
         // dcbtst / dcbt (prefetch hints; never fault)
         246 | 278 => next_one(),
-        // tlbie rB (supervisor; no software TLB cache to flush yet)
+        // tlbie rB (supervisor)
         306 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
+            tlb.invalidate_page(state.gpr[insn.rb()]);
             next_one()
         }
         // mfspr rD, SPR
@@ -160,14 +161,24 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         467 => {
             let spr_num = spr::decode_spr_field(insn.spr_encoded());
             match spr::write(state, profile, spr_num, state.gpr[insn.rs()]) {
-                Ok(()) => next_one(),
+                Ok(()) => {
+                    if matches!(
+                        spr_num,
+                        spr::id::SDR1
+                            | spr::id::IBAT0U..=spr::id::DBAT3L
+                            | spr::id::IBAT4U..=spr::id::DBAT7L
+                    ) {
+                        tlb.invalidate_all();
+                    }
+                    next_one()
+                }
                 Err(exc) => ExecOutcome::Exception { exc, resume_pc: pc },
             }
         }
         // dcbi rA, rB (supervisor; Store translation/protection; T=1 is no-op)
         470 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             exec_cache_checked(state, profile, pc, insn, AccessKind::Store, bus)
         }
@@ -181,14 +192,14 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         // tlbsync (supervisor)
         566 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             next_one()
         }
         // mfsr rD, SR (supervisor)
         595 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             state.gpr[insn.rd()] = state.sr[insn.sr()];
             next_one()
@@ -198,7 +209,7 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         // mfsrin rD, rB (supervisor)
         659 => {
             if let Some(exc) = check_privileged(state, pc) {
-                return Some(exc);
+                return exc;
             }
             let sr_idx = (state.gpr[insn.rb()] >> 28) as usize;
             state.gpr[insn.rd()] = state.sr[sr_idx];
@@ -206,9 +217,8 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
         }
         // icbi rA, rB (virtual index only on MPC750; never faults)
         982 => next_one(),
-        _ => return None,
-    };
-    Some(outcome)
+        _ => unreachable!(),
+    }
 }
 
 #[inline]

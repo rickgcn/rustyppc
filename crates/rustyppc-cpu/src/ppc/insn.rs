@@ -9,193 +9,193 @@ pub struct Insn(pub u32);
 
 impl Insn {
     /// Primary opcode (`bits 0..=5`).
-    #[inline]
+    #[inline(always)]
     pub const fn opcd(self) -> u32 {
         (self.0 >> 26) & 0x3F
     }
 
     /// Destination/source GPR or FPR index (`rD`/`rS`/`frD`/`frS`, `bits 6..=10`).
-    #[inline]
+    #[inline(always)]
     pub const fn rd(self) -> usize {
         ((self.0 >> 21) & 0x1F) as usize
     }
 
     /// Alias of [`Self::rd`] for store/source forms (`rS`/`frS`, `bits 6..=10`).
-    #[inline]
+    #[inline(always)]
     pub const fn rs(self) -> usize {
         self.rd()
     }
 
     /// `rA`/`frA` register index (`bits 11..=15`).
-    #[inline]
+    #[inline(always)]
     pub const fn ra(self) -> usize {
         ((self.0 >> 16) & 0x1F) as usize
     }
 
     /// `rB`/`frB` register index (`bits 16..=20`).
-    #[inline]
+    #[inline(always)]
     pub const fn rb(self) -> usize {
         ((self.0 >> 11) & 0x1F) as usize
     }
 
     /// `frC` register index in A-form FP multiply-add instructions (`bits 21..=25`).
-    #[inline]
+    #[inline(always)]
     pub const fn frc(self) -> usize {
         ((self.0 >> 6) & 0x1F) as usize
     }
 
     /// Branch options field (`BO`, `bits 6..=10`).
-    #[inline]
+    #[inline(always)]
     pub const fn bo(self) -> u8 {
         ((self.0 >> 21) & 0x1F) as u8
     }
 
     /// Condition register bit index (`BI`, `bits 11..=15`).
-    #[inline]
+    #[inline(always)]
     pub const fn bi(self) -> u8 {
         ((self.0 >> 16) & 0x1F) as u8
     }
 
     /// Trap condition bitmask (`TO`, `bits 6..=10`).
-    #[inline]
+    #[inline(always)]
     pub const fn to(self) -> u8 {
         ((self.0 >> 21) & 0x1F) as u8
     }
 
     /// Target CR field (`crfD`, `bits 6..=8`).
-    #[inline]
+    #[inline(always)]
     pub const fn crfd(self) -> u8 {
         ((self.0 >> 23) & 0x7) as u8
     }
 
     /// Source CR field (`crfS`, `bits 11..=13`).
-    #[inline]
+    #[inline(always)]
     pub const fn crfs(self) -> u8 {
         ((self.0 >> 18) & 0x7) as u8
     }
 
     /// Compare length bit `L` (`bit 10`; must be `0` on 32-bit compares).
-    #[inline]
+    #[inline(always)]
     pub const fn l_bit(self) -> bool {
         (self.0 & (1 << 21)) != 0
     }
 
     /// Target CR bit index (`crbD`, `bits 6..=10`).
-    #[inline]
+    #[inline(always)]
     pub const fn crbd(self) -> u8 {
         ((self.0 >> 21) & 0x1F) as u8
     }
 
     /// First source CR bit index (`crbA`, `bits 11..=15`).
-    #[inline]
+    #[inline(always)]
     pub const fn crba(self) -> u8 {
         ((self.0 >> 16) & 0x1F) as u8
     }
 
     /// Second source CR bit index (`crbB`, `bits 16..=20`).
-    #[inline]
+    #[inline(always)]
     pub const fn crbb(self) -> u8 {
         ((self.0 >> 11) & 0x1F) as u8
     }
 
     /// CR field mask for `mtcrf` (`CRM`, `bits 12..=19`).
-    #[inline]
+    #[inline(always)]
     pub const fn crm(self) -> u8 {
         ((self.0 >> 12) & 0xFF) as u8
     }
 
     /// Segment register index for `mfsr`/`mtsr` (`SR`, `bits 12..=15`).
-    #[inline]
+    #[inline(always)]
     pub const fn sr(self) -> usize {
         ((self.0 >> 16) & 0xF) as usize
     }
 
     /// Shift amount (`SH`, `bits 16..=20`).
-    #[inline]
+    #[inline(always)]
     pub const fn sh(self) -> u32 {
         (self.0 >> 11) & 0x1F
     }
 
     /// Rotate mask begin (`MB`, `bits 21..=25`).
-    #[inline]
+    #[inline(always)]
     pub const fn mb(self) -> u32 {
         (self.0 >> 6) & 0x1F
     }
 
     /// Rotate mask end (`ME`, `bits 26..=30`).
-    #[inline]
+    #[inline(always)]
     pub const fn me(self) -> u32 {
         (self.0 >> 1) & 0x1F
     }
 
     /// Raw split 10-bit SPR/TBR field (`bits 11..=20`) for [`crate::ppc::spr::decode_spr_field`].
-    #[inline]
+    #[inline(always)]
     pub const fn spr_encoded(self) -> u32 {
         (self.0 >> 11) & 0x3FF
     }
 
     /// Unsigned 16-bit immediate (`UIMM`, `bits 16..=31`).
-    #[inline]
+    #[inline(always)]
     pub const fn uimm(self) -> u16 {
         (self.0 & 0xFFFF) as u16
     }
 
     /// Sign-extended 16-bit immediate (`SIMM`/`d`, `bits 16..=31`).
-    #[inline]
+    #[inline(always)]
     pub const fn simm(self) -> i32 {
         (self.0 as i16) as i32
     }
 
     /// Sign-extended 26-bit branch displacement (`LI || 0b00`, `bits 6..=29`).
-    #[inline]
+    #[inline(always)]
     pub const fn li(self) -> i32 {
         (((self.0 & 0x03FF_FFFC) as i32) << 6) >> 6
     }
 
     /// Sign-extended 16-bit conditional branch displacement (`BD || 0b00`, `bits 16..=29`).
-    #[inline]
+    #[inline(always)]
     pub const fn bd(self) -> i32 {
         ((self.0 & 0xFFFC) as i16) as i32
     }
 
     /// Absolute address bit (`AA`, `bit 30`).
-    #[inline]
+    #[inline(always)]
     pub const fn aa(self) -> bool {
         (self.0 & 0x2) != 0
     }
 
     /// Link bit (`LK`, `bit 31`).
-    #[inline]
+    #[inline(always)]
     pub const fn lk(self) -> bool {
         (self.0 & 0x1) != 0
     }
 
     /// Record bit (`Rc`, `bit 31`).
-    #[inline]
+    #[inline(always)]
     pub const fn rc(self) -> bool {
         (self.0 & 0x1) != 0
     }
 
     /// Overflow enable bit (`OE`, `bit 21`).
-    #[inline]
+    #[inline(always)]
     pub const fn oe(self) -> bool {
         (self.0 & (1 << 10)) != 0
     }
 
     /// 10-bit extended opcode for X/XL/XFX-form instructions (`bits 21..=30`).
-    #[inline]
+    #[inline(always)]
     pub const fn xo10(self) -> u32 {
         (self.0 >> 1) & 0x3FF
     }
 
     /// 9-bit extended opcode for XO-form integer arithmetic (`bits 22..=30`).
-    #[inline]
+    #[inline(always)]
     pub const fn xo9(self) -> u32 {
         (self.0 >> 1) & 0x1FF
     }
 
     /// 5-bit extended opcode for A-form floating-point instructions (`bits 26..=30`).
-    #[inline]
+    #[inline(always)]
     pub const fn xo5(self) -> u32 {
         (self.0 >> 1) & 0x1F
     }

@@ -5,11 +5,13 @@ use rustyppc_core::bus::MemoryBus;
 
 use crate::ppc::exception::{Exception, msr, program_srr1};
 use crate::ppc::exec::{
-    ExecOutcome, alignment_dsisr, load_u32, load_u64, set_cr_field, store_u32, store_u64,
+    ExecOutcome, alignment_dsisr, load_u32_tlb, load_u64_tlb, set_cr_field, store_u32_tlb,
+    store_u64_tlb,
 };
 use crate::ppc::insn::Insn;
 use crate::ppc::profile::{IsaFeatures, Ppc32Profile};
 use crate::ppc::state::Ppc32State;
+use crate::ppc::tlb::SoftTlb;
 use crate::softfloat::{self, FpFlags, FpResult, Precision, RoundCfg, RoundMode};
 
 const fn fpscr_bit(msb0: u32) -> u32 {
@@ -70,6 +72,7 @@ pub(crate) fn exec_load_store_d<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     if let Some(exc) = check_fp_available(state, pc) {
         return exc;
@@ -91,20 +94,20 @@ pub(crate) fn exec_load_store_d<B: MemoryBus>(
 
     let res = match opcd {
         // lfs / lfsu
-        48 | 49 => load_u32(state, profile, ea, bus).map(|w| {
+        48 | 49 => load_u32_tlb(state, profile, ea, bus, tlb).map(|w| {
             state.fpr[insn.rd()] = softfloat::f32_to_f64_load(w);
         }),
         // lfd / lfdu
-        50 | 51 => load_u64(state, profile, ea, bus).map(|v| {
+        50 | 51 => load_u64_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.fpr[insn.rd()] = v;
         }),
         // stfs / stfsu
         52 | 53 => {
             let w = softfloat::f64_to_f32_store(state.fpr[insn.rs()]);
-            store_u32(state, profile, ea, w, bus)
+            store_u32_tlb(state, profile, ea, w, bus, tlb)
         }
         // stfd / stfdu
-        54 | 55 => store_u64(state, profile, ea, state.fpr[insn.rs()], bus),
+        54 | 55 => store_u64_tlb(state, profile, ea, state.fpr[insn.rs()], bus, tlb),
         _ => unreachable!(),
     };
 
@@ -126,6 +129,7 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> Option<ExecOutcome> {
     let xo = insn.xo10();
     match xo {
@@ -152,22 +156,22 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
 
     let res = match xo {
         // lfsx / lfsux
-        535 | 567 => load_u32(state, profile, ea, bus).map(|w| {
+        535 | 567 => load_u32_tlb(state, profile, ea, bus, tlb).map(|w| {
             state.fpr[insn.rd()] = softfloat::f32_to_f64_load(w);
         }),
         // lfdx / lfdux
-        599 | 631 => load_u64(state, profile, ea, bus).map(|v| {
+        599 | 631 => load_u64_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.fpr[insn.rd()] = v;
         }),
         // stfsx / stfsux
         663 | 695 => {
             let w = softfloat::f64_to_f32_store(state.fpr[insn.rs()]);
-            store_u32(state, profile, ea, w, bus)
+            store_u32_tlb(state, profile, ea, w, bus, tlb)
         }
         // stfdx / stfdux
-        727 | 759 => store_u64(state, profile, ea, state.fpr[insn.rs()], bus),
+        727 | 759 => store_u64_tlb(state, profile, ea, state.fpr[insn.rs()], bus, tlb),
         // stfiwx (optional graphics group)
-        983 => store_u32(state, profile, ea, state.fpr[insn.rs()] as u32, bus),
+        983 => store_u32_tlb(state, profile, ea, state.fpr[insn.rs()] as u32, bus, tlb),
         _ => unreachable!(),
     };
 

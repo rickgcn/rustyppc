@@ -6,24 +6,27 @@ use rustyppc_core::bus::MemoryBus;
 
 use crate::ppc::exception::{Exception, msr};
 use crate::ppc::exec::{
-    ExecOutcome, XER_SO, alignment_dsisr, bus_fault_to_exc, load_u8, load_u16, load_u32,
-    set_cr_field, store_u8, store_u16, store_u32, translate_err_to_exc,
+    ExecOutcome, XER_SO, alignment_dsisr, bus_fault_to_exc, load_u8_tlb, load_u16_tlb,
+    load_u32_tlb, set_cr_field, store_u8_tlb, store_u16_tlb, store_u32_tlb, translate_err_to_exc,
 };
 use crate::ppc::insn::Insn;
-use crate::ppc::mmu::{self, AccessKind, TranslateError};
+use crate::ppc::mmu::{self, TranslateError};
 use crate::ppc::profile::Ppc32Profile;
 use crate::ppc::state::Ppc32State;
+use crate::ppc::tlb::SoftTlb;
 
 /// `HID0[DCE]` (Data Cache Enable, MSB-0 bit 17; `MPC750UM Table 2-4`).
 const HID0_DCE: u32 = 1 << (31 - 17);
 
 /// Executes D-form scalar integer load/store instructions (Opcodes `32..=45`).
+#[inline]
 pub(crate) fn exec_scalar_d<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let opcd = insn.opcd();
     let update = matches!(opcd, 33 | 35 | 37 | 39 | 41 | 43 | 45);
@@ -31,27 +34,27 @@ pub(crate) fn exec_scalar_d<B: MemoryBus>(
 
     let res = match opcd {
         // lwz / lwzu
-        32 | 33 => load_u32(state, profile, ea, bus).map(|v| {
+        32 | 33 => load_u32_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = v;
         }),
         // lbz / lbzu
-        34 | 35 => load_u8(state, profile, ea, bus).map(|v| {
+        34 | 35 => load_u8_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = u32::from(v);
         }),
         // stw / stwu
-        36 | 37 => store_u32(state, profile, ea, state.gpr[insn.rs()], bus),
+        36 | 37 => store_u32_tlb(state, profile, ea, state.gpr[insn.rs()], bus, tlb),
         // stb / stbu
-        38 | 39 => store_u8(state, profile, ea, state.gpr[insn.rs()] as u8, bus),
+        38 | 39 => store_u8_tlb(state, profile, ea, state.gpr[insn.rs()] as u8, bus, tlb),
         // lhz / lhzu
-        40 | 41 => load_u16(state, profile, ea, bus).map(|v| {
+        40 | 41 => load_u16_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = u32::from(v);
         }),
         // lha / lhau
-        42 | 43 => load_u16(state, profile, ea, bus).map(|v| {
+        42 | 43 => load_u16_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = i32::from(v as i16) as u32;
         }),
         // sth / sthu
-        44 | 45 => store_u16(state, profile, ea, state.gpr[insn.rs()] as u16, bus),
+        44 | 45 => store_u16_tlb(state, profile, ea, state.gpr[insn.rs()] as u16, bus, tlb),
         _ => unreachable!(),
     };
 
@@ -73,6 +76,7 @@ pub(crate) fn exec_lmw<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let ea = d_form_ea(state, insn, false);
     if (state.msr & msr::LE) != 0 || (ea & 3) != 0 {
@@ -84,7 +88,7 @@ pub(crate) fn exec_lmw<B: MemoryBus>(
     let mut vals = [0u32; 32];
     let mut cur_ea = ea;
     for slot in &mut vals[start..32] {
-        match load_u32(state, profile, cur_ea, bus) {
+        match load_u32_tlb(state, profile, cur_ea, bus, tlb) {
             Ok(v) => *slot = v,
             Err(exc) => return ExecOutcome::Exception { exc, resume_pc: pc },
         }
@@ -105,6 +109,7 @@ pub(crate) fn exec_stmw<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let ea = d_form_ea(state, insn, false);
     if (state.msr & msr::LE) != 0 || (ea & 3) != 0 {
@@ -114,7 +119,7 @@ pub(crate) fn exec_stmw<B: MemoryBus>(
     let start = insn.rs();
     let mut cur_ea = ea;
     for reg in start..32 {
-        if let Err(exc) = store_u32(state, profile, cur_ea, state.gpr[reg], bus) {
+        if let Err(exc) = store_u32_tlb(state, profile, cur_ea, state.gpr[reg], bus, tlb) {
             return ExecOutcome::Exception { exc, resume_pc: pc };
         }
         cur_ea = cur_ea.wrapping_add(4);
@@ -124,27 +129,31 @@ pub(crate) fn exec_stmw<B: MemoryBus>(
 
 /// Dispatches indexed integer load/store, byte-reverse, string, atomic, and `dcbz` instructions
 /// under Opcode 31.
+#[inline]
 pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> Option<ExecOutcome> {
     let xo = insn.xo10();
     match xo {
         // lwarx rD, rA, rB
-        20 => Some(exec_lwarx(state, profile, pc, insn, bus)),
+        20 => Some(exec_lwarx(state, profile, pc, insn, bus, tlb)),
         // stwcx. rS, rA, rB (requires Rc = 1)
-        150 if insn.rc() => Some(exec_stwcx(state, profile, pc, insn, bus)),
+        150 if insn.rc() => Some(exec_stwcx(state, profile, pc, insn, bus, tlb)),
         // Scalar indexed loads/stores (normal, update, and byte-reverse)
         23 | 55 | 87 | 119 | 151 | 183 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439 | 534
-        | 662 | 790 | 918 => Some(exec_scalar_x(state, profile, pc, insn, xo, bus)),
+        | 662 | 790 | 918 => Some(exec_scalar_x(state, profile, pc, insn, xo, bus, tlb)),
         // lswx rD, rA, rB
         533 => {
             let ea = x_form_ea(state, insn, false);
             let count = (state.xer & 0x7F) as usize;
-            Some(exec_load_string(state, profile, pc, insn, ea, count, bus))
+            Some(exec_load_string(
+                state, profile, pc, insn, ea, count, bus, tlb,
+            ))
         }
         // lswi rD, rA, NB
         597 => {
@@ -155,13 +164,17 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
             };
             let nb = insn.rb();
             let count = if nb == 0 { 32 } else { nb };
-            Some(exec_load_string(state, profile, pc, insn, ea, count, bus))
+            Some(exec_load_string(
+                state, profile, pc, insn, ea, count, bus, tlb,
+            ))
         }
         // stswx rS, rA, rB
         661 => {
             let ea = x_form_ea(state, insn, false);
             let count = (state.xer & 0x7F) as usize;
-            Some(exec_store_string(state, profile, pc, insn, ea, count, bus))
+            Some(exec_store_string(
+                state, profile, pc, insn, ea, count, bus, tlb,
+            ))
         }
         // stswi rS, rA, NB
         725 => {
@@ -172,14 +185,17 @@ pub(crate) fn try_exec_opcode_31<B: MemoryBus>(
             };
             let nb = insn.rb();
             let count = if nb == 0 { 32 } else { nb };
-            Some(exec_store_string(state, profile, pc, insn, ea, count, bus))
+            Some(exec_store_string(
+                state, profile, pc, insn, ea, count, bus, tlb,
+            ))
         }
         // dcbz rA, rB
-        1014 => Some(exec_dcbz(state, profile, pc, insn, bus)),
+        1014 => Some(exec_dcbz(state, profile, pc, insn, bus, tlb)),
         _ => None,
     }
 }
 
+#[inline]
 fn exec_scalar_x<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
@@ -187,50 +203,59 @@ fn exec_scalar_x<B: MemoryBus>(
     insn: Insn,
     xo: u32,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let update = matches!(xo, 55 | 119 | 183 | 247 | 311 | 375 | 439);
     let ea = x_form_ea(state, insn, update);
 
     let res = match xo {
         // lwzx / lwzux
-        23 | 55 => load_u32(state, profile, ea, bus).map(|v| {
+        23 | 55 => load_u32_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = v;
         }),
         // lbzx / lbzux
-        87 | 119 => load_u8(state, profile, ea, bus).map(|v| {
+        87 | 119 => load_u8_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = u32::from(v);
         }),
         // stwx / stwux
-        151 | 183 => store_u32(state, profile, ea, state.gpr[insn.rs()], bus),
+        151 | 183 => store_u32_tlb(state, profile, ea, state.gpr[insn.rs()], bus, tlb),
         // stbx / stbux
-        215 | 247 => store_u8(state, profile, ea, state.gpr[insn.rs()] as u8, bus),
+        215 | 247 => store_u8_tlb(state, profile, ea, state.gpr[insn.rs()] as u8, bus, tlb),
         // lhzx / lhzux
-        279 | 311 => load_u16(state, profile, ea, bus).map(|v| {
+        279 | 311 => load_u16_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = u32::from(v);
         }),
         // lhax / lhaux
-        343 | 375 => load_u16(state, profile, ea, bus).map(|v| {
+        343 | 375 => load_u16_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = i32::from(v as i16) as u32;
         }),
         // sthx / sthux
-        407 | 439 => store_u16(state, profile, ea, state.gpr[insn.rs()] as u16, bus),
+        407 | 439 => store_u16_tlb(state, profile, ea, state.gpr[insn.rs()] as u16, bus, tlb),
         // lwbrx
-        534 => load_u32(state, profile, ea, bus).map(|v| {
+        534 => load_u32_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = v.swap_bytes();
         }),
         // stwbrx
-        662 => store_u32(state, profile, ea, state.gpr[insn.rs()].swap_bytes(), bus),
+        662 => store_u32_tlb(
+            state,
+            profile,
+            ea,
+            state.gpr[insn.rs()].swap_bytes(),
+            bus,
+            tlb,
+        ),
         // lhbrx
-        790 => load_u16(state, profile, ea, bus).map(|v| {
+        790 => load_u16_tlb(state, profile, ea, bus, tlb).map(|v| {
             state.gpr[insn.rd()] = u32::from(v.swap_bytes());
         }),
         // sthbrx
-        918 => store_u16(
+        918 => store_u16_tlb(
             state,
             profile,
             ea,
             (state.gpr[insn.rs()] as u16).swap_bytes(),
             bus,
+            tlb,
         ),
         _ => unreachable!(),
     };
@@ -252,13 +277,14 @@ fn exec_lwarx<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let ea = x_form_ea(state, insn, false);
     if (ea & 3) != 0 {
         return alignment_exc(ea, insn, pc);
     }
-    let tr = match mmu::translate(state, profile, ea, AccessKind::Load, bus) {
-        Ok(tr) => tr,
+    let pa = match tlb.translate_load(state, profile, ea, bus) {
+        Ok(pa) => pa,
         Err(err) => {
             return ExecOutcome::Exception {
                 exc: translate_err_to_exc(err),
@@ -266,7 +292,7 @@ fn exec_lwarx<B: MemoryBus>(
             };
         }
     };
-    let val = match bus.read_u32(tr.phys) {
+    let val = match bus.read_u32(pa) {
         Ok(v) => v,
         Err(fault) => {
             return ExecOutcome::Exception {
@@ -275,7 +301,7 @@ fn exec_lwarx<B: MemoryBus>(
             };
         }
     };
-    state.reservation = Some(tr.phys.as_u32());
+    state.reservation = Some(pa.as_u32());
     state.gpr[insn.rd()] = val;
     next_one()
 }
@@ -286,12 +312,13 @@ fn exec_stwcx<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let ea = x_form_ea(state, insn, false);
     if (ea & 3) != 0 {
         return alignment_exc(ea, insn, pc);
     }
-    let tr = match mmu::translate(state, profile, ea, AccessKind::Store, bus) {
+    let tr = match tlb.translate_store(state, profile, ea, bus) {
         Ok(tr) => tr,
         Err(err) => {
             return ExecOutcome::Exception {
@@ -323,6 +350,7 @@ fn exec_stwcx<B: MemoryBus>(
     next_one()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_load_string<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
@@ -331,6 +359,7 @@ fn exec_load_string<B: MemoryBus>(
     ea: u32,
     count: usize,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     if (state.msr & msr::LE) != 0 {
         return alignment_exc(ea, insn, pc);
@@ -341,7 +370,7 @@ fn exec_load_string<B: MemoryBus>(
 
     let mut bytes = [0u8; 128];
     for (i, slot) in bytes[..count].iter_mut().enumerate() {
-        match load_u8(state, profile, ea.wrapping_add(i as u32), bus) {
+        match load_u8_tlb(state, profile, ea.wrapping_add(i as u32), bus, tlb) {
             Ok(b) => *slot = b,
             Err(exc) => return ExecOutcome::Exception { exc, resume_pc: pc },
         }
@@ -363,6 +392,7 @@ fn exec_load_string<B: MemoryBus>(
     next_one()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_store_string<B: MemoryBus>(
     state: &mut Ppc32State,
     profile: &Ppc32Profile,
@@ -371,6 +401,7 @@ fn exec_store_string<B: MemoryBus>(
     ea: u32,
     count: usize,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     if (state.msr & msr::LE) != 0 {
         return alignment_exc(ea, insn, pc);
@@ -383,7 +414,7 @@ fn exec_store_string<B: MemoryBus>(
     let mut shift = 24u32;
     for i in 0..count {
         let byte = (state.gpr[reg] >> shift) as u8;
-        if let Err(exc) = store_u8(state, profile, ea.wrapping_add(i as u32), byte, bus) {
+        if let Err(exc) = store_u8_tlb(state, profile, ea.wrapping_add(i as u32), byte, bus, tlb) {
             return ExecOutcome::Exception { exc, resume_pc: pc };
         }
         if shift == 0 {
@@ -407,6 +438,7 @@ fn exec_dcbz<B: MemoryBus>(
     pc: u32,
     insn: Insn,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let ea = x_form_ea(state, insn, false);
     if (state.hid0 & HID0_DCE) == 0 {
@@ -415,7 +447,7 @@ fn exec_dcbz<B: MemoryBus>(
 
     let line_size = u32::from(profile.cache_line_size);
     let line_ea = ea & !(line_size - 1);
-    let tr = match mmu::translate(state, profile, line_ea, AccessKind::Store, bus) {
+    let tr = match tlb.translate_store(state, profile, line_ea, bus) {
         Ok(tr) => tr,
         Err(TranslateError::Exception(Exception::Dsi { dsisr, .. }))
             if (dsisr & mmu::dsisr::DIRECT_STORE) != 0 =>
@@ -448,7 +480,7 @@ fn exec_dcbz<B: MemoryBus>(
     next_one()
 }
 
-#[inline]
+#[inline(always)]
 fn d_form_ea(state: &Ppc32State, insn: Insn, update: bool) -> u32 {
     let base = if !update && insn.ra() == 0 {
         0
@@ -458,7 +490,7 @@ fn d_form_ea(state: &Ppc32State, insn: Insn, update: bool) -> u32 {
     base.wrapping_add(insn.simm() as u32)
 }
 
-#[inline]
+#[inline(always)]
 fn x_form_ea(state: &Ppc32State, insn: Insn, update: bool) -> u32 {
     let base = if !update && insn.ra() == 0 {
         0

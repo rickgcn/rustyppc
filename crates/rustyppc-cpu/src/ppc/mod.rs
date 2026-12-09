@@ -8,6 +8,7 @@ pub mod mpc750;
 pub mod profile;
 pub mod spr;
 pub mod state;
+pub mod tlb;
 
 use std::fmt;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use crate::cpu::StepStatus;
 use crate::ppc::exception::{DeliverOutcome, Exception, mcheck_srr1, msr};
 use crate::ppc::exec::ExecOutcome;
 use crate::ppc::insn::Insn;
-use crate::ppc::mmu::AccessKind;
+use crate::ppc::tlb::SoftTlb;
 
 const HID0_EMCP: u32 = 1 << 31;
 const HID0_POWER_MODES: u32 = (1 << (31 - 8)) | (1 << (31 - 9)) | (1 << (31 - 10));
@@ -37,6 +38,7 @@ pub struct Ppc32Cpu {
     profile: &'static crate::ppc::profile::Ppc32Profile,
     hid1_pll: u32,
     state: crate::ppc::state::Ppc32State,
+    tlb: SoftTlb,
     mcp_pending: bool,
     smi_pending: bool,
     checkstop: bool,
@@ -73,6 +75,7 @@ impl Ppc32Cpu {
             profile,
             hid1_pll,
             state,
+            tlb: SoftTlb::new(),
             mcp_pending: false,
             smi_pending: false,
             checkstop: false,
@@ -101,7 +104,10 @@ impl Ppc32Cpu {
         &self.state
     }
 
+    /// Returns mutable access to architectural state and invalidates the software TLB so direct
+    /// mutations to `BAT`, `SR`, or `SDR1` take effect immediately.
     pub fn state_mut(&mut self) -> &mut crate::ppc::state::Ppc32State {
+        self.tlb.invalidate_all();
         &mut self.state
     }
 
@@ -125,6 +131,7 @@ impl Ppc32Cpu {
 
     /// Advances `TB` by `ticks` and decrements `DEC`, latching a pending Decrementer exception
     /// whenever `DEC` transitions across `0 -> 0xFFFF_FFFF` (`MPCFPE32B §2.3.13.1`, `§6.4.9`).
+    #[inline]
     pub fn tick_timebase(&mut self, ticks: u64) {
         if ticks == 0 {
             return;
@@ -150,6 +157,7 @@ impl Ppc32Cpu {
 
     pub fn hard_reset(&mut self) {
         self.state.hard_reset(self.profile, self.hid1_pll);
+        self.tlb.invalidate_all();
         self.mcp_pending = false;
         self.smi_pending = false;
         self.checkstop = false;
@@ -165,7 +173,12 @@ impl Ppc32Cpu {
     }
 
     /// Executes a single architectural step following `MPC750UM Table 4-3` exception priorities.
-    pub fn step<B: MemoryBus>(&mut self, bus: &mut B, irq: &dyn InterruptController) -> StepStatus {
+    #[inline]
+    pub fn step<B: MemoryBus, I: InterruptController + ?Sized>(
+        &mut self,
+        bus: &mut B,
+        irq: &I,
+    ) -> StepStatus {
         if self.checkstop {
             return StepStatus::Checkstop;
         }
@@ -211,15 +224,13 @@ impl Ppc32Cpu {
         }
 
         // 4. Instruction fetch (MMU translation + physical bus read).
-        let fetch_pa =
-            match crate::ppc::mmu::translate(&self.state, self.profile, pc, AccessKind::Fetch, bus)
-            {
-                Ok(tr) => tr.phys,
-                Err(err) => {
-                    let exc = crate::ppc::exec::translate_err_to_exc(err);
-                    return self.deliver_and_retire(exc, pc);
-                }
-            };
+        let fetch_pa = match self.tlb.translate_fetch(&self.state, self.profile, pc, bus) {
+            Ok(pa) => pa,
+            Err(err) => {
+                let exc = crate::ppc::exec::translate_err_to_exc(err);
+                return self.deliver_and_retire(exc, pc);
+            }
+        };
         let word = match bus.read_u32(fetch_pa) {
             Ok(w) => w,
             Err(fault) => {
@@ -230,7 +241,14 @@ impl Ppc32Cpu {
 
         // 5. Decode and execute.
         let pre_msr = self.state.msr;
-        let outcome = crate::ppc::exec::execute(&mut self.state, self.profile, pc, Insn(word), bus);
+        let outcome = crate::ppc::exec::execute_with_tlb(
+            &mut self.state,
+            self.profile,
+            pc,
+            Insn(word),
+            bus,
+            &mut self.tlb,
+        );
         let post_msr = self.state.msr;
         if ((pre_msr ^ post_msr) & (msr::IR | msr::DR)) != 0
             && self
@@ -346,6 +364,7 @@ impl Snapshotable for Ppc32Cpu {
 
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
         self.state.load_state(version, reader)?;
+        self.tlb.invalidate_all();
         self.mcp_pending = reader.read_bool()?;
         self.smi_pending = reader.read_bool()?;
         self.checkstop = reader.read_bool()?;
