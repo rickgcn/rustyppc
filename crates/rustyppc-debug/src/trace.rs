@@ -5,13 +5,17 @@
 //! during firmware and OS bring-up without per-event heap churn.
 
 use std::collections::VecDeque;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::ops::{BitAnd, BitOr, BitOrAssign};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::endian::AccessSize;
 use rustyppc_core::irq::{CpuId, IrqId};
 use rustyppc_core::time::VirtTime;
+
+type NotifyCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Subsystem bitmask used to filter and tag [`TraceEvent`] records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -176,6 +180,24 @@ impl TraceFilter {
     /// Returns `true` if an event tagged with `subsystem` and `level` passes this filter.
     pub const fn allows(self, subsystem: TraceSubsystem, level: TraceLevel) -> bool {
         (level as u8) <= (self.max_level as u8) && self.subsystems.intersects(subsystem)
+    }
+
+    /// Packs `(enabled, max_level, subsystems)` into a single `u64` for lock-free hot-path checks.
+    pub const fn pack(self, enabled: bool) -> u64 {
+        let en = if enabled { 1u64 << 40 } else { 0 };
+        let lvl = (self.max_level as u64) << 32;
+        en | lvl | (self.subsystems.bits() as u64)
+    }
+
+    /// Evaluates a packed [`Self::pack`] word without unpacking structs or acquiring locks.
+    #[inline]
+    pub const fn packed_allows(packed: u64, subsystem: TraceSubsystem, level: TraceLevel) -> bool {
+        if (packed & (1u64 << 40)) == 0 {
+            return false;
+        }
+        let max_level = ((packed >> 32) & 0xFF) as u8;
+        let mask = (packed & 0xFFFF_FFFF) as u32;
+        (level as u8) <= max_level && (mask & subsystem.bits()) != 0
     }
 }
 
@@ -426,6 +448,225 @@ impl TraceRing {
         let _ = self.dump_to(&mut out);
         out
     }
+
+    /// Formats only events with `seq >= from_seq`; returns `None` if `from_seq` was already evicted.
+    pub fn format_from_seq(&self, from_seq: u64) -> Option<String> {
+        if from_seq > self.next_seq {
+            return None;
+        }
+        if let Some(first) = self.entries.front()
+            && from_seq < first.seq
+        {
+            return None;
+        }
+        let mut out = String::new();
+        for ev in &self.entries {
+            if ev.seq >= from_seq {
+                let _ = writeln!(out, "{ev}");
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Object-safe hardware trace sink shared across CPUs, devices, boards, and the VMM.
+pub trait TraceSink: Send + Sync {
+    /// Fast pre-check so callers skip formatting or building payloads when filtered out.
+    fn is_enabled(&self, subsystem: TraceSubsystem, level: TraceLevel) -> bool;
+
+    /// Records a structured [`TraceKind`] event at virtual timestamp `time`.
+    fn record(
+        &self,
+        time: VirtTime,
+        cpu: Option<CpuId>,
+        subsystem: TraceSubsystem,
+        level: TraceLevel,
+        kind: TraceKind,
+    );
+
+    /// Convenience helper for formatted text diagnostics, gated by [`Self::is_enabled`].
+    fn record_text(
+        &self,
+        time: VirtTime,
+        cpu: Option<CpuId>,
+        subsystem: TraceSubsystem,
+        level: TraceLevel,
+        message: String,
+    ) {
+        if self.is_enabled(subsystem, level) {
+            self.record(time, cpu, subsystem, level, TraceKind::Text(message));
+        }
+    }
+}
+
+/// No-op [`TraceSink`] used when tracing is not attached.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullTrace;
+
+impl TraceSink for NullTrace {
+    #[inline]
+    fn is_enabled(&self, _subsystem: TraceSubsystem, _level: TraceLevel) -> bool {
+        false
+    }
+
+    #[inline]
+    fn record(
+        &self,
+        _time: VirtTime,
+        _cpu: Option<CpuId>,
+        _subsystem: TraceSubsystem,
+        _level: TraceLevel,
+        _kind: TraceKind,
+    ) {
+    }
+}
+
+/// Incremental update returned by [`TraceChannel::read_since`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceDelta {
+    /// No new events since `(generation, seq)`.
+    Unchanged,
+    /// Append-only text lines covering newly arrived events up to `next_seq`.
+    Append { text: String, next_seq: u64 },
+    /// Full replacement (after `clear()`, initial sync, or ring wrap-around).
+    Reset {
+        text: String,
+        generation: u64,
+        next_seq: u64,
+    },
+}
+
+struct TraceShared {
+    packed_filter: AtomicU64,
+    seq: AtomicU64,
+    generation: AtomicU64,
+    ring: Mutex<TraceRing>,
+    notify: Mutex<Option<NotifyCallback>>,
+}
+
+/// Thread-safe, per-VM streaming trace channel implementing [`TraceSink`].
+#[derive(Clone)]
+pub struct TraceChannel {
+    shared: Arc<TraceShared>,
+}
+
+impl TraceChannel {
+    pub fn new(capacity: usize, filter: TraceFilter) -> Self {
+        let packed = filter.pack(capacity > 0);
+        Self {
+            shared: Arc::new(TraceShared {
+                packed_filter: AtomicU64::new(packed),
+                seq: AtomicU64::new(0),
+                generation: AtomicU64::new(1),
+                ring: Mutex::new(TraceRing::new(capacity, filter)),
+                notify: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn filter(&self) -> TraceFilter {
+        self.shared.ring.lock().unwrap().filter()
+    }
+
+    pub fn set_filter(&self, filter: TraceFilter) {
+        let mut ring = self.shared.ring.lock().unwrap();
+        let enabled = ring.capacity() > 0;
+        ring.set_filter(filter);
+        self.shared
+            .packed_filter
+            .store(filter.pack(enabled), Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        {
+            let mut ring = self.shared.ring.lock().unwrap();
+            ring.clear();
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.seq.store(0, Ordering::Release);
+        }
+        self.fire_notify();
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.shared.seq.load(Ordering::Acquire)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    pub fn set_notify(&self, cb: Option<NotifyCallback>) {
+        *self.shared.notify.lock().unwrap() = cb;
+    }
+
+    pub fn dump_string(&self) -> String {
+        self.shared.ring.lock().unwrap().dump_string()
+    }
+
+    /// Reads incremental formatted trace lines since `(last_gen, last_seq)`.
+    pub fn read_since(&self, last_gen: u64, last_seq: u64) -> TraceDelta {
+        let cur_gen = self.shared.generation.load(Ordering::Acquire);
+        let cur_seq = self.shared.seq.load(Ordering::Acquire);
+        if cur_gen == last_gen && cur_seq == last_seq {
+            return TraceDelta::Unchanged;
+        }
+        let ring = self.shared.ring.lock().unwrap();
+        let actual_gen = self.shared.generation.load(Ordering::Acquire);
+        let actual_seq = ring.total_recorded();
+        if actual_gen == last_gen
+            && let Some(delta) = ring.format_from_seq(last_seq)
+        {
+            return TraceDelta::Append {
+                text: delta,
+                next_seq: actual_seq,
+            };
+        }
+        TraceDelta::Reset {
+            text: ring.dump_string(),
+            generation: actual_gen,
+            next_seq: actual_seq,
+        }
+    }
+
+    fn fire_notify(&self) {
+        if let Some(cb) = self.shared.notify.lock().unwrap().as_ref() {
+            cb();
+        }
+    }
+}
+
+impl TraceSink for TraceChannel {
+    #[inline]
+    fn is_enabled(&self, subsystem: TraceSubsystem, level: TraceLevel) -> bool {
+        let packed = self.shared.packed_filter.load(Ordering::Relaxed);
+        TraceFilter::packed_allows(packed, subsystem, level)
+    }
+
+    fn record(
+        &self,
+        time: VirtTime,
+        cpu: Option<CpuId>,
+        subsystem: TraceSubsystem,
+        level: TraceLevel,
+        kind: TraceKind,
+    ) {
+        if !self.is_enabled(subsystem, level) {
+            return;
+        }
+        let stored = {
+            let mut ring = self.shared.ring.lock().unwrap();
+            let ok = ring.record(time, cpu, subsystem, level, kind);
+            if ok {
+                self.shared
+                    .seq
+                    .store(ring.total_recorded(), Ordering::Release);
+            }
+            ok
+        };
+        if stored {
+            self.fire_notify();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -540,5 +781,69 @@ mod tests {
         ));
         assert!(ring.is_empty());
         assert_eq!(ring.dropped(), 0);
+    }
+
+    #[test]
+    fn trace_channel_streams_deltas_and_notifies() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ch = TraceChannel::new(4, TraceFilter::all(TraceLevel::Info));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        ch.set_notify(Some(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::AcqRel);
+        })));
+
+        ch.record_text(
+            VirtTime::from_nanos(10),
+            None,
+            TraceSubsystem::PCI,
+            TraceLevel::Info,
+            "BAR0 mapped".to_owned(),
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        let (gen1, seq1) = match ch.read_since(0, 0) {
+            TraceDelta::Reset {
+                text,
+                generation,
+                next_seq,
+            } => {
+                assert!(text.contains("BAR0 mapped"));
+                (generation, next_seq)
+            }
+            other => panic!("expected Reset, got {other:?}"),
+        };
+        assert_eq!(ch.read_since(gen1, seq1), TraceDelta::Unchanged);
+
+        ch.record_text(
+            VirtTime::from_nanos(20),
+            None,
+            TraceSubsystem::VIDEO,
+            TraceLevel::Info,
+            "mode 640x480".to_owned(),
+        );
+        match ch.read_since(gen1, seq1) {
+            TraceDelta::Append { text, next_seq } => {
+                assert!(text.contains("mode 640x480"));
+                assert!(!text.contains("BAR0 mapped"));
+                assert_eq!(next_seq, seq1 + 1);
+            }
+            other => panic!("expected Append, got {other:?}"),
+        }
+
+        ch.clear();
+        match ch.read_since(gen1, seq1 + 1) {
+            TraceDelta::Reset {
+                text,
+                generation,
+                next_seq,
+            } => {
+                assert!(text.is_empty());
+                assert_ne!(generation, gen1);
+                assert_eq!(next_seq, 0);
+            }
+            other => panic!("expected Reset after clear, got {other:?}"),
+        }
     }
 }
