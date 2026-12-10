@@ -24,9 +24,8 @@
 //! - **Legacy VGA I/O & planar modes**: Non-extended VGA CRTC/Sequencer/Attribute registers and
 //!   planar memory modes are not implemented; Apple Open Firmware and Mac OS operate in linear
 //!   extended accelerator mode (`CRTC_EXT_DISP_EN = 1`).
-//! - **DDC1/DDC2B+ I2C EDID & multimedia overlay**: `I2C_CNTL_0/1` and video scaler/capture
-//!   Block 1 registers retain written values without emulating hardware overlay blending or an
-//!   attached EDID EEPROM.
+//! - **Multimedia video overlay & capture**: Video scaler/capture Block 1 registers retain written
+//!   values without emulating hardware YUV overlay blending or live video capture.
 
 use std::sync::Arc;
 
@@ -40,6 +39,7 @@ use rustyppc_core::time::VirtTime;
 use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::pci::{BarKind, BarSpec, PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
+use crate::video::monitor::{DdcMonitor, MonitorPreset};
 use crate::video::{DisplaySink, FrameBuffer, NullDisplay};
 
 /// Standard PCI slot for the onboard ATI 3D RAGE PRO on Gossamer (`00:12.0`).
@@ -82,11 +82,13 @@ mod reg0 {
     pub const CRTC_OFF_PITCH: usize = 0x05;
     pub const CRTC_INT_CNTL: usize = 0x06;
     pub const CRTC_GEN_CNTL: usize = 0x07;
+    pub const OVR_CLR: usize = 0x10;
     pub const CUR_CLR0: usize = 0x18;
     pub const CUR_CLR1: usize = 0x19;
     pub const CUR_OFFSET: usize = 0x1A;
     pub const CUR_HORZ_VERT_POSN: usize = 0x1B;
     pub const CUR_HORZ_VERT_OFF: usize = 0x1C;
+    pub const GP_IO: usize = 0x1E;
     pub const CLOCK_CNTL: usize = 0x24;
     pub const CONFIG_STAT1: usize = 0x25;
     pub const MEM_CNTL: usize = 0x2C;
@@ -192,15 +194,33 @@ const CRTC_VLINE_INT_EN: u32 = 1 << 3;
 const CRTC_VLINE_INT: u32 = 1 << 4;
 
 // `CRTC_GEN_CNTL` bits (`RRG-G03300 p.111`).
+const CRTC_DBL_SCAN_EN: u32 = 1 << 0;
+const CRTC_HSYNC_DIS: u32 = 1 << 2;
+const CRTC_VSYNC_DIS: u32 = 1 << 3;
 const CRTC_DISPLAY_DIS: u32 = 1 << 6;
+const CRTC_LOCK_REGS: u32 = 1 << 22;
 #[cfg(test)]
 const CRTC_EXT_DISP_EN: u32 = 1 << 24;
 const CRTC_ENABLE: u32 = 1 << 25;
 
 // `DAC_CNTL` bits (`RRG-G03300 p.148`).
+const DAC_CMP_DISABLE: u32 = 1 << 3;
+const DAC_CMP_OUTPUT: u32 = 1 << 7;
 const DAC_8BIT_EN: u32 = 1 << 8;
 const DAC_DIRECT: u32 = 1 << 10;
+const DAC_PDWN: u32 = 1 << 13;
+const DAC_TYPE_MASK: u32 = 0x07 << 16;
 const DAC_TYPE_24BIT_GAMMA: u32 = 1 << 16;
+
+// `GP_IO` (`0_1Eh`) Apple Gossamer DB-15 monitor sense & DDC pin mapping (verified against
+// `ATY,mach64_3DUPro` FCode): GPIO[8] = SENSE0, GPIO[12] = SENSE1/SCL, GPIO[13] = SENSE2/SDA.
+const GPIO_VALID_MASK: u32 = 0x3FFF_3FFF;
+const GPIO_SENSE0_BIT: u32 = 1 << 8;
+const GPIO_SENSE1_BIT: u32 = 1 << 12;
+const GPIO_SENSE2_BIT: u32 = 1 << 13;
+const GPIO_SENSE0_DIR: u32 = 1 << 24;
+const GPIO_SENSE1_DIR: u32 = 1 << 28;
+const GPIO_SENSE2_DIR: u32 = 1 << 29;
 
 // `GEN_TEST_CNTL` bits (`RRG-G03300 p.85`).
 const GEN_CUR_ENABLE: u32 = 1 << 7;
@@ -240,6 +260,7 @@ impl RageProVramSize {
 /// Initialization parameters for constructing an [`AtiRagePro`] PCI device.
 pub struct AtiRageProConfig {
     pub vram_size: RageProVramSize,
+    pub monitor: MonitorPreset,
     pub irq_sink: Option<Arc<dyn IrqSink>>,
     pub irq_id: IrqId,
     pub display: Arc<dyn DisplaySink>,
@@ -252,6 +273,7 @@ impl Default for AtiRageProConfig {
     fn default() -> Self {
         Self {
             vram_size: RageProVramSize::Mib6,
+            monitor: MonitorPreset::DdcMultisync,
             irq_sink: None,
             irq_id: IrqId(22),
             display: Arc::new(NullDisplay),
@@ -291,11 +313,13 @@ pub struct AtiRagePro {
     irq_id: IrqId,
     irq_asserted: bool,
     display: Arc<dyn DisplaySink>,
+    monitor: DdcMonitor,
     frame: FrameBuffer,
     dirty: bool,
     now: VirtTime,
     frame_start: VirtTime,
     next_vblank: Option<VirtTime>,
+    next_vline: Option<VirtTime>,
     host_blit: Option<HostBlitState>,
     trace: Arc<dyn TraceSink>,
     last_traced_mode: Option<(u32, u32, u32)>,
@@ -355,11 +379,13 @@ impl AtiRagePro {
             irq_id: cfg.irq_id,
             irq_asserted: false,
             display: cfg.display,
+            monitor: DdcMonitor::new(cfg.monitor),
             frame: FrameBuffer::new(0, 0),
             dirty: false,
             now: VirtTime::ZERO,
             frame_start: VirtTime::ZERO,
             next_vblank: None,
+            next_vline: None,
             host_blit: None,
             trace: cfg.trace,
             last_traced_mode: None,
@@ -477,13 +503,36 @@ impl AtiRagePro {
         self.dirty = false;
         self.frame_start = self.now;
         self.next_vblank = None;
+        self.next_vline = None;
+        self.monitor.reset();
         self.update_irq_line();
     }
 
     fn vblank_timer_needed(&self) -> bool {
         let crtc_en = (self.regs0[reg0::CRTC_GEN_CNTL] & CRTC_ENABLE) != 0;
         let vbl_irq_en = (self.regs0[reg0::CRTC_INT_CNTL] & CRTC_VBLANK_INT_EN) != 0;
-        crtc_en || vbl_irq_en
+        let vline_irq_en = (self.regs0[reg0::CRTC_INT_CNTL] & CRTC_VLINE_INT_EN) != 0;
+        crtc_en || vbl_irq_en || vline_irq_en
+    }
+
+    fn compute_vline_deadline(&self) -> Option<VirtTime> {
+        if (self.regs0[reg0::CRTC_INT_CNTL] & CRTC_VLINE_INT_EN) == 0 || !self.vblank_timer_needed()
+        {
+            return None;
+        }
+        let v_total = (self.regs0[reg0::CRTC_V_TOTAL_DISP] & 0x07FF) + 1;
+        let target = self.regs0[reg0::CRTC_VLINE_CRNT_VLINE] & 0x07FF;
+        if v_total <= 1 || target >= v_total {
+            return None;
+        }
+        let period = self.frame_period_ns().max(1);
+        let offset_ns = ((u128::from(period) * u128::from(target)) / u128::from(v_total)) as u64;
+        let candidate = self.frame_start.saturating_add(offset_ns);
+        if candidate > self.now {
+            Some(candidate)
+        } else {
+            None
+        }
     }
 
     fn sync_vblank_schedule(&mut self) {
@@ -492,9 +541,35 @@ impl AtiRagePro {
                 self.frame_start = self.now;
                 self.next_vblank = Some(self.now.saturating_add(self.frame_period_ns()));
             }
+            self.next_vline = self.compute_vline_deadline();
         } else {
             self.next_vblank = None;
+            self.next_vline = None;
         }
+    }
+
+    fn gp_io_sense_masks(&self) -> (u8, u8) {
+        let gp = self.regs0[reg0::GP_IO];
+        let dir = u8::from((gp & GPIO_SENSE0_DIR) != 0)
+            | (u8::from((gp & GPIO_SENSE1_DIR) != 0) << 1)
+            | (u8::from((gp & GPIO_SENSE2_DIR) != 0) << 2);
+        let data = u8::from((gp & GPIO_SENSE0_BIT) != 0)
+            | (u8::from((gp & GPIO_SENSE1_BIT) != 0) << 1)
+            | (u8::from((gp & GPIO_SENSE2_BIT) != 0) << 2);
+        (dir, data)
+    }
+
+    fn dac_cmp_output_active(&self) -> bool {
+        let dac_cntl = self.regs0[reg0::DAC_CNTL];
+        if (dac_cntl & (DAC_CMP_DISABLE | DAC_PDWN)) != 0 {
+            return false;
+        }
+        if !self.monitor.dac_load_connected() {
+            return false;
+        }
+        let ovr_active = (self.regs0[reg0::OVR_CLR] & 0xFFFF_FF00) != 0;
+        let crtc_active = (self.regs0[reg0::CRTC_GEN_CNTL] & CRTC_ENABLE) != 0;
+        ovr_active || crtc_active
     }
 
     fn update_irq_line(&mut self) {
@@ -575,6 +650,31 @@ impl AtiRagePro {
                 let base = self.regs0[idx] & !CRTC_VBLANK;
                 if in_vblank { base | CRTC_VBLANK } else { base }
             }
+            reg0::GP_IO => {
+                let (dir_mask, data_mask) = self.gp_io_sense_masks();
+                let pins = self.monitor.read_sense_pins(dir_mask, data_mask);
+                let mut val =
+                    self.regs0[idx] & !(GPIO_SENSE0_BIT | GPIO_SENSE1_BIT | GPIO_SENSE2_BIT);
+                if (pins & 0x01) != 0 {
+                    val |= GPIO_SENSE0_BIT;
+                }
+                if (pins & 0x02) != 0 {
+                    val |= GPIO_SENSE1_BIT;
+                }
+                if (pins & 0x04) != 0 {
+                    val |= GPIO_SENSE2_BIT;
+                }
+                val
+            }
+            reg0::DAC_CNTL => {
+                let base =
+                    (self.regs0[idx] & !(DAC_CMP_OUTPUT | DAC_TYPE_MASK)) | DAC_TYPE_24BIT_GAMMA;
+                if self.dac_cmp_output_active() {
+                    base | DAC_CMP_OUTPUT
+                } else {
+                    base
+                }
+            }
             reg0::CLOCK_CNTL => {
                 let pll_addr = ((self.regs0[idx] >> 10) & 0x3F) as usize;
                 let pll_val = u32::from(self.pll_regs[pll_addr]);
@@ -648,20 +748,47 @@ impl AtiRagePro {
                 self.trace_mode_change();
             }
             reg0::CRTC_H_TOTAL_DISP | reg0::CRTC_V_TOTAL_DISP => {
-                self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
-                self.dirty = true;
-                self.trace_mode_change();
+                if (self.regs0[reg0::CRTC_GEN_CNTL] & CRTC_LOCK_REGS) == 0 {
+                    self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                    self.dirty = true;
+                    self.sync_vblank_schedule();
+                    self.trace_mode_change();
+                }
             }
-            reg0::CRTC_H_SYNC_STRT_WID
-            | reg0::CRTC_V_SYNC_STRT_WID
-            | reg0::CRTC_OFF_PITCH
+            reg0::CRTC_H_SYNC_STRT_WID | reg0::CRTC_V_SYNC_STRT_WID | reg0::CRTC_OFF_PITCH => {
+                if (self.regs0[reg0::CRTC_GEN_CNTL] & CRTC_LOCK_REGS) == 0 {
+                    self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                    self.dirty = true;
+                }
+            }
+            reg0::CRTC_VLINE_CRNT_VLINE => {
+                // Only lower 11 bits (`CRTC_VLINE`) are writable; upper bits are read-only counter.
+                let rw_mask = byte_mask & 0x0000_07FF;
+                self.regs0[idx] = (self.regs0[idx] & !rw_mask) | (val & rw_mask);
+                self.sync_vblank_schedule();
+            }
+            reg0::GP_IO => {
+                let rw_mask = byte_mask & GPIO_VALID_MASK;
+                self.regs0[idx] = (self.regs0[idx] & !rw_mask) | (val & rw_mask);
+                let (dir_mask, data_mask) = self.gp_io_sense_masks();
+                let host_scl_high = !((dir_mask & 0x02) != 0 && (data_mask & 0x02) == 0);
+                let host_sda_high = !((dir_mask & 0x04) != 0 && (data_mask & 0x04) == 0);
+                self.monitor.update_i2c_lines(host_scl_high, host_sda_high);
+            }
+            reg0::DAC_CNTL => {
+                // Protect read-only `DAC_CMP_OUTPUT` and `DAC_TYPE`.
+                let rw_mask = byte_mask & !(DAC_CMP_OUTPUT | DAC_TYPE_MASK);
+                self.regs0[idx] = ((self.regs0[idx] & !rw_mask) | (val & rw_mask) & !DAC_TYPE_MASK)
+                    | DAC_TYPE_24BIT_GAMMA;
+                self.dirty = true;
+            }
+            reg0::OVR_CLR
             | reg0::CUR_CLR0
             | reg0::CUR_CLR1
             | reg0::CUR_OFFSET
             | reg0::CUR_HORZ_VERT_POSN
             | reg0::CUR_HORZ_VERT_OFF
-            | reg0::GEN_TEST_CNTL
-            | reg0::DAC_CNTL => {
+            | reg0::GEN_TEST_CNTL => {
                 self.regs0[idx] = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
                 self.dirty = true;
             }
@@ -1391,9 +1518,18 @@ impl AtiRagePro {
             return;
         }
 
+        // 24-bpp packed byte rotation (`DST_24_ROT_EN`, `RRG-G03300 p.5-1`).
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let rot24_shift = if dst_bpp == 1 && (dst_cntl & 0x80) != 0 {
+            let init_rot = (dst_cntl >> 4) & 0x07;
+            ((init_rot + dx.rem_euclid(3) as u32) % 3) * 8
+        } else {
+            0
+        };
+
         let src_pixel = match src_sel {
-            0 => self.regs0[reg0::DP_BKGD_CLR],
-            1 => self.regs0[reg0::DP_FRGD_CLR],
+            0 => self.regs0[reg0::DP_BKGD_CLR] >> rot24_shift,
+            1 => self.regs0[reg0::DP_FRGD_CLR] >> rot24_shift,
             2 => host_color.unwrap_or(0),
             3 => match self.sample_blit_source_pixel(dx, dy, col, row, width, dst_bpp) {
                 Some(px) => px,
@@ -1432,7 +1568,7 @@ impl AtiRagePro {
         }
 
         let mixed = apply_mach64_rop(mix, src_pixel, dst_pixel);
-        let write_mask = self.regs0[reg0::DP_WRITE_MASK];
+        let write_mask = self.regs0[reg0::DP_WRITE_MASK] >> rot24_shift;
         let final_pixel = (dst_pixel & !write_mask) | (mixed & write_mask);
         write_vram_pixel(&mut self.vram, dst_addr, dst_bpp, final_pixel);
     }
@@ -1813,8 +1949,9 @@ impl AtiRagePro {
         self.frame.resize(width, height);
 
         let gen_cntl = self.regs0[reg0::CRTC_GEN_CNTL];
-        if (gen_cntl & CRTC_DISPLAY_DIS) != 0 {
-            // Blanked display: opaque black.
+        let dpms_blank = (gen_cntl & CRTC_HSYNC_DIS) != 0 && (gen_cntl & CRTC_VSYNC_DIS) != 0;
+        if (gen_cntl & CRTC_DISPLAY_DIS) != 0 || dpms_blank {
+            // Blanked or DPMS-suspended display: opaque black.
             for px in self.frame.pixels.as_chunks_mut::<4>().0 {
                 px[0] = 0;
                 px[1] = 0;
@@ -1825,6 +1962,7 @@ impl AtiRagePro {
         }
 
         let pix_width = (gen_cntl >> 8) & 0x07;
+        let dbl_scan = (gen_cntl & CRTC_DBL_SCAN_EN) != 0;
         let off_pitch = self.regs0[reg0::CRTC_OFF_PITCH];
         let base_bytes = ((off_pitch & 0x000F_FFFF) as usize) * 8;
         let pitch_pixels = (((off_pitch >> 22) & 0x03FF) as usize) * 8;
@@ -1840,7 +1978,8 @@ impl AtiRagePro {
         for y in 0..height as usize {
             let row_out =
                 &mut self.frame.pixels[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
-            let row_px_base = y * stride_pixels;
+            let src_y = if dbl_scan { y >> 1 } else { y };
+            let row_px_base = src_y * stride_pixels;
             for x in 0..width as usize {
                 let dst = &mut row_out[x * 4..x * 4 + 4];
                 let (r, g, b) = match pix_width {
@@ -1884,40 +2023,70 @@ impl AtiRagePro {
                         }
                     }
                     3 => {
-                        // 15 bpp (xRGB1555, LE in VRAM)
+                        // 15 bpp (xRGB1555, LE in VRAM) + optional 24-bit DAC gamma LUT
                         let addr = base_bytes + (row_px_base + x) * 2;
                         let raw = read_vram_u16(&self.vram, addr);
-                        (
-                            expand_5bit(((raw >> 10) & 0x1F) as u8),
-                            expand_5bit(((raw >> 5) & 0x1F) as u8),
-                            expand_5bit((raw & 0x1F) as u8),
-                        )
+                        let r = expand_5bit(((raw >> 10) & 0x1F) as u8);
+                        let g = expand_5bit(((raw >> 5) & 0x1F) as u8);
+                        let b = expand_5bit((raw & 0x1F) as u8);
+                        if dac_direct {
+                            (r, g, b)
+                        } else {
+                            (
+                                self.palette[usize::from(r)][0],
+                                self.palette[usize::from(g)][1],
+                                self.palette[usize::from(b)][2],
+                            )
+                        }
                     }
                     4 => {
-                        // 16 bpp (RGB565, LE in VRAM)
+                        // 16 bpp (RGB565, LE in VRAM) + optional 24-bit DAC gamma LUT
                         let addr = base_bytes + (row_px_base + x) * 2;
                         let raw = read_vram_u16(&self.vram, addr);
-                        (
-                            expand_5bit(((raw >> 11) & 0x1F) as u8),
-                            expand_6bit(((raw >> 5) & 0x3F) as u8),
-                            expand_5bit((raw & 0x1F) as u8),
-                        )
+                        let r = expand_5bit(((raw >> 11) & 0x1F) as u8);
+                        let g = expand_6bit(((raw >> 5) & 0x3F) as u8);
+                        let b = expand_5bit((raw & 0x1F) as u8);
+                        if dac_direct {
+                            (r, g, b)
+                        } else {
+                            (
+                                self.palette[usize::from(r)][0],
+                                self.palette[usize::from(g)][1],
+                                self.palette[usize::from(b)][2],
+                            )
+                        }
                     }
                     5 => {
-                        // 24 bpp (BGR888 in VRAM)
+                        // 24 bpp (BGR888 in VRAM) + optional 24-bit DAC gamma LUT
                         let addr = base_bytes + (row_px_base + x) * 3;
                         let b = self.vram.get(addr).copied().unwrap_or(0);
                         let g = self.vram.get(addr + 1).copied().unwrap_or(0);
                         let r = self.vram.get(addr + 2).copied().unwrap_or(0);
-                        (r, g, b)
+                        if dac_direct {
+                            (r, g, b)
+                        } else {
+                            (
+                                self.palette[usize::from(r)][0],
+                                self.palette[usize::from(g)][1],
+                                self.palette[usize::from(b)][2],
+                            )
+                        }
                     }
                     6 => {
-                        // 32 bpp (BGRx8888 / xRGB8888 LE in VRAM)
+                        // 32 bpp (BGRx8888 / xRGB8888 LE in VRAM) + optional 24-bit DAC gamma LUT
                         let addr = base_bytes + (row_px_base + x) * 4;
                         let b = self.vram.get(addr).copied().unwrap_or(0);
                         let g = self.vram.get(addr + 1).copied().unwrap_or(0);
                         let r = self.vram.get(addr + 2).copied().unwrap_or(0);
-                        (r, g, b)
+                        if dac_direct {
+                            (r, g, b)
+                        } else {
+                            (
+                                self.palette[usize::from(r)][0],
+                                self.palette[usize::from(g)][1],
+                                self.palette[usize::from(b)][2],
+                            )
+                        }
                     }
                     _ => (0, 0, 0),
                 };
@@ -2109,6 +2278,15 @@ impl PciDevice for AtiRagePro {
 
     fn tick(&mut self, now: VirtTime) {
         self.now = now;
+
+        if let Some(vline_dl) = self.next_vline
+            && now >= vline_dl
+        {
+            self.next_vline = None;
+            self.regs0[reg0::CRTC_INT_CNTL] |= CRTC_VLINE_INT;
+            self.update_irq_line();
+        }
+
         let Some(deadline) = self.next_vblank else {
             return;
         };
@@ -2120,8 +2298,15 @@ impl PciDevice for AtiRagePro {
         self.frame_start = now;
         if self.vblank_timer_needed() {
             self.next_vblank = Some(now.saturating_add(period));
+            self.next_vline = self.compute_vline_deadline();
         } else {
             self.next_vblank = None;
+            self.next_vline = None;
+        }
+
+        // Advance DDC1 serial output on active vertical sync pulses.
+        if (self.regs0[reg0::CRTC_GEN_CNTL] & CRTC_VSYNC_DIS) == 0 {
+            self.monitor.on_vsync();
         }
 
         // Latch VBlank interrupt status and assert PCI IRQ if enabled.
@@ -2151,7 +2336,10 @@ impl PciDevice for AtiRagePro {
     }
 
     fn next_deadline(&self, _now: VirtTime) -> Option<VirtTime> {
-        self.next_vblank
+        match (self.next_vblank, self.next_vline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -2192,6 +2380,15 @@ impl Snapshotable for AtiRagePro {
             }
             None => writer.write_bool(false)?,
         }
+        match self.next_vline {
+            Some(t) => {
+                writer.write_bool(true)?;
+                writer.write_u64(t.as_nanos())?;
+            }
+            None => writer.write_bool(false)?,
+        }
+        writer.write_u32(self.monitor.snapshot_version())?;
+        self.monitor.save_state(writer)?;
         Ok(())
     }
 
@@ -2253,6 +2450,13 @@ impl Snapshotable for AtiRagePro {
         } else {
             None
         };
+        self.next_vline = if reader.read_bool()? {
+            Some(VirtTime::from_nanos(reader.read_u64()?))
+        } else {
+            None
+        };
+        let mon_ver = reader.read_u32()?;
+        self.monitor.load_state(mon_ver, reader)?;
         self.host_blit = None;
         self.irq_asserted = !irq_was;
         self.update_irq_line();
@@ -2817,5 +3021,285 @@ mod tests {
             &gpu.vram()[10 * pitch..10 * pitch + 4],
             &[0x11, 0x00, 0x13, 0x14]
         );
+
+        // 6. 24-bpp packed rotation (`DST_24_ROT_EN` = bit 7 of DST_CNTL, 8bpp mode).
+        gpu.write_bar(0, mmio0(reg0::CLR_CMP_CNTL), AccessSize::U32, 0)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_SRC), AccessSize::U32, 1 << 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_FRGD_CLR), AccessSize::U32, 0x00AA_BBCC)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_CNTL), AccessSize::U32, 0x83)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_Y_X), AccessSize::U32, 12)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DST_HEIGHT_WIDTH),
+            AccessSize::U32,
+            (6 << 16) | 1,
+        )
+        .unwrap();
+        assert_eq!(
+            &gpu.vram()[12 * pitch..12 * pitch + 6],
+            &[0xCC, 0xBB, 0xAA, 0xCC, 0xBB, 0xAA]
+        );
+    }
+
+    #[test]
+    fn gp_io_monitor_sense_ddc2b_edid_and_dac_load_comparator_work() {
+        let gp_off = mmio0(reg0::GP_IO);
+
+        // Helper reproducing ATY,mach64_3DUPro FCode byte accesses at 0x79 (data) and 0x7B (dir).
+        let read_sense3 = |gpu: &mut AtiRagePro| -> u8 {
+            let b = gpu.read_bar(0, gp_off + 1, AccessSize::U8).unwrap() as u8;
+            (b & 0x01) | ((b >> 3) & 0x06)
+        };
+        let write_sense_dir_data = |gpu: &mut AtiRagePro, dir3: u8, data3: u8| {
+            let dir_byte = (dir3 & 0x01) | ((dir3 & 0x06) << 3);
+            let data_byte = (data3 & 0x01) | ((data3 & 0x06) << 3);
+            gpu.write_bar(0, gp_off + 3, AccessSize::U8, u64::from(dir_byte))
+                .unwrap();
+            gpu.write_bar(0, gp_off + 1, AccessSize::U8, u64::from(data_byte))
+                .unwrap();
+        };
+
+        // 1. Classic Apple Extended Sense matrix via GP_IO bytes 0x79/0x7B.
+        for &(preset, exp_std, exp_ext, exp_cmp) in &[
+            (MonitorPreset::DdcMultisync, 7u8, 0x3Fu8, true),
+            (MonitorPreset::AppleMs20, 6u8, 0x23u8, true),
+            (MonitorPreset::AppleMs17, 6u8, 0x0Bu8, true),
+            (MonitorPreset::Apple13Rgb, 6u8, 0x2Bu8, true),
+            (MonitorPreset::VgaMultisync, 7u8, 0x17u8, true),
+            (MonitorPreset::None, 7u8, 0x3Fu8, false),
+        ] {
+            let mut gpu = AtiRagePro::new(AtiRageProConfig {
+                monitor: preset,
+                ..AtiRageProConfig::default()
+            });
+            write_sense_dir_data(&mut gpu, 0, 7);
+            let std_code = read_sense3(&mut gpu);
+            write_sense_dir_data(&mut gpu, 4, 0);
+            let p1 = read_sense3(&mut gpu) & 0x03;
+            write_sense_dir_data(&mut gpu, 2, 0);
+            let r2 = read_sense3(&mut gpu);
+            let p2 = ((r2 & 0x04) >> 1) | (r2 & 0x01);
+            write_sense_dir_data(&mut gpu, 1, 0);
+            let p3 = (read_sense3(&mut gpu) >> 1) & 0x03;
+            let ext_code = (p1 << 4) | (p2 << 2) | p3;
+            assert_eq!(
+                (std_code, ext_code),
+                (exp_std, exp_ext),
+                "preset={preset:?}"
+            );
+
+            // DAC comparator test (matching FCode `OVR_CLR <- 0x60606000` -> read `DAC_CNTL[7]`).
+            gpu.write_bar(0, mmio0(reg0::OVR_CLR), AccessSize::U32, 0x6060_6000)
+                .unwrap();
+            let cmp = (gpu
+                .read_bar(0, mmio0(reg0::DAC_CNTL), AccessSize::U32)
+                .unwrap()
+                & u64::from(DAC_CMP_OUTPUT))
+                != 0;
+            assert_eq!(cmp, exp_cmp, "dac cmp preset={preset:?}");
+        }
+
+        // 2. Full DDC2B+ bit-banged EDID read over GP_IO (GPIO[12]=SCL, GPIO[13]=SDA).
+        let mut gpu = AtiRagePro::new(AtiRageProConfig {
+            monitor: MonitorPreset::DdcMultisync,
+            ..AtiRageProConfig::default()
+        });
+        let drive_i2c = |gpu: &mut AtiRagePro, scl_hi: bool, sda_hi: bool| {
+            let dir = (u8::from(!scl_hi) << 1) | (u8::from(!sda_hi) << 2);
+            write_sense_dir_data(gpu, dir, 0);
+        };
+        let tx_byte = |gpu: &mut AtiRagePro, byte: u8| -> bool {
+            for bit in (0..8).rev() {
+                let sda = ((byte >> bit) & 1) != 0;
+                drive_i2c(gpu, false, sda);
+                drive_i2c(gpu, true, sda);
+                drive_i2c(gpu, false, sda);
+            }
+            drive_i2c(gpu, false, true);
+            drive_i2c(gpu, true, true);
+            let ack = (read_sense3(gpu) & 0x04) == 0;
+            drive_i2c(gpu, false, true);
+            ack
+        };
+        let rx_byte = |gpu: &mut AtiRagePro, ack: bool| -> u8 {
+            let mut v = 0u8;
+            for _ in 0..8 {
+                drive_i2c(gpu, false, true);
+                drive_i2c(gpu, true, true);
+                v = (v << 1) | u8::from((read_sense3(gpu) & 0x04) != 0);
+                drive_i2c(gpu, false, true);
+            }
+            drive_i2c(gpu, false, !ack);
+            drive_i2c(gpu, true, !ack);
+            drive_i2c(gpu, false, !ack);
+            drive_i2c(gpu, false, true);
+            v
+        };
+
+        drive_i2c(&mut gpu, true, true);
+        drive_i2c(&mut gpu, true, false); // START
+        drive_i2c(&mut gpu, false, false);
+        assert!(tx_byte(&mut gpu, 0xA0));
+        assert!(tx_byte(&mut gpu, 0x00));
+        drive_i2c(&mut gpu, false, false);
+        drive_i2c(&mut gpu, true, false);
+        drive_i2c(&mut gpu, true, true); // STOP
+
+        drive_i2c(&mut gpu, true, false); // START
+        drive_i2c(&mut gpu, false, false);
+        assert!(tx_byte(&mut gpu, 0xA1));
+        let mut edid = [0u8; 128];
+        for (i, slot) in edid.iter_mut().enumerate() {
+            *slot = rx_byte(&mut gpu, i + 1 < 128);
+        }
+        drive_i2c(&mut gpu, false, false);
+        drive_i2c(&mut gpu, true, false);
+        drive_i2c(&mut gpu, true, true); // STOP
+
+        assert_eq!(
+            &edid[0..8],
+            &[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+        );
+        assert_eq!(edid.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+    }
+
+    #[test]
+    fn truecolor_gamma_lut_vline_irq_lock_regs_dbl_scan_and_dpms_work() {
+        let irq = Arc::new(HeathrowIrq::new());
+        let display = Arc::new(CaptureDisplay::default());
+        let mut gpu = AtiRagePro::new(AtiRageProConfig {
+            vram_size: RageProVramSize::Mib6,
+            irq_sink: Some(irq.clone()),
+            irq_id: line::ATI_VIDEO,
+            display: display.clone(),
+            ..AtiRageProConfig::default()
+        });
+
+        // 640x480 @ 32bpp (`pix_width = 6`), default 60 Hz, pitch = 640 (`80 * 8`).
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_H_TOTAL_DISP),
+            AccessSize::U32,
+            (79 << 16) | 99,
+        )
+        .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_V_TOTAL_DISP),
+            AccessSize::U32,
+            (479 << 16) | 524,
+        )
+        .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CRTC_OFF_PITCH), AccessSize::U32, 80 << 22)
+            .unwrap();
+        // Write 32bpp pixel (0, 0) = BGRx (B=0x10, G=0x20, R=0x30).
+        gpu.write_bar(0, 0, AccessSize::U32, 0x0030_2010).unwrap();
+
+        // Program custom DAC gamma LUT at R=0x30 -> 0x99, G=0x20 -> 0x66, B=0x10 -> 0x33.
+        let dac_base = mmio0(reg0::DAC_REGS);
+        for &(idx, r, g, b) in &[
+            (0x10u8, 0x10u8, 0x10u8, 0x33u8),
+            (0x20, 0x20, 0x66, 0x20),
+            (0x30, 0x99, 0x30, 0x30),
+        ] {
+            gpu.write_bar(0, dac_base, AccessSize::U8, u64::from(idx))
+                .unwrap();
+            gpu.write_bar(0, dac_base + 1, AccessSize::U8, u64::from(r))
+                .unwrap();
+            gpu.write_bar(0, dac_base + 1, AccessSize::U8, u64::from(g))
+                .unwrap();
+            gpu.write_bar(0, dac_base + 1, AccessSize::U8, u64::from(b))
+                .unwrap();
+        }
+
+        // Enable CRTC + VLINE interrupt at scanline 200.
+        gpu.write_bar(0, mmio0(reg0::CRTC_VLINE_CRNT_VLINE), AccessSize::U32, 200)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_INT_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_VLINE_INT_EN),
+        )
+        .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_GEN_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_ENABLE | CRTC_EXT_DISP_EN | (6 << 8)),
+        )
+        .unwrap();
+
+        // Next deadline must be VLINE (< VBlank) and firing it asserts IRQ 22.
+        let vline_dl = gpu.next_deadline(VirtTime::ZERO).expect("vline scheduled");
+        assert!(vline_dl.as_nanos() < DEFAULT_FRAME_NS);
+        gpu.tick(vline_dl);
+        assert_ne!(
+            gpu.read_bar(0, mmio0(reg0::CRTC_INT_CNTL), AccessSize::U32)
+                .unwrap()
+                & u64::from(CRTC_VLINE_INT),
+            0
+        );
+        assert_ne!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::ATI_VIDEO.0),
+            0
+        );
+
+        // Rasterized 32bpp pixel passes through DAC gamma LUT.
+        let fb = gpu.rasterize_frame().expect("active frame");
+        assert_eq!(&fb.pixels[0..4], &[0x99, 0x66, 0x33, 0xFF]);
+
+        // DAC_DIRECT bypasses gamma LUT and outputs raw RGB.
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DAC_CNTL),
+            AccessSize::U32,
+            u64::from(DAC_8BIT_EN | DAC_DIRECT),
+        )
+        .unwrap();
+        let fb_direct = gpu.rasterize_frame().expect("direct frame");
+        assert_eq!(&fb_direct.pixels[0..4], &[0x30, 0x20, 0x10, 0xFF]);
+
+        // CRTC_DBL_SCAN_EN repeats VRAM row 0 onto screen row 1.
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_GEN_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_ENABLE | CRTC_EXT_DISP_EN | CRTC_DBL_SCAN_EN | (6 << 8)),
+        )
+        .unwrap();
+        let fb_dbl = gpu.rasterize_frame().expect("dbl scan frame");
+        assert_eq!(
+            &fb_dbl.pixels[640 * 4..640 * 4 + 4],
+            &[0x30, 0x20, 0x10, 0xFF]
+        );
+
+        // CRTC_LOCK_REGS protects CRTC_H_TOTAL_DISP against modification.
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_GEN_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_ENABLE | CRTC_EXT_DISP_EN | CRTC_LOCK_REGS | (6 << 8)),
+        )
+        .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CRTC_H_TOTAL_DISP), AccessSize::U32, 0)
+            .unwrap();
+        assert_eq!(gpu.active_resolution(), Some((640, 480)));
+
+        // DPMS (HSYNC_DIS + VSYNC_DIS) blanks the rasterized frame to opaque black.
+        gpu.write_bar(
+            0,
+            mmio0(reg0::CRTC_GEN_CNTL),
+            AccessSize::U32,
+            u64::from(CRTC_ENABLE | CRTC_EXT_DISP_EN | CRTC_HSYNC_DIS | CRTC_VSYNC_DIS | (6 << 8)),
+        )
+        .unwrap();
+        let fb_dpms = gpu.rasterize_frame().expect("dpms frame");
+        assert_eq!(&fb_dpms.pixels[0..4], &[0, 0, 0, 0xFF]);
     }
 }
