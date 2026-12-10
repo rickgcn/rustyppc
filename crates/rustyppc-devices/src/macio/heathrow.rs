@@ -20,7 +20,10 @@
 //! The following internal Heathrow functional blocks currently decode as zero-returning stubs
 //! (writes ignored) so firmware device probing completes without bus faults:
 //!
-//! - **`MESH` SCSI controller** (`0x10000..=0x10FFF`): 8-bit `NCR53C94`-lineage SCSI cell.
+//! - **`MESH` SCSI controller** (`0x10000..=0x10FFF`): Minimal empty-bus register shell (`MESH_ID =
+//!   0xE2`, `IRQ 12`) that completes `RESETMESH`/`ARBITRATE`/`BUSFREE` and reports Selection Timeout
+//!   (`EXC_SELTO`) on `SELECT` so firmware and OS SCSI bus scans finish cleanly without attached
+//!   SCSI targets. Full SCSI target/DBDMA support is deferred.
 //! - **`BMAC` Ethernet controller** (`0x11000..=0x11FFF`): 10Base-T Ethernet MAC and PHY.
 //! - **`Screamer` / `AWACS` audio interface** (`0x14000..=0x14FFF`): Sound codec control and
 //!   audio `DMA` are unimplemented; `0x14020` (`CODEC_STATUS`) temporarily returns `VALID` +
@@ -74,6 +77,8 @@ pub mod offset {
     pub const AUX_FCR: u64 = 0x0_003C;
     pub const DBDMA_START: u64 = 0x0_8000;
     pub const DBDMA_END: u64 = 0x0_8FFF;
+    pub const MESH_START: u64 = 0x1_0000;
+    pub const MESH_END: u64 = 0x1_0FFF;
     pub const ESCC_LEGACY_START: u64 = 0x1_2000;
     pub const ESCC_LEGACY_END: u64 = 0x1_2FFF;
     pub const ESCC_START: u64 = 0x1_3000;
@@ -182,6 +187,220 @@ impl DbdmaTarget for SilenceDbdmaTarget {
     }
 }
 
+/// Minimal empty-bus Apple `MESH` SCSI register shell (`0x10000..=0x10FFF`, `IRQ 12`).
+///
+/// Implements the 16-byte-strided `MESH` register file (`MESH_ID = 0xE2`) for an unpopulated SCSI
+/// bus so Classic Mac OS SCSI Manager bus scans complete cleanly via Selection Timeout.
+struct EmptyMeshScsi {
+    count_lo: u8,
+    count_hi: u8,
+    sequence: u8,
+    bus_status0: u8,
+    bus_status1: u8,
+    exception: u8,
+    error: u8,
+    intr_mask: u8,
+    interrupt: u8,
+    source_id: u8,
+    dest_id: u8,
+    sync_parms: u8,
+    sel_timeout: u8,
+    irq_sink: Arc<dyn IrqSink>,
+}
+
+impl EmptyMeshScsi {
+    const MESH_ID_HEATHROW: u8 = 0xE2;
+    const BS0_BSY: u8 = 0x20;
+    const BS1_RST: u8 = 0x80;
+    const EXC_SELTO: u8 = 0x01;
+    const ERR_SCSIRESET: u8 = 0x20;
+    const INT_CMDDONE: u8 = 0x01;
+    const INT_EXCEPTION: u8 = 0x02;
+    const INT_ERROR: u8 = 0x04;
+
+    fn new(irq_sink: Arc<dyn IrqSink>) -> Self {
+        Self {
+            count_lo: 0,
+            count_hi: 0,
+            sequence: 0,
+            bus_status0: 0,
+            bus_status1: 0,
+            exception: 0,
+            error: 0,
+            intr_mask: 0,
+            interrupt: 0,
+            source_id: 7,
+            dest_id: 0,
+            sync_parms: 0x02,
+            sel_timeout: 0,
+            irq_sink,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.count_lo = 0;
+        self.count_hi = 0;
+        self.sequence = 0;
+        self.bus_status0 = 0;
+        self.bus_status1 = 0;
+        self.exception = 0;
+        self.error = 0;
+        self.intr_mask = 0;
+        self.interrupt = 0;
+        self.source_id = 7;
+        self.dest_id = 0;
+        self.sync_parms = 0x02;
+        self.sel_timeout = 0;
+        self.sync_irq();
+    }
+
+    fn sync_irq(&self) {
+        let active = (self.interrupt & self.intr_mask & 0x07) != 0;
+        self.irq_sink.set_level(line::MESH_SCSI, active);
+    }
+
+    fn read(&self, rel: u64) -> u64 {
+        let val = match rel & 0xF0 {
+            0x00 => self.count_lo,
+            0x10 => self.count_hi,
+            0x20 => 0,
+            0x30 => self.sequence,
+            0x40 => self.bus_status0,
+            0x50 => self.bus_status1,
+            0x60 => 0,
+            0x70 => self.exception,
+            0x80 => self.error,
+            0x90 => self.intr_mask,
+            0xA0 => self.interrupt,
+            0xB0 => self.source_id,
+            0xC0 => self.dest_id,
+            0xD0 => self.sync_parms,
+            0xE0 => Self::MESH_ID_HEATHROW,
+            0xF0 => self.sel_timeout,
+            _ => 0,
+        };
+        u64::from(val)
+    }
+
+    fn write(&mut self, rel: u64, value: u64) {
+        let byte = value as u8;
+        match rel & 0xF0 {
+            0x00 => self.count_lo = byte,
+            0x10 => self.count_hi = byte,
+            0x20 => {}
+            0x30 => {
+                self.sequence = byte;
+                match byte & 0x0F {
+                    // ARBITRATE: empty bus is immediately won.
+                    0x01 => {
+                        self.bus_status0 = Self::BS0_BSY;
+                        self.interrupt |= Self::INT_CMDDONE;
+                    }
+                    // SELECT: no targets attached on empty bus -> Selection Timeout.
+                    0x02 => {
+                        self.bus_status0 = 0;
+                        self.exception |= Self::EXC_SELTO;
+                        self.interrupt |= Self::INT_CMDDONE | Self::INT_EXCEPTION;
+                    }
+                    // COMMAND / STATUS / DATA / MSG / BUSFREE: complete cleanly.
+                    0x03..=0x09 => {
+                        if (byte & 0x0F) == 0x09 {
+                            self.bus_status0 = 0;
+                        }
+                        self.interrupt |= Self::INT_CMDDONE;
+                    }
+                    // RESETMESH: clear bus/error state and signal command done.
+                    0x0E => {
+                        self.bus_status0 = 0;
+                        self.bus_status1 = 0;
+                        self.exception = 0;
+                        self.error = 0;
+                        self.interrupt = Self::INT_CMDDONE;
+                    }
+                    // ENBPARSEL / DISPARSEL / ENBRESEL / DISRESEL / FLUSHFIFO / NOP: no IRQ.
+                    _ => {}
+                }
+                self.sync_irq();
+            }
+            0x50 => {
+                let prev_rst = (self.bus_status1 & Self::BS1_RST) != 0;
+                self.bus_status1 = byte & Self::BS1_RST;
+                if !prev_rst && (self.bus_status1 & Self::BS1_RST) != 0 {
+                    self.bus_status0 = 0;
+                    self.error |= Self::ERR_SCSIRESET;
+                    self.interrupt |= Self::INT_ERROR;
+                }
+                self.sync_irq();
+            }
+            0x70 => {
+                self.exception &= !byte;
+            }
+            0x80 => {
+                self.error &= !byte;
+            }
+            0x90 => {
+                self.intr_mask = byte & 0x07;
+                self.sync_irq();
+            }
+            0xA0 => {
+                self.interrupt &= !(byte & 0x07);
+                if (byte & Self::INT_EXCEPTION) != 0 {
+                    self.exception = 0;
+                }
+                if (byte & Self::INT_ERROR) != 0 {
+                    self.error = 0;
+                }
+                self.sync_irq();
+            }
+            0xB0 => self.source_id = byte & 0x07,
+            0xC0 => self.dest_id = byte & 0x07,
+            0xD0 => self.sync_parms = byte,
+            0xF0 => self.sel_timeout = byte,
+            _ => {}
+        }
+    }
+
+    fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+        writer.write_bytes(&[
+            self.count_lo,
+            self.count_hi,
+            self.sequence,
+            self.bus_status0,
+            self.bus_status1,
+            self.exception,
+            self.error,
+            self.intr_mask,
+            self.interrupt,
+            self.source_id,
+            self.dest_id,
+            self.sync_parms,
+            self.sel_timeout,
+        ])
+    }
+
+    fn load_state(&mut self, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
+        let buf = reader.read_bytes()?;
+        if buf.len() != 13 {
+            return Err(SnapshotError::CorruptData("unexpected MESH state length"));
+        }
+        self.count_lo = buf[0];
+        self.count_hi = buf[1];
+        self.sequence = buf[2];
+        self.bus_status0 = buf[3];
+        self.bus_status1 = buf[4];
+        self.exception = buf[5];
+        self.error = buf[6];
+        self.intr_mask = buf[7];
+        self.interrupt = buf[8];
+        self.source_id = buf[9];
+        self.dest_id = buf[10];
+        self.sync_parms = buf[11];
+        self.sel_timeout = buf[12];
+        self.sync_irq();
+        Ok(())
+    }
+}
+
 /// Apple Heathrow (`0x106B:0x0010`) Mac I/O PCI device.
 pub struct Heathrow {
     config: PciConfigSpace,
@@ -192,6 +411,7 @@ pub struct Heathrow {
     irq: Arc<HeathrowIrq>,
     dma: Option<Arc<dyn DmaBus>>,
     dbdma: DbdmaController,
+    mesh: EmptyMeshScsi,
     scc: Z8530,
     via_cuda: ViaCuda,
     ide0: Arc<Mutex<AppleIdeChannel>>,
@@ -252,6 +472,7 @@ impl Heathrow {
         );
         via_cuda.set_trace(Arc::clone(&cfg.trace));
 
+        let mesh = EmptyMeshScsi::new(Arc::clone(&irq_sink));
         let mut ide0 =
             AppleIdeChannel::new(0, cfg.ide0_drives, Some(Arc::clone(&irq_sink)), line::IDE0);
         ide0.set_trace(Arc::clone(&cfg.trace));
@@ -272,6 +493,7 @@ impl Heathrow {
             irq: cfg.irq,
             dma: cfg.dma,
             dbdma,
+            mesh,
             scc,
             via_cuda,
             ide0: Arc::new(Mutex::new(ide0)),
@@ -316,7 +538,7 @@ impl Heathrow {
                 ch.step(dma.as_ref(), &mut drain, self.now);
             }
             dbdma_channel::AUDIO_IN => {
-                // TODO: Route Channel 9 to the Screamer / AWACS capture path once implemented.
+                // TODO: Route Channel 9 to the Screamer / AWACS audio capture engine once implemented.
                 let mut silence = SilenceDbdmaTarget;
                 ch.step(dma.as_ref(), &mut silence, self.now);
             }
@@ -447,6 +669,9 @@ impl PciDevice for Heathrow {
             offset::DBDMA_START..=offset::DBDMA_END => {
                 self.dbdma.read(offset - offset::DBDMA_START, size)
             }
+            offset::MESH_START..=offset::MESH_END => {
+                Ok(self.mesh.read(offset - offset::MESH_START))
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 Ok(self.read_escc(ch, is_data))
@@ -576,6 +801,10 @@ impl PciDevice for Heathrow {
                 }
                 Ok(())
             }
+            offset::MESH_START..=offset::MESH_END => {
+                self.mesh.write(offset - offset::MESH_START, value);
+                Ok(())
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 self.write_escc(ch, is_data, value);
@@ -634,6 +863,7 @@ impl PciDevice for Heathrow {
         self.aux_fcr = 0;
         self.irq.reset_shared();
         self.dbdma.reset();
+        self.mesh.reset();
         self.scc.reset();
         self.via_cuda.reset(self.now);
         self.ide0.lock().unwrap().reset();
@@ -686,6 +916,7 @@ impl Snapshotable for Heathrow {
         self.irq.save_state(writer)?;
         writer.write_u32(self.dbdma.snapshot_version())?;
         self.dbdma.save_state(writer)?;
+        self.mesh.save_state(writer)?;
         writer.write_u32(self.scc.snapshot_version())?;
         self.scc.save_state(writer)?;
         writer.write_u32(self.via_cuda.snapshot_version())?;
@@ -724,6 +955,7 @@ impl Snapshotable for Heathrow {
         self.irq.load_state_shared(irq_ver, reader)?;
         let dbdma_ver = reader.read_u32()?;
         self.dbdma.load_state(dbdma_ver, reader)?;
+        self.mesh.load_state(reader)?;
         let scc_ver = reader.read_u32()?;
         self.scc.load_state(scc_ver, reader)?;
         let via_ver = reader.read_u32()?;
@@ -807,7 +1039,12 @@ mod tests {
 
         let ch9_base = offset::DBDMA_START + (dbdma_channel::AUDIO_IN as u64) * 0x100;
         heathrow
-            .write_bar(0, ch9_base + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0100)
+            .write_bar(
+                0,
+                ch9_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0100,
+            )
             .unwrap();
         let run_val = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
             | u32::from(dma_status::RUN);
@@ -830,5 +1067,70 @@ mod tests {
         ram.read_bytes(PhysAddr::from_u32(0x1000), &mut pcm)
             .unwrap();
         assert!(pcm.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn empty_mesh_scsi_completes_reset_select_timeout_and_irq() {
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut heathrow = Heathrow::new(HeathrowConfig::minimal(irq.clone()));
+
+        let mesh_r = |h: &mut Heathrow, reg_off: u64| -> u8 {
+            h.read_bar(0, offset::MESH_START + reg_off, AccessSize::U8)
+                .unwrap() as u8
+        };
+        let mesh_w = |h: &mut Heathrow, reg_off: u64, val: u8| {
+            h.write_bar(
+                0,
+                offset::MESH_START + reg_off,
+                AccessSize::U8,
+                u64::from(val),
+            )
+            .unwrap();
+        };
+
+        // MESH_ID (0xE0) reports Heathrow's 0xE2 cell identifier.
+        assert_eq!(mesh_r(&mut heathrow, 0xE0), 0xE2);
+
+        // Enable all 3 MESH interrupt classes (CMDDONE | EXCEPTION | ERROR) via INTR_MASK (0x90).
+        mesh_w(&mut heathrow, 0x90, 0x07);
+
+        // RESETMESH (0x0E) sets CMDDONE in INTERRUPT (0xA0) and asserts Heathrow IRQ 12.
+        mesh_w(&mut heathrow, 0x30, 0x0E);
+        assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x01);
+        assert_ne!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
+            0
+        );
+        mesh_w(&mut heathrow, 0xA0, 0x07);
+        assert_eq!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
+            0
+        );
+
+        // ARBITRATE (0x01) wins the empty bus (BSY=1 in BUS_STATUS0 0x40, CMDDONE=1).
+        mesh_w(&mut heathrow, 0x30, 0x01);
+        assert_eq!(mesh_r(&mut heathrow, 0x40), 0x20);
+        assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x01);
+        mesh_w(&mut heathrow, 0xA0, 0x01);
+
+        // SELECT (0x02) to DEST_ID (0xC0) times out cleanly with EXC_SELTO (0x70) and CMDDONE|EXCEPTION.
+        mesh_w(&mut heathrow, 0xC0, 3);
+        mesh_w(&mut heathrow, 0x30, 0x02);
+        assert_eq!(mesh_r(&mut heathrow, 0x40), 0x00);
+        assert_eq!(mesh_r(&mut heathrow, 0x70), 0x01);
+        assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x03);
+        assert_ne!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
+            0
+        );
+
+        // Clearing INT_EXCEPTION clears EXCEPTION and deasserts IRQ 12.
+        mesh_w(&mut heathrow, 0xA0, 0x03);
+        assert_eq!(mesh_r(&mut heathrow, 0x70), 0x00);
+        assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x00);
+        assert_eq!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
+            0
+        );
     }
 }
