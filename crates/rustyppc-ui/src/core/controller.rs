@@ -12,7 +12,7 @@ use std::time::Instant;
 use rustyppc_debug::trace::TraceFilter;
 use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
 use rustyppc_devices::video::monitor::MonitorPreset;
-use rustyppc_machine::catalog::device::BusKind;
+use rustyppc_machine::catalog::device::{BusKind, ParamKind};
 use rustyppc_machine::catalog::machine::MachineFamily;
 use rustyppc_machine::catalog::storage::{
     ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
@@ -30,9 +30,10 @@ use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
 use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
 use crate::core::store::{
     FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry,
-    StoredSwitchMode, StoredVirtualSwitch, ThemeMode, VmLibrary, VmProfile, WindowGeometry,
-    default_storage_slots, encode_rgba_png, format_bytes, format_mac_address, generate_unique_mac,
-    now_unix_secs, parse_mac_address, resolve_profile_path, split_dimms_for_ram, validate_rom_path,
+    StoredParamValue, StoredSwitchMode, StoredVirtualSwitch, ThemeMode, VmLibrary, VmProfile,
+    WindowGeometry, default_storage_slots, encode_rgba_png, format_bytes, format_mac_address,
+    generate_unique_mac, now_unix_secs, parse_mac_address, resolve_profile_path,
+    split_dimms_for_ram, validate_rom_path,
 };
 
 /// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
@@ -120,6 +121,10 @@ pub enum DialogId {
     PickStorageImage {
         slot: u8,
         kind: SummaryDriveKind,
+    },
+    PickExpansionParam {
+        slot: u8,
+        param: u8,
     },
     PickNewDiskPath,
     CreateFloppyImage {
@@ -1123,7 +1128,19 @@ impl AppController {
                     format!("{} · {fam}", d.year)
                 },
             ),
-            cpu_model: profile.hardware.cpu_model.to_ascii_uppercase(),
+            cpu_model: {
+                let model = profile.hardware.cpu_model.to_ascii_uppercase();
+                match desc.filter(|d| !d.cpu.allowed_clocks.is_empty()) {
+                    Some(d) => {
+                        let mhz = profile
+                            .hardware
+                            .cpu_clock_mhz
+                            .unwrap_or(d.cpu.default_clock_mhz);
+                        format!("{model} · {mhz} MHz")
+                    }
+                    None => model,
+                }
+            },
             ram_mib: profile.hardware.total_ram_mib(),
             dimm_mib: profile.hardware.dimm_mib.clone(),
             dimm_slots: desc.map_or(profile.hardware.dimm_mib.len(), |d| d.memory.dimm_slots),
@@ -1486,6 +1503,19 @@ impl AppController {
                 }
                 FieldId::StorageImage(slot) => {
                     self.pick_settings_storage_image(slot, &mut effects);
+                }
+                FieldId::ExpansionParam(slot, param) => {
+                    let initial_dir = self
+                        .settings
+                        .as_ref()
+                        .map(|st| self.library.vm_dir(&st.profile.slug));
+                    effects.push(Effect::PickFile {
+                        id: DialogId::PickExpansionParam { slot, param },
+                        title: "Select Expansion Device File".to_owned(),
+                        initial_dir,
+                        filter_name: "All Files",
+                        extensions: &["*"],
+                    });
                 }
                 _ => {}
             },
@@ -2229,6 +2259,8 @@ impl AppController {
                     if let Some(&cpu) = desc.cpu.allowed_models.first() {
                         w.profile.hardware.cpu_model = cpu.to_owned();
                     }
+                    w.profile.hardware.cpu_clock_mhz =
+                        (!desc.cpu.allowed_clocks.is_empty()).then_some(desc.cpu.default_clock_mhz);
                     let target_mib = w
                         .profile
                         .hardware
@@ -2246,6 +2278,13 @@ impl AppController {
                     && let Some(&cpu) = desc.cpu.allowed_models.get(idx)
                 {
                     w.profile.hardware.cpu_model = cpu.to_owned();
+                }
+            }
+            (FieldId::CpuClockMhz, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.get(&w.profile.hardware.machine_id)
+                    && let Some(opt) = desc.cpu.allowed_clocks.get(idx)
+                {
+                    w.profile.hardware.cpu_clock_mhz = Some(opt.mhz);
                 }
             }
             (FieldId::DimmSlots, FieldValue::DimmSlot { slot, mib }) => {
@@ -2324,6 +2363,13 @@ impl AppController {
                     && let Some(&cpu) = desc.cpu.allowed_models.get(idx)
                 {
                     st.profile.hardware.cpu_model = cpu.to_owned();
+                }
+            }
+            (FieldId::CpuClockMhz, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && let Some(opt) = desc.cpu.allowed_clocks.get(idx)
+                {
+                    st.profile.hardware.cpu_clock_mhz = Some(opt.mhz);
                 }
             }
             (FieldId::DimmSlots, FieldValue::DimmSlot { slot, mib }) => {
@@ -2486,6 +2532,48 @@ impl AppController {
                     let img = st.profile.storage_image_raw(slot_desc.id).to_owned();
                     st.profile
                         .set_storage_slot(slot_desc.id, Some(&dev_id), img, ro);
+                }
+            }
+            (FieldId::ExpansionDevice(slot), FieldValue::Index(idx)) => {
+                let devices = self.runtime.vmm().device_catalog();
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && let Some(slot_desc) = forms::expansion_slots(desc).get(usize::from(slot))
+                {
+                    let compat =
+                        devices.compatible_for_slot(slot_desc.bus, slot_desc.allowed_categories);
+                    let selected = idx.checked_sub(1).and_then(|i| compat.get(i).copied());
+                    st.profile.set_expansion_slot(slot_desc.id, selected);
+                }
+            }
+            (FieldId::ExpansionParam(slot, param_idx), val) => {
+                let devices = self.runtime.vmm().device_catalog();
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && let Some(slot_desc) = forms::expansion_slots(desc).get(usize::from(slot))
+                    && let Some(att) = st.profile.slot_attachment(slot_desc.id)
+                    && let Some(dev) = devices.get(&att.device_id)
+                    && let Some(param) = dev.params.get(usize::from(param_idx))
+                {
+                    let updated = match (param.kind, val) {
+                        (ParamKind::Bool, FieldValue::Bool(b)) => Some(StoredParamValue::Bool(b)),
+                        (ParamKind::Int { min, max }, FieldValue::Uint(n)) => {
+                            Some(StoredParamValue::Int(i64::from(n).clamp(min, max)))
+                        }
+                        (ParamKind::Int { min, max }, FieldValue::Text(s)) => s
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .map(|n| StoredParamValue::Int(n.clamp(min, max))),
+                        (ParamKind::Enum(values), FieldValue::Index(idx)) => values
+                            .get(idx)
+                            .map(|&v| StoredParamValue::Text(v.to_owned())),
+                        (ParamKind::String | ParamKind::Path, FieldValue::Text(s)) => {
+                            Some(StoredParamValue::Text(s))
+                        }
+                        _ => None,
+                    };
+                    if let Some(stored) = updated {
+                        st.profile.set_slot_param(slot_desc.id, param.key, stored);
+                    }
                 }
             }
             _ => {}
@@ -2857,6 +2945,12 @@ impl AppController {
                 if let Some(ref mut nd) = self.new_disk {
                     nd.path = path.display().to_string();
                 }
+            }
+            (DialogId::PickExpansionParam { slot, param }, DialogAnswer::Path(Some(path))) => {
+                self.apply_settings_field(
+                    FieldId::ExpansionParam(slot, param),
+                    FieldValue::Text(path.display().to_string()),
+                );
             }
             (
                 DialogId::HotInsertMedia {
@@ -3527,6 +3621,26 @@ mod tests {
         ));
         let _ = ctrl.apply(AppAction::NewDiskCreate);
         assert!(scsi_disk.is_file());
+        let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::System));
+        // Select 300 MHz (index 2 in 233/266/300/333 MHz).
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::CpuClockMhz,
+            FieldValue::Index(2),
+        ));
+        let _ = ctrl.apply(AppAction::SettingsSelectCategory(
+            SettingsCategory::ExpansionSlots,
+        ));
+        // Expansion slots list personality-0 plus PCI slots A/B/C (4 sections).
+        assert_eq!(ctrl.settings_sections().len(), 4);
+        // Clear personality-0 (index 0 = Empty) then re-attach Whisper Audio I/O (index 1).
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::ExpansionDevice(0),
+            FieldValue::Index(0),
+        ));
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::ExpansionDevice(0),
+            FieldValue::Index(1),
+        ));
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Debug));
         let _ = ctrl.apply(AppAction::SettingsFieldChanged(
             FieldId::FastIdle,
@@ -3534,6 +3648,17 @@ mod tests {
         ));
         let eff = ctrl.apply(AppAction::SettingsSave);
         assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::MachineSettings)));
+        assert_eq!(
+            ctrl.selected_profile().unwrap().hardware.cpu_clock_mhz,
+            Some(300)
+        );
+        assert_eq!(
+            ctrl.selected_profile()
+                .unwrap()
+                .slot_attachment("personality-0")
+                .map(|a| a.device_id.as_str()),
+            Some("personality.whisper-audio")
+        );
         assert_eq!(
             ctrl.selected_profile()
                 .unwrap()
@@ -3566,6 +3691,7 @@ mod tests {
         );
         match ctrl.right_pane() {
             RightPaneView::Summary(sum) => {
+                assert_eq!(sum.cpu_model, "MPC750 · 300 MHz");
                 assert_eq!(sum.display_summary, "ATI 3D RAGE PRO · 4 MiB · MS 17\"");
                 assert_eq!(sum.drives.len(), 4);
                 assert!(sum.drives.iter().any(|d| d.slot_label == "Floppy 0"));

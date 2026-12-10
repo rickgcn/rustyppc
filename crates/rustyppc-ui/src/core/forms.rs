@@ -51,6 +51,7 @@ pub enum FieldId {
     VmNotes,
     MachineBoard,
     CpuModel,
+    CpuClockMhz,
     DimmSlots,
     RomPath,
     ScaleMode,
@@ -84,6 +85,8 @@ pub enum FieldId {
     StorageImage(u8),
     StorageReadOnly(u8),
     StorageActions(u8),
+    ExpansionDevice(u8),
+    ExpansionParam(u8, u8),
     NewDiskPath,
     NewDiskSizeMib,
 }
@@ -322,6 +325,9 @@ impl WizardDraft {
             profile.hardware.machine_id = first.id.0.to_owned();
             if let Some(&cpu) = first.cpu.allowed_models.first() {
                 profile.hardware.cpu_model = cpu.to_owned();
+            }
+            if !first.cpu.allowed_clocks.is_empty() {
+                profile.hardware.cpu_clock_mhz = Some(first.cpu.default_clock_mhz);
             }
             let target_mib = 128u32.clamp(first.memory.min_total_mib, first.memory.max_total_mib);
             if let Ok(dimms) = split_dimms_for_ram(target_mib, &first.memory) {
@@ -862,30 +868,37 @@ pub fn build_settings_sections(
             let dimms = normalized_dimms(&draft.hardware.dimm_mib, desc.memory.dimm_slots);
             let dimm_err = check_dimm_topology(&dimms, desc);
 
+            let mut cpu_fields = vec![
+                FormField {
+                    id: FieldId::MachineBoard,
+                    label: "Machine",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::ReadOnly {
+                        value: format!("{} ({}, {:?})", desc.name, desc.year, desc.family),
+                    },
+                },
+                FormField {
+                    id: FieldId::CpuModel,
+                    label: "Processor Model",
+                    help: "",
+                    enabled: hw_enabled,
+                    kind: FieldKind::Select {
+                        options: cpu_options,
+                        selected: cpu_sel,
+                    },
+                },
+            ];
+            if let Some(clock_field) =
+                cpu_clock_field(desc, draft.hardware.cpu_clock_mhz, hw_enabled)
+            {
+                cpu_fields.push(clock_field);
+            }
+
             vec![
                 FormSection {
                     title: "Motherboard & Processor",
-                    fields: vec![
-                        FormField {
-                            id: FieldId::MachineBoard,
-                            label: "Machine",
-                            help: "",
-                            enabled: Enabled::Yes,
-                            kind: FieldKind::ReadOnly {
-                                value: format!("{} ({}, {:?})", desc.name, desc.year, desc.family),
-                            },
-                        },
-                        FormField {
-                            id: FieldId::CpuModel,
-                            label: "Processor Model",
-                            help: "",
-                            enabled: hw_enabled,
-                            kind: FieldKind::Select {
-                                options: cpu_options,
-                                selected: cpu_sel,
-                            },
-                        },
-                    ],
+                    fields: cpu_fields,
                 },
                 FormSection {
                     title: "Memory (DIMM Slots)",
@@ -1371,36 +1384,147 @@ pub fn build_settings_sections(
             let Some(desc) = desc else {
                 return Vec::new();
             };
-            let fields = desc
-                .slots
-                .iter()
-                .filter(|slot| {
-                    slot.bus != BusKind::IDE
-                        && slot.bus != BusKind::SCSI
-                        && slot.bus != BusKind::FLOPPY
-                        && slot.bus != BusKind::ONBOARD
-                })
-                .map(|slot| {
+            expansion_slots(desc)
+                .into_iter()
+                .enumerate()
+                .map(|(slot_idx, slot)| {
                     let compat = devices.compatible_for_slot(slot.bus, slot.allowed_categories);
-                    let value = if compat.is_empty() {
-                        format!("{} — Empty (no expansion cards registered yet)", slot.bus.0)
+                    let attached = draft.slot_attachment(slot.id);
+                    let mut options = vec![SelectOption {
+                        value: String::new(),
+                        label: "Empty".to_owned(),
+                        subtitle: None,
+                    }];
+                    for dev in &compat {
+                        options.push(SelectOption {
+                            value: dev.id.0.to_owned(),
+                            label: dev.name.to_owned(),
+                            subtitle: None,
+                        });
+                    }
+                    let selected_dev = attached.and_then(|att| {
+                        compat
+                            .iter()
+                            .position(|d| d.id.0 == att.device_id)
+                            .map(|pos| (pos + 1, compat[pos]))
+                    });
+                    let selected = selected_dev.map_or(0, |(idx, _)| idx);
+                    let slot_enabled = if !hw_enabled.is_enabled() {
+                        hw_enabled
+                    } else if compat.is_empty() {
+                        Enabled::No("No compatible expansion cards registered.")
                     } else {
-                        let names: Vec<&str> = compat.iter().map(|d| d.name).collect();
-                        format!("{} — Compatible: {}", slot.bus.0, names.join(", "))
+                        Enabled::Yes
                     };
-                    FormField {
-                        id: FieldId::MachineBoard,
-                        label: slot.label,
+                    let mut fields = vec![FormField {
+                        id: FieldId::ExpansionDevice(slot_idx as u8),
+                        label: "Installed Card",
                         help: "",
-                        enabled: Enabled::Yes,
-                        kind: FieldKind::ReadOnly { value },
+                        enabled: slot_enabled,
+                        kind: FieldKind::Select { options, selected },
+                    }];
+                    if let Some((_, dev)) = selected_dev {
+                        for (param_idx, param) in dev.params.iter().enumerate() {
+                            let stored = attached.and_then(|a| a.params.get(param.key));
+                            let field_id = FieldId::ExpansionParam(slot_idx as u8, param_idx as u8);
+                            let kind = match param.kind {
+                                ParamKind::Bool => {
+                                    let def =
+                                        matches!(param.default, Some(ParamDefault::Bool(true)));
+                                    let checked = match stored {
+                                        Some(crate::core::store::StoredParamValue::Bool(b)) => *b,
+                                        _ => def,
+                                    };
+                                    FieldKind::Checkbox { checked }
+                                }
+                                ParamKind::Int { min, max } => {
+                                    let def = match param.default {
+                                        Some(ParamDefault::Int(i)) => i,
+                                        _ => min,
+                                    };
+                                    let val = match stored {
+                                        Some(crate::core::store::StoredParamValue::Int(i)) => *i,
+                                        _ => def,
+                                    };
+                                    FieldKind::IntNumber {
+                                        value: val.clamp(min, max).max(0) as u32,
+                                        min: min.max(0) as u32,
+                                        max: max.clamp(0, i64::from(u32::MAX)) as u32,
+                                    }
+                                }
+                                ParamKind::Enum(values) => {
+                                    let def = match param.default {
+                                        Some(ParamDefault::Str(s)) => s,
+                                        _ => values.first().copied().unwrap_or(""),
+                                    };
+                                    let cur = match stored {
+                                        Some(crate::core::store::StoredParamValue::Text(s)) => {
+                                            s.as_str()
+                                        }
+                                        _ => def,
+                                    };
+                                    let opts = values
+                                        .iter()
+                                        .map(|&v| SelectOption {
+                                            value: v.to_owned(),
+                                            label: v.to_owned(),
+                                            subtitle: None,
+                                        })
+                                        .collect();
+                                    let sel = values.iter().position(|&v| v == cur).unwrap_or(0);
+                                    FieldKind::Select {
+                                        options: opts,
+                                        selected: sel,
+                                    }
+                                }
+                                ParamKind::String => {
+                                    let def = match param.default {
+                                        Some(ParamDefault::Str(s)) => s,
+                                        _ => "",
+                                    };
+                                    let cur = match stored {
+                                        Some(crate::core::store::StoredParamValue::Text(s)) => {
+                                            s.clone()
+                                        }
+                                        _ => def.to_owned(),
+                                    };
+                                    FieldKind::Text {
+                                        value: cur,
+                                        placeholder: "",
+                                        multiline: false,
+                                    }
+                                }
+                                ParamKind::Path => {
+                                    let cur = match stored {
+                                        Some(crate::core::store::StoredParamValue::Text(s)) => {
+                                            s.clone()
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    FieldKind::PathPicker {
+                                        value: cur,
+                                        placeholder: "Select file...",
+                                        browse_label: "Browse...",
+                                        secondary_action: None,
+                                        status: None,
+                                    }
+                                }
+                            };
+                            fields.push(FormField {
+                                id: field_id,
+                                label: param.label,
+                                help: "",
+                                enabled: hw_enabled,
+                                kind,
+                            });
+                        }
+                    }
+                    FormSection {
+                        title: slot.label,
+                        fields,
                     }
                 })
-                .collect();
-            vec![FormSection {
-                title: "Board Expansion Slots",
-                fields,
-            }]
+                .collect()
         }
         SettingsCategory::Debug => vec![FormSection {
             title: "Execution & Remote Debugging",
@@ -1489,33 +1613,37 @@ pub fn build_wizard_sections(draft: &WizardDraft, machines: &MachineCatalog) -> 
                 .unwrap_or(0);
             let dimms = normalized_dimms(&draft.profile.hardware.dimm_mib, desc.memory.dimm_slots);
             let dimm_err = check_dimm_topology(&dimms, desc);
+            let mut fields = vec![FormField {
+                id: FieldId::CpuModel,
+                label: "Processor Model",
+                help: "",
+                enabled: Enabled::Yes,
+                kind: FieldKind::Select {
+                    options: cpu_options,
+                    selected: cpu_sel,
+                },
+            }];
+            if let Some(clock_field) =
+                cpu_clock_field(desc, draft.profile.hardware.cpu_clock_mhz, Enabled::Yes)
+            {
+                fields.push(clock_field);
+            }
+            fields.push(FormField {
+                id: FieldId::DimmSlots,
+                label: "DIMM Modules",
+                help: "",
+                enabled: Enabled::Yes,
+                kind: FieldKind::DimmEditor {
+                    dimms,
+                    allowed_dimm_mib: desc.memory.allowed_dimm_mib.to_vec(),
+                    min_total_mib: desc.memory.min_total_mib,
+                    max_total_mib: desc.memory.max_total_mib,
+                    error: dimm_err,
+                },
+            });
             vec![FormSection {
                 title: "Processor & Memory",
-                fields: vec![
-                    FormField {
-                        id: FieldId::CpuModel,
-                        label: "Processor Model",
-                        help: "",
-                        enabled: Enabled::Yes,
-                        kind: FieldKind::Select {
-                            options: cpu_options,
-                            selected: cpu_sel,
-                        },
-                    },
-                    FormField {
-                        id: FieldId::DimmSlots,
-                        label: "DIMM Modules",
-                        help: "",
-                        enabled: Enabled::Yes,
-                        kind: FieldKind::DimmEditor {
-                            dimms,
-                            allowed_dimm_mib: desc.memory.allowed_dimm_mib.to_vec(),
-                            min_total_mib: desc.memory.min_total_mib,
-                            max_total_mib: desc.memory.max_total_mib,
-                            error: dimm_err,
-                        },
-                    },
-                ],
+                fields,
             }]
         }
         WizardStep::Firmware => {
@@ -1732,6 +1860,53 @@ pub fn storage_slots(desc: &MachineDescriptor) -> Vec<&'static SlotDescriptor> {
         .iter()
         .filter(|s| s.bus == BusKind::FLOPPY || s.bus == BusKind::IDE || s.bus == BusKind::SCSI)
         .collect()
+}
+
+/// Returns all expansion and personality slots shown in `VM Settings -> Expansion Slots`.
+pub fn expansion_slots(desc: &MachineDescriptor) -> Vec<&'static SlotDescriptor> {
+    desc.slots
+        .iter()
+        .filter(|s| {
+            s.bus != BusKind::FLOPPY
+                && s.bus != BusKind::IDE
+                && s.bus != BusKind::SCSI
+                && s.bus != BusKind::ONBOARD
+        })
+        .collect()
+}
+
+fn cpu_clock_field(
+    desc: &MachineDescriptor,
+    current_mhz: Option<u32>,
+    enabled: Enabled,
+) -> Option<FormField> {
+    if desc.cpu.allowed_clocks.is_empty() {
+        return None;
+    }
+    let mhz = current_mhz.unwrap_or(desc.cpu.default_clock_mhz);
+    let options = desc
+        .cpu
+        .allowed_clocks
+        .iter()
+        .map(|opt| SelectOption {
+            value: opt.mhz.to_string(),
+            label: opt.label.to_owned(),
+            subtitle: None,
+        })
+        .collect();
+    let selected = desc
+        .cpu
+        .allowed_clocks
+        .iter()
+        .position(|opt| opt.mhz == mhz)
+        .unwrap_or(0);
+    Some(FormField {
+        id: FieldId::CpuClockMhz,
+        label: "Processor Speed",
+        help: "",
+        enabled,
+        kind: FieldKind::Select { options, selected },
+    })
 }
 
 /// Returns the board's onboard video slot and its primary compatible video device, if any.

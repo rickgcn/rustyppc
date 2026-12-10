@@ -127,10 +127,13 @@ pub const fn field_to_ctrl_id(id: FieldId) -> u32 {
             FieldId::OnboardVideoMonitor => 97,
             FieldId::NewDiskPath => 98,
             FieldId::NewDiskSizeMib => 99,
+            FieldId::CpuClockMhz => 100,
             FieldId::StorageDevice(slot) => 32 + (slot as u32) * 4,
             FieldId::StorageImage(slot) => 33 + (slot as u32) * 4,
             FieldId::StorageReadOnly(slot) => 34 + (slot as u32) * 4,
             FieldId::StorageActions(slot) => 35 + (slot as u32) * 4,
+            FieldId::ExpansionDevice(slot) => 128 + (slot as u32),
+            FieldId::ExpansionParam(slot, param) => 256 + (slot as u32) * 16 + (param as u32),
         }
 }
 
@@ -172,6 +175,7 @@ pub const fn ctrl_id_to_field(ctrl_id: u32) -> Option<FieldId> {
         Some(97) => Some(FieldId::OnboardVideoMonitor),
         Some(98) => Some(FieldId::NewDiskPath),
         Some(99) => Some(FieldId::NewDiskSizeMib),
+        Some(100) => Some(FieldId::CpuClockMhz),
         Some(n) if n >= 32 && n < 96 => {
             let slot = ((n - 32) / 4) as u8;
             match (n - 32) % 4 {
@@ -180,6 +184,11 @@ pub const fn ctrl_id_to_field(ctrl_id: u32) -> Option<FieldId> {
                 2 => Some(FieldId::StorageReadOnly(slot)),
                 _ => Some(FieldId::StorageActions(slot)),
             }
+        }
+        Some(n) if n >= 128 && n < 192 => Some(FieldId::ExpansionDevice((n - 128) as u8)),
+        Some(n) if n >= 256 && n < 512 => {
+            let off = n - 256;
+            Some(FieldId::ExpansionParam((off / 16) as u8, (off % 16) as u8))
         }
         _ => None,
     }

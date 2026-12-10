@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
-use rustyppc_machine::catalog::device::{BusKind, ParamValue};
+use rustyppc_machine::catalog::device::{BusKind, DeviceDescriptor, ParamDefault, ParamValue};
 use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
+use rustyppc_machine::catalog::personality::WHISPER_AUDIO_CARD_ID;
 use rustyppc_machine::catalog::storage::{
     ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
@@ -393,6 +394,7 @@ impl StoredSlotAttachment {
 pub struct HardwareSection {
     pub machine_id: String,
     pub cpu_model: String,
+    pub cpu_clock_mhz: Option<u32>,
     pub cpu_count: u16,
     pub dimm_mib: Vec<u32>,
     pub slots: Vec<StoredSlotAttachment>,
@@ -403,6 +405,7 @@ impl Default for HardwareSection {
         Self {
             machine_id: String::new(),
             cpu_model: String::new(),
+            cpu_clock_mhz: None,
             cpu_count: 1,
             dimm_mib: vec![128],
             slots: Vec::new(),
@@ -652,6 +655,7 @@ impl VmProfile {
             schema_version: CURRENT_SCHEMA_VERSION,
             machine_id: self.hardware.machine_id.clone(),
             cpu_model: self.hardware.cpu_model.clone(),
+            cpu_clock_mhz: self.hardware.cpu_clock_mhz,
             cpu_count: self.hardware.cpu_count,
             dimm_mib: self.hardware.dimm_mib.clone(),
             rom_size_bytes,
@@ -782,11 +786,54 @@ impl VmProfile {
             });
         }
     }
+
+    /// Replaces or clears an expansion/personality slot attachment, seeding any parameter defaults.
+    pub fn set_expansion_slot(&mut self, slot_id: &str, device: Option<&DeviceDescriptor>) {
+        self.hardware.slots.retain(|s| s.slot_id != slot_id);
+        let Some(dev) = device else {
+            return;
+        };
+        let mut params = BTreeMap::new();
+        for p in dev.params {
+            if let Some(def) = p.default {
+                let val = match def {
+                    ParamDefault::Bool(b) => StoredParamValue::Bool(b),
+                    ParamDefault::Int(i) => StoredParamValue::Int(i),
+                    ParamDefault::Str(s) => StoredParamValue::Text(s.to_owned()),
+                };
+                params.insert(p.key.to_owned(), val);
+            }
+        }
+        self.hardware.slots.push(StoredSlotAttachment {
+            slot_id: slot_id.to_owned(),
+            device_id: dev.id.0.to_owned(),
+            params,
+        });
+    }
+
+    /// Updates a single parameter on an existing slot attachment.
+    pub fn set_slot_param(&mut self, slot_id: &str, key: &str, value: StoredParamValue) {
+        if let Some(slot) = self
+            .hardware
+            .slots
+            .iter_mut()
+            .find(|s| s.slot_id == slot_id)
+        {
+            slot.params.insert(key.to_owned(), value);
+        }
+    }
 }
 
-/// Builds the default storage layout for `desc` (`floppy-0` `SuperDrive`, `ide0-master` HDD, `ide1-master` CD-ROM).
+/// Builds the default slot layout for `desc` (`personality-0`, `floppy-0`, `ide0-master`, `ide1-master`).
 pub fn default_storage_slots(desc: &MachineDescriptor) -> Vec<StoredSlotAttachment> {
     let mut out = Vec::new();
+    if let Some(slot) = desc.slots.iter().find(|s| s.bus == BusKind::PERSONALITY) {
+        out.push(StoredSlotAttachment {
+            slot_id: slot.id.to_owned(),
+            device_id: WHISPER_AUDIO_CARD_ID.0.to_owned(),
+            params: BTreeMap::new(),
+        });
+    }
     if let Some(slot) = desc.slots.iter().find(|s| s.bus == BusKind::FLOPPY) {
         let mut params = BTreeMap::new();
         params.insert("image".to_owned(), StoredParamValue::Text(String::new()));
