@@ -157,6 +157,13 @@ impl IdeDevice {
     }
 }
 
+/// Simulated hardware command completion latency for ATA/ATAPI PIO commands (50 us).
+///
+/// Prevents synchronous `INTRQ` delivery inside the guest store instruction that wrote
+/// `STATUS_CMD` or completed a PIO data phase, giving drivers time to unwind their
+/// command-issue critical section before the completion interrupt fires.
+pub const IDE_CMD_LATENCY_NS: u64 = 50_000;
+
 /// One Apple `heathrow-ata` IDE channel hosting up to two devices (Master and Slave).
 pub struct AppleIdeChannel {
     bus_id: u8,
@@ -165,6 +172,7 @@ pub struct AppleIdeChannel {
     dev_ctrl: u8,
     timing_reg: u32,
     irq_ctrl: u32,
+    irq_deadline: Option<VirtTime>,
     irq: Option<Arc<dyn IrqSink>>,
     irq_id: IrqId,
     trace: Arc<dyn TraceSink>,
@@ -185,6 +193,7 @@ impl AppleIdeChannel {
             dev_ctrl: 0,
             timing_reg: 0,
             irq_ctrl: 0,
+            irq_deadline: None,
             irq,
             irq_id,
             trace: Arc::new(NullTrace),
@@ -259,12 +268,26 @@ impl AppleIdeChannel {
         self.dev_ctrl = 0;
         self.timing_reg = 0;
         self.irq_ctrl = 0;
+        self.irq_deadline = None;
         for (idx, slot) in self.drives.iter_mut().enumerate() {
             if let Some(drive) = slot.as_mut() {
                 drive.reset(idx as u8);
             }
         }
         self.sync_irq();
+    }
+
+    /// Advances deferred command completion timers and asserts `INTRQ` once due.
+    pub fn tick(&mut self, now: VirtTime) {
+        if self.irq_deadline.is_some_and(|deadline| now >= deadline) {
+            self.irq_deadline = None;
+            self.sync_irq();
+        }
+    }
+
+    /// Next scheduled virtual-time deadline for deferred command completion, if any.
+    pub fn next_deadline(&self, _now: VirtTime) -> Option<VirtTime> {
+        self.irq_deadline
     }
 
     /// Returns `true` when the currently selected drive has an active DBDMA transfer phase.
@@ -275,13 +298,17 @@ impl AppleIdeChannel {
     }
 
     /// Reads an IDE channel register at `offset` (`0x000..=0xFFF`) in little-endian PCI order.
-    pub fn read(&mut self, offset: u64, size: AccessSize, _now: VirtTime) -> BusResult<u64> {
+    pub fn read(&mut self, offset: u64, size: AccessSize, now: VirtTime) -> BusResult<u64> {
         match offset {
             0x000..=0x003 => {
+                let was_pending = self.selected_irq_pending();
                 let Some(drive) = self.drives[self.selected].as_mut() else {
                     return Ok(0);
                 };
                 let val = drive.read_data(size.byte_len());
+                if !was_pending && self.selected_irq_pending() {
+                    self.irq_deadline = Some(now.saturating_add(IDE_CMD_LATENCY_NS));
+                }
                 self.sync_irq();
                 Ok(u64::from(val) & size.mask())
             }
@@ -302,7 +329,7 @@ impl AppleIdeChannel {
             0x200..=0x203 => read_le_word(self.timing_reg, offset, size),
             0x300..=0x303 => {
                 let mut reg_val = self.irq_ctrl & !0x4000_0000;
-                if self.selected_irq_pending() {
+                if self.irq_deadline.is_none() && self.selected_irq_pending() {
                     reg_val |= 0x4000_0000;
                 }
                 read_le_word(reg_val, offset, size)
@@ -325,9 +352,13 @@ impl AppleIdeChannel {
         let byte = value as u8;
         match offset {
             0x000..=0x003 => {
+                let was_pending = self.selected_irq_pending();
                 if let Some(drive) = self.drives[self.selected].as_mut() {
                     drive.write_data(size.byte_len(), value as u32);
                     let dma_active = matches!(drive.phase(), TransferPhase::Dma(_));
+                    if !was_pending && self.selected_irq_pending() {
+                        self.irq_deadline = Some(now.saturating_add(IDE_CMD_LATENCY_NS));
+                    }
                     self.sync_irq();
                     return Ok(dma_active);
                 }
@@ -393,6 +424,11 @@ impl AppleIdeChannel {
                 } else {
                     false
                 };
+                self.irq_deadline = if self.selected_irq_pending() {
+                    Some(now.saturating_add(IDE_CMD_LATENCY_NS))
+                } else {
+                    None
+                };
                 self.sync_irq();
                 Ok(dma_active)
             }
@@ -402,6 +438,7 @@ impl AppleIdeChannel {
                 self.dev_ctrl = byte;
                 if prev_srst && !next_srst {
                     self.selected = 0;
+                    self.irq_deadline = None;
                     for (idx, slot) in self.drives.iter_mut().enumerate() {
                         if let Some(drive) = slot.as_mut() {
                             drive.reset(idx as u8);
@@ -435,17 +472,16 @@ impl AppleIdeChannel {
             // Unpopulated slot: return 0x00 (BSY=0, DRDY=0) so probes never spin on BSY.
             return 0x00;
         };
+        if srst || self.irq_deadline.is_some() {
+            return status::BSY;
+        }
         if clear_irq {
             drive.clear_irq();
             self.sync_irq();
         }
-        if srst {
-            status::BSY
-        } else {
-            self.drives[self.selected]
-                .as_ref()
-                .map_or(0x00, |d| d.task_file().status)
-        }
+        self.drives[self.selected]
+            .as_ref()
+            .map_or(0x00, |d| d.task_file().status)
     }
 
     fn selected_irq_pending(&self) -> bool {
@@ -459,7 +495,7 @@ impl AppleIdeChannel {
             return;
         };
         let enabled = (self.dev_ctrl & dev_ctrl::NIEN) == 0;
-        let high = enabled && self.selected_irq_pending();
+        let high = enabled && self.irq_deadline.is_none() && self.selected_irq_pending();
         irq.set_level(self.irq_id, high);
     }
 }
@@ -509,6 +545,7 @@ impl Snapshotable for AppleIdeChannel {
         writer.write_u8(self.dev_ctrl)?;
         writer.write_u32(self.timing_reg)?;
         writer.write_u32(self.irq_ctrl)?;
+        writer.write_u64(self.irq_deadline.map_or(u64::MAX, VirtTime::as_nanos))?;
         for slot in &self.drives {
             match slot {
                 None => writer.write_u8(0)?,
@@ -543,6 +580,8 @@ impl Snapshotable for AppleIdeChannel {
         self.dev_ctrl = reader.read_u8()?;
         self.timing_reg = reader.read_u32()?;
         self.irq_ctrl = reader.read_u32()?;
+        let deadline_ns = reader.read_u64()?;
+        self.irq_deadline = (deadline_ns != u64::MAX).then(|| VirtTime::from_nanos(deadline_ns));
 
         for slot in &mut self.drives {
             let tag = reader.read_u8()?;
@@ -753,5 +792,162 @@ mod tests {
             .unwrap();
         assert_eq!(got, payload);
         assert_eq!(ch.total_io_ops(), 2);
+    }
+
+    #[test]
+    fn deferred_pio_irq_masks_status_until_deadline_and_survives_snapshot() {
+        struct MemSnap {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl SnapshotWriter for MemSnap {
+            fn write_bool(&mut self, v: bool) -> SnapshotResult<()> {
+                self.write_u8(u8::from(v))
+            }
+            fn write_u8(&mut self, v: u8) -> SnapshotResult<()> {
+                self.data.push(v);
+                Ok(())
+            }
+            fn write_u16(&mut self, v: u16) -> SnapshotResult<()> {
+                self.data.extend_from_slice(&v.to_le_bytes());
+                Ok(())
+            }
+            fn write_u32(&mut self, v: u32) -> SnapshotResult<()> {
+                self.data.extend_from_slice(&v.to_le_bytes());
+                Ok(())
+            }
+            fn write_u64(&mut self, v: u64) -> SnapshotResult<()> {
+                self.data.extend_from_slice(&v.to_le_bytes());
+                Ok(())
+            }
+            fn write_i64(&mut self, v: i64) -> SnapshotResult<()> {
+                self.data.extend_from_slice(&v.to_le_bytes());
+                Ok(())
+            }
+            fn write_bytes(&mut self, d: &[u8]) -> SnapshotResult<()> {
+                self.write_u32(d.len() as u32)?;
+                self.data.extend_from_slice(d);
+                Ok(())
+            }
+        }
+        impl SnapshotReader for MemSnap {
+            fn read_bool(&mut self) -> SnapshotResult<bool> {
+                Ok(self.read_u8()? != 0)
+            }
+            fn read_u8(&mut self) -> SnapshotResult<u8> {
+                let mut b = [0u8; 1];
+                self.read_exact(&mut b)?;
+                Ok(b[0])
+            }
+            fn read_u16(&mut self) -> SnapshotResult<u16> {
+                let mut b = [0u8; 2];
+                self.read_exact(&mut b)?;
+                Ok(u16::from_le_bytes(b))
+            }
+            fn read_u32(&mut self) -> SnapshotResult<u32> {
+                let mut b = [0u8; 4];
+                self.read_exact(&mut b)?;
+                Ok(u32::from_le_bytes(b))
+            }
+            fn read_u64(&mut self) -> SnapshotResult<u64> {
+                let mut b = [0u8; 8];
+                self.read_exact(&mut b)?;
+                Ok(u64::from_le_bytes(b))
+            }
+            fn read_i64(&mut self) -> SnapshotResult<i64> {
+                let mut b = [0u8; 8];
+                self.read_exact(&mut b)?;
+                Ok(u64::from_le_bytes(b) as i64)
+            }
+            fn read_exact(&mut self, dst: &mut [u8]) -> SnapshotResult<()> {
+                let end = self.pos + dst.len();
+                let s = self
+                    .data
+                    .get(self.pos..end)
+                    .ok_or(SnapshotError::UnexpectedEof)?;
+                dst.copy_from_slice(s);
+                self.pos = end;
+                Ok(())
+            }
+            fn read_bytes(&mut self) -> SnapshotResult<Vec<u8>> {
+                let len = self.read_u32()? as usize;
+                let mut out = vec![0u8; len];
+                self.read_exact(&mut out)?;
+                Ok(out)
+            }
+        }
+
+        let make_channel = || {
+            let irq = Arc::new(HeathrowIrq::new());
+            let irq_sink: Arc<dyn IrqSink> = irq.clone();
+            let disk = AtaDisk::new(Box::new(MemoryBlock::new(
+                4 * ATA_SECTOR_SIZE,
+                ATA_SECTOR_SIZE as u32,
+                false,
+            )));
+            let ch = AppleIdeChannel::new(
+                0,
+                [Some(IdeDevice::Disk(disk)), None],
+                Some(irq_sink),
+                line::IDE0,
+            );
+            (ch, irq)
+        };
+
+        let (mut ch, irq) = make_channel();
+        let t0 = VirtTime::from_nanos(1_000);
+        ch.write(reg::STATUS_CMD, AccessSize::U8, 0xEC, t0).unwrap();
+
+        // Before deadline: BSY is reported, IRQ is masked, and irq_ctrl bit 30 is 0.
+        assert_eq!(ch.read(reg::STATUS_CMD, AccessSize::U8, t0).unwrap(), 0x80);
+        assert_eq!(
+            irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::IDE0.0),
+            0
+        );
+        assert_eq!(
+            ch.read(0x300, AccessSize::U32, t0).unwrap() & 0x4000_0000,
+            0
+        );
+        let deadline = ch.next_deadline(t0).expect("deferred IDE deadline");
+        assert_eq!(deadline, t0.saturating_add(IDE_CMD_LATENCY_NS));
+
+        // Round-trip snapshot while deferred and verify completion fires at deadline.
+        let mut snap = MemSnap {
+            data: Vec::new(),
+            pos: 0,
+        };
+        ch.save_state(&mut snap).unwrap();
+
+        let (mut restored, restored_irq) = make_channel();
+        restored
+            .load_state(ch.snapshot_version(), &mut snap)
+            .unwrap();
+        assert_eq!(restored.next_deadline(t0), Some(deadline));
+        assert_eq!(
+            restored.read(reg::STATUS_CMD, AccessSize::U8, t0).unwrap(),
+            0x80
+        );
+
+        restored.tick(deadline);
+        assert_eq!(restored.next_deadline(deadline), None);
+        assert_ne!(
+            restored_irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::IDE0.0),
+            0
+        );
+        assert_ne!(
+            restored.read(0x300, AccessSize::U32, deadline).unwrap() & 0x4000_0000,
+            0
+        );
+        // Reading Status returns DRDY|DSC|DRQ (0x58) and clears the IDE0 IRQ line.
+        assert_eq!(
+            restored
+                .read(reg::STATUS_CMD, AccessSize::U8, deadline)
+                .unwrap(),
+            0x58
+        );
+        assert_eq!(
+            restored_irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::IDE0.0),
+            0
+        );
     }
 }

@@ -569,6 +569,17 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
         u32::from(CMD_MEM_ENABLE | CMD_BUS_MASTER),
     );
 
+    let mut now = VirtTime::ZERO;
+    let advance_ide = |grackle: &Grackle, now: &mut VirtTime| {
+        let deadline = grackle
+            .next_deadline(*now)
+            .expect("scheduled IDE completion deadline");
+        assert!(deadline > *now);
+        *now = deadline;
+        grackle.set_now(*now);
+        grackle.tick(*now);
+    };
+
     // 1. IDE0 Master PIO IDENTIFY DEVICE via 60x BE -> Grackle -> Heathrow (+0x20000).
     heathrow_write_u8(
         &mut pci_mem,
@@ -576,7 +587,14 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
         0x00,
     );
     heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xEC);
-    // Heathrow IRQ 13 (IDE0) is latched in EVENTS low bank.
+    // Completion is deferred over virtual time (no synchronous IRQ before the deadline).
+    assert_eq!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
+    assert_eq!(
+        heathrow_read_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD),
+        0x80
+    );
+    advance_ide(&grackle, &mut now);
+    // Heathrow IRQ 13 (IDE0) is latched in EVENTS low bank once the command latency elapses.
     assert_ne!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
     // Reading Status clears IDE0 IRQ line.
     assert_eq!(
@@ -633,6 +651,12 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
         0x40,
     );
     heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xCA);
+    // DMA completion is deferred until the scheduled deadline fires.
+    assert_eq!(
+        heathrow_read_le32(&mut pci_mem, 0x20) & ((1 << 2) | (1 << 13)),
+        0
+    );
+    advance_ide(&grackle, &mut now);
 
     // Both DBDMA Ch 11 (IRQ 2) and IDE0 (IRQ 13) fired on completion.
     let ev_low = heathrow_read_le32(&mut pci_mem, 0x20);
@@ -658,8 +682,9 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
         0x40,
     );
     heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xC8);
-    // Starting DBDMA AFTER writing IDE command also completes immediately.
+    // Starting DBDMA AFTER writing IDE command also completes at the scheduled deadline.
     heathrow_write_le32(&mut pci_mem, ch11_base + dma_reg::CHANNEL_CONTROL, run_wake);
+    advance_ide(&grackle, &mut now);
 
     let mut read_back = vec![0u8; 1024];
     ram.read_bytes(PhysAddr::from_u32(0x3000), &mut read_back)
@@ -705,6 +730,7 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
             )
             .unwrap();
     }
+    advance_ide(&grackle, &mut now);
     let ev_cd = heathrow_read_le32(&mut pci_mem, 0x20);
     assert_ne!(ev_cd & (1 << 3), 0);
     assert_ne!(ev_cd & (1 << 14), 0);

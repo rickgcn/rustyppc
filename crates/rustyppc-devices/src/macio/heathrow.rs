@@ -50,7 +50,7 @@ use crate::pmu::PowerSink;
 use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE, ViaCuda};
 use crate::serial::z8530::{Channel, Z8530};
 use crate::serial::{NullSerial, SerialBackend};
-use crate::storage::apple_ide::{AppleIdeChannel, IdeDevice};
+use crate::storage::apple_ide::{AppleIdeChannel, IDE_CMD_LATENCY_NS, IdeDevice};
 
 /// Standard PCI slot for Apple Heathrow on Gossamer (`00:10.0`).
 pub const HEATHROW_PCI_ADDR: PciAddress = PciAddress {
@@ -173,6 +173,7 @@ pub struct Heathrow {
     via_cuda: ViaCuda,
     ide0: Arc<Mutex<AppleIdeChannel>>,
     ide1: Arc<Mutex<AppleIdeChannel>>,
+    ide_dma_deadline: [Option<VirtTime>; 2],
     nvram: Arc<Mutex<HeathrowNvram>>,
     trace: Arc<dyn TraceSink>,
 }
@@ -252,6 +253,7 @@ impl Heathrow {
             via_cuda,
             ide0: Arc::new(Mutex::new(ide0)),
             ide1: Arc::new(Mutex::new(ide1)),
+            ide_dma_deadline: [None, None],
             nvram,
             trace: cfg.trace,
         }
@@ -532,7 +534,17 @@ impl PciDevice for Heathrow {
                     .dbdma
                     .write(offset - offset::DBDMA_START, size, value)?
                 {
-                    self.step_dbdma_channel(ch_idx);
+                    match ch_idx {
+                        dbdma_channel::IDE0 => {
+                            self.ide_dma_deadline[0] =
+                                Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
+                        }
+                        dbdma_channel::IDE1 => {
+                            self.ide_dma_deadline[1] =
+                                Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
+                        }
+                        _ => self.step_dbdma_channel(ch_idx),
+                    }
                 }
                 Ok(())
             }
@@ -559,7 +571,7 @@ impl PciDevice for Heathrow {
                     self.now,
                 )?;
                 if dma_ready {
-                    self.step_dbdma_channel(dbdma_channel::IDE0);
+                    self.ide_dma_deadline[0] = Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
                 }
                 Ok(())
             }
@@ -571,7 +583,7 @@ impl PciDevice for Heathrow {
                     self.now,
                 )?;
                 if dma_ready {
-                    self.step_dbdma_channel(dbdma_channel::IDE1);
+                    self.ide_dma_deadline[1] = Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
                 }
                 Ok(())
             }
@@ -598,6 +610,7 @@ impl PciDevice for Heathrow {
         self.via_cuda.reset(self.now);
         self.ide0.lock().unwrap().reset();
         self.ide1.lock().unwrap().reset();
+        self.ide_dma_deadline = [None, None];
     }
 
     fn tick(&mut self, now: VirtTime) {
@@ -605,10 +618,27 @@ impl PciDevice for Heathrow {
         self.scc.set_now(now);
         self.via_cuda.tick(now);
         self.scc.poll_rx();
+        self.ide0.lock().unwrap().tick(now);
+        self.ide1.lock().unwrap().tick(now);
+        if self.ide_dma_deadline[0].is_some_and(|deadline| now >= deadline) {
+            self.ide_dma_deadline[0] = None;
+            self.step_dbdma_channel(dbdma_channel::IDE0);
+        }
+        if self.ide_dma_deadline[1].is_some_and(|deadline| now >= deadline) {
+            self.ide_dma_deadline[1] = None;
+            self.step_dbdma_channel(dbdma_channel::IDE1);
+        }
     }
 
     fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
-        self.via_cuda.next_deadline(now)
+        let candidates = [
+            self.via_cuda.next_deadline(now),
+            self.ide0.lock().unwrap().next_deadline(now),
+            self.ide1.lock().unwrap().next_deadline(now),
+            self.ide_dma_deadline[0],
+            self.ide_dma_deadline[1],
+        ];
+        candidates.into_iter().flatten().min()
     }
 }
 
@@ -640,6 +670,9 @@ impl Snapshotable for Heathrow {
         writer.write_u32(ide1.snapshot_version())?;
         ide1.save_state(writer)?;
         drop(ide1);
+        for deadline in self.ide_dma_deadline {
+            writer.write_u64(deadline.map_or(u64::MAX, VirtTime::as_nanos))?;
+        }
         let nvram = self.nvram.lock().unwrap();
         writer.write_u32(nvram.snapshot_version())?;
         nvram.save_state(writer)
@@ -671,6 +704,10 @@ impl Snapshotable for Heathrow {
         self.ide0.lock().unwrap().load_state(ide0_ver, reader)?;
         let ide1_ver = reader.read_u32()?;
         self.ide1.lock().unwrap().load_state(ide1_ver, reader)?;
+        for slot in &mut self.ide_dma_deadline {
+            let ns = reader.read_u64()?;
+            *slot = (ns != u64::MAX).then(|| VirtTime::from_nanos(ns));
+        }
         let nvram_ver = reader.read_u32()?;
         self.nvram.lock().unwrap().load_state(nvram_ver, reader)
     }
