@@ -123,6 +123,8 @@ pub const fn field_to_ctrl_id(id: FieldId) -> u32 {
             FieldId::EthConnected => 28,
             FieldId::EthMac => 29,
             FieldId::EthActions => 30,
+            FieldId::OnboardVideoVram => 96,
+            FieldId::OnboardVideoMonitor => 97,
             FieldId::StorageDevice(slot) => 32 + (slot as u32) * 4,
             FieldId::StorageImage(slot) => 33 + (slot as u32) * 4,
             FieldId::StorageReadOnly(slot) => 34 + (slot as u32) * 4,
@@ -164,6 +166,8 @@ pub const fn ctrl_id_to_field(ctrl_id: u32) -> Option<FieldId> {
         Some(28) => Some(FieldId::EthConnected),
         Some(29) => Some(FieldId::EthMac),
         Some(30) => Some(FieldId::EthActions),
+        Some(96) => Some(FieldId::OnboardVideoVram),
+        Some(97) => Some(FieldId::OnboardVideoMonitor),
         Some(n) if n >= 32 && n < 96 => {
             let slot = ((n - 32) / 4) as u8;
             match (n - 32) % 4 {

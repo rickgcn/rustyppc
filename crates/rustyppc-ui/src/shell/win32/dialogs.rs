@@ -1399,6 +1399,7 @@ fn category_icon(cat: SettingsCategory) -> &'static str {
         SettingsCategory::General => "\u{E946}",        // Info
         SettingsCategory::System => "\u{E950}",         // Component / CPU
         SettingsCategory::Firmware => "\u{E7F1}",       // ROM / Memory card
+        SettingsCategory::Display => "\u{E7F4}",        // Monitor
         SettingsCategory::Storage => "\u{EDA2}",        // HardDrive
         SettingsCategory::Network => "\u{E839}",        // Ethernet / Network
         SettingsCategory::Devices => "\u{E756}",        // CommandPrompt

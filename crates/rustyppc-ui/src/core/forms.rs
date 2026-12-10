@@ -7,7 +7,10 @@
 use std::fs;
 use std::path::Path;
 
-use rustyppc_machine::catalog::device::{BusKind, DeviceCatalog};
+use rustyppc_devices::video::monitor::MonitorPreset;
+use rustyppc_machine::catalog::device::{
+    BusKind, DeviceCatalog, DeviceCategory, DeviceDescriptor, ParamDefault, ParamKind,
+};
 use rustyppc_machine::catalog::machine::{MachineCatalog, MachineDescriptor, SlotDescriptor};
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::validate::validate_spec;
@@ -53,6 +56,8 @@ pub enum FieldId {
     SerialABackend,
     SerialATcpPort,
     SerialALogPath,
+    OnboardVideoVram,
+    OnboardVideoMonitor,
     FastIdle,
     GdbPort,
     NvramState,
@@ -217,6 +222,7 @@ pub enum SettingsCategory {
     General,
     System,
     Firmware,
+    Display,
     Storage,
     Network,
     Devices,
@@ -225,10 +231,11 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::System,
         Self::Firmware,
+        Self::Display,
         Self::Storage,
         Self::Network,
         Self::Devices,
@@ -241,6 +248,7 @@ impl SettingsCategory {
             Self::General => "General",
             Self::System => "System",
             Self::Firmware => "Firmware & NVRAM",
+            Self::Display => "Display",
             Self::Storage => "Storage",
             Self::Network => "Network",
             Self::Devices => "Serial Devices",
@@ -941,6 +949,77 @@ pub fn build_settings_sections(
                 },
             ]
         }
+        SettingsCategory::Display => {
+            if let Some((slot, dev)) = desc.and_then(|d| onboard_video_device(d, devices)) {
+                let mut video_fields = vec![FormField {
+                    id: FieldId::MachineBoard,
+                    label: "Graphics Controller",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::ReadOnly {
+                        value: dev.name.to_owned(),
+                    },
+                }];
+                if let Some((vram_vals, vram_def)) = enum_param_choices(dev, "vram_mib") {
+                    let current = draft
+                        .slot_text_param(slot.id, "vram_mib")
+                        .unwrap_or(vram_def);
+                    let options = vram_vals
+                        .iter()
+                        .map(|&v| SelectOption {
+                            value: v.to_owned(),
+                            label: format!("{v} MiB"),
+                            subtitle: None,
+                        })
+                        .collect();
+                    let selected = vram_vals.iter().position(|&v| v == current).unwrap_or(0);
+                    video_fields.push(FormField {
+                        id: FieldId::OnboardVideoVram,
+                        label: "Video Memory (VRAM)",
+                        help: "",
+                        enabled: hw_enabled,
+                        kind: FieldKind::Select { options, selected },
+                    });
+                }
+                if let Some((mon_vals, mon_def)) = enum_param_choices(dev, "monitor") {
+                    let current = draft.slot_text_param(slot.id, "monitor").unwrap_or(mon_def);
+                    let options = mon_vals
+                        .iter()
+                        .map(|&v| SelectOption {
+                            value: v.to_owned(),
+                            label: MonitorPreset::from_id(v)
+                                .map_or_else(|| v.to_owned(), |m| m.label().to_owned()),
+                            subtitle: None,
+                        })
+                        .collect();
+                    let selected = mon_vals.iter().position(|&v| v == current).unwrap_or(0);
+                    video_fields.push(FormField {
+                        id: FieldId::OnboardVideoMonitor,
+                        label: "Attached Monitor",
+                        help: "",
+                        enabled: hw_enabled,
+                        kind: FieldKind::Select { options, selected },
+                    });
+                }
+                vec![FormSection {
+                    title: "Onboard Display & Video",
+                    fields: video_fields,
+                }]
+            } else {
+                vec![FormSection {
+                    title: "Onboard Display & Video",
+                    fields: vec![FormField {
+                        id: FieldId::MachineBoard,
+                        label: "Graphics Controller",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ReadOnly {
+                            value: "No onboard video controller declared by this board.".to_owned(),
+                        },
+                    }],
+                }]
+            }
+        }
         SettingsCategory::Storage => {
             let Some(desc) = desc else {
                 return Vec::new();
@@ -1264,7 +1343,7 @@ pub fn build_settings_sections(
             let fields = desc
                 .slots
                 .iter()
-                .filter(|slot| slot.bus != BusKind::IDE)
+                .filter(|slot| slot.bus != BusKind::IDE && slot.bus != BusKind::ONBOARD)
                 .map(|slot| {
                     let compat = devices.compatible_for_slot(slot.bus, slot.allowed_categories);
                     let value = if compat.is_empty() {
@@ -1545,6 +1624,37 @@ pub fn ide_slots(desc: &MachineDescriptor) -> Vec<&'static SlotDescriptor> {
         .iter()
         .filter(|s| s.bus == BusKind::IDE)
         .collect()
+}
+
+/// Returns the board's onboard video slot and its primary compatible video device, if any.
+pub fn onboard_video_device(
+    desc: &MachineDescriptor,
+    devices: &DeviceCatalog,
+) -> Option<(&'static SlotDescriptor, &'static DeviceDescriptor)> {
+    let slot = desc.slots.iter().find(|s| {
+        s.bus == BusKind::ONBOARD && s.allowed_categories.contains(&DeviceCategory::Video)
+    })?;
+    let dev = devices
+        .compatible_for_slot(slot.bus, slot.allowed_categories)
+        .into_iter()
+        .next()?;
+    Some((slot, dev))
+}
+
+/// Extracts allowed enum choices and default value for a `ParamKind::Enum` device parameter.
+pub fn enum_param_choices(
+    dev: &'static DeviceDescriptor,
+    key: &str,
+) -> Option<(&'static [&'static str], &'static str)> {
+    let param = dev.params.iter().find(|p| p.key == key)?;
+    let ParamKind::Enum(values) = param.kind else {
+        return None;
+    };
+    let default = match param.default {
+        Some(ParamDefault::Str(s)) => s,
+        _ => values.first().copied().unwrap_or(""),
+    };
+    Some((values, default))
 }
 
 fn storage_image_status(path: Option<&Path>, is_cdrom: bool) -> FieldStatus {

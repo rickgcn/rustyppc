@@ -1338,7 +1338,7 @@ fn render_hardware_card(
         row0,
         col_w,
         "Display",
-        "Integrated Video (Mach64)",
+        &summary.display_summary,
     );
     draw_kv_row(
         canvas,

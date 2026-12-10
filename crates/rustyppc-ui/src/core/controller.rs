@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use rustyppc_debug::trace::TraceFilter;
 use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
+use rustyppc_devices::video::monitor::MonitorPreset;
 use rustyppc_machine::catalog::machine::MachineFamily;
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_vmm::display::DisplayViewport;
@@ -310,6 +311,7 @@ pub struct MachineSummary {
     pub rom_status_text: String,
     pub nvram_summary: String,
     pub pram_summary: String,
+    pub display_summary: String,
     pub serial_summary: String,
     pub network_summary: String,
     pub mac_address: String,
@@ -1067,6 +1069,7 @@ impl AppController {
             rom_status_text,
             nvram_summary: file_summary(&self.library.nvram_path(slug)),
             pram_summary: file_summary(&self.library.pram_path(slug)),
+            display_summary: self.format_display_summary(profile),
             serial_summary: profile.devices.serial_a.backend.label().to_owned(),
             network_summary: self.format_network_summary(profile),
             mac_address: profile.devices.ethernet.mac_address.clone(),
@@ -2158,6 +2161,28 @@ impl AppController {
             (FieldId::SerialALogPath, FieldValue::Text(path)) => {
                 st.profile.devices.serial_a.log_path = path;
             }
+            (FieldId::OnboardVideoVram, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && let Some((slot, dev)) =
+                        forms::onboard_video_device(desc, self.runtime.vmm().device_catalog())
+                    && let Some((values, _)) = forms::enum_param_choices(dev, "vram_mib")
+                    && let Some(&val) = values.get(idx)
+                {
+                    st.profile
+                        .set_slot_text_param(slot.id, dev.id.0, "vram_mib", val.to_owned());
+                }
+            }
+            (FieldId::OnboardVideoMonitor, FieldValue::Index(idx)) => {
+                if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
+                    && let Some((slot, dev)) =
+                        forms::onboard_video_device(desc, self.runtime.vmm().device_catalog())
+                    && let Some((values, _)) = forms::enum_param_choices(dev, "monitor")
+                    && let Some(&val) = values.get(idx)
+                {
+                    st.profile
+                        .set_slot_text_param(slot.id, dev.id.0, "monitor", val.to_owned());
+                }
+            }
             (FieldId::EthSwitch, FieldValue::Index(idx)) => {
                 st.profile.devices.ethernet.switch_id = if idx == 0 {
                     None
@@ -2692,6 +2717,43 @@ impl AppController {
         self.status_message = format!("Ejected disc from {slot_id}.");
     }
 
+    fn format_display_summary(&self, profile: &VmProfile) -> String {
+        let Some(desc) = self
+            .runtime
+            .vmm()
+            .machine_catalog()
+            .get(&profile.hardware.machine_id)
+        else {
+            return "Integrated Video".to_owned();
+        };
+        let Some((slot, dev)) =
+            forms::onboard_video_device(desc, self.runtime.vmm().device_catalog())
+        else {
+            return "Integrated Video".to_owned();
+        };
+        let vram = profile
+            .slot_text_param(slot.id, "vram_mib")
+            .or_else(|| forms::enum_param_choices(dev, "vram_mib").map(|(_, default)| default));
+        let monitor = profile
+            .slot_text_param(slot.id, "monitor")
+            .or_else(|| forms::enum_param_choices(dev, "monitor").map(|(_, default)| default));
+        let monitor_short = monitor.map(|id| match MonitorPreset::from_id(id) {
+            Some(MonitorPreset::DdcMultisync) => "DDC",
+            Some(MonitorPreset::AppleMs20) => "MS 20\"",
+            Some(MonitorPreset::AppleMs17) => "MS 17\"",
+            Some(MonitorPreset::Apple13Rgb) => "13\" RGB",
+            Some(MonitorPreset::VgaMultisync) => "VGA",
+            Some(MonitorPreset::None) => "Headless",
+            None => id,
+        });
+        match (vram, monitor_short) {
+            (Some(v), Some(m)) => format!("{} · {v} MiB · {m}", dev.name),
+            (Some(v), None) => format!("{} · {v} MiB", dev.name),
+            (None, Some(m)) => format!("{} · {m}", dev.name),
+            (None, None) => dev.name.to_owned(),
+        }
+    }
+
     fn format_network_summary(&self, profile: &VmProfile) -> String {
         let Some(ref sw_id) = profile.devices.ethernet.switch_id else {
             return "Not connected".to_owned();
@@ -2848,6 +2910,7 @@ mod tests {
                 assert_eq!(sum.name, "G3 Test Box");
                 assert_eq!(sum.ram_mib, 256);
                 assert_eq!(sum.dimm_mib, vec![128, 128, 0]);
+                assert_eq!(sum.display_summary, "ATI 3D RAGE PRO · 6 MiB · DDC");
             }
             other => panic!("expected Summary view, got {other:?}"),
         }
@@ -2974,8 +3037,18 @@ mod tests {
             other => panic!("expected Summary view, got {other:?}"),
         }
 
-        // Settings editor updates Storage (create sparse disk) and Debug.fast_idle and persists.
+        // Settings editor updates Display (VRAM & Monitor), Storage (create sparse disk), and Debug.fast_idle.
         let _ = ctrl.apply(AppAction::Command(CommandId::OpenVmSettings));
+        let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Display));
+        assert_eq!(ctrl.settings_sections().len(), 1);
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::OnboardVideoVram,
+            FieldValue::Index(1), // 4 MiB
+        ));
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::OnboardVideoMonitor,
+            FieldValue::Index(2), // Apple Multiple Scan 17"
+        ));
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Storage));
         assert_eq!(ctrl.settings_sections().len(), 4);
         let new_disk = root.join("test-hdd.img");
@@ -2994,6 +3067,24 @@ mod tests {
         ));
         let eff = ctrl.apply(AppAction::SettingsSave);
         assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::MachineSettings)));
+        assert_eq!(
+            ctrl.selected_profile()
+                .unwrap()
+                .slot_text_param("onboard-video", "vram_mib"),
+            Some("4")
+        );
+        assert_eq!(
+            ctrl.selected_profile()
+                .unwrap()
+                .slot_text_param("onboard-video", "monitor"),
+            Some("apple-ms17")
+        );
+        match ctrl.right_pane() {
+            RightPaneView::Summary(sum) => {
+                assert_eq!(sum.display_summary, "ATI 3D RAGE PRO · 4 MiB · MS 17\"");
+            }
+            other => panic!("expected Summary view, got {other:?}"),
+        }
         assert_eq!(
             ctrl.selected_profile()
                 .unwrap()

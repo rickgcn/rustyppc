@@ -732,6 +732,43 @@ impl VmProfile {
             .find(|s| s.device_id == ATAPI_CDROM_ID.0)
             .map(|s| s.slot_id.as_str())
     }
+
+    /// Returns the stored text parameter `key` on `slot_id`, if present.
+    pub fn slot_text_param(&self, slot_id: &str, key: &str) -> Option<&str> {
+        self.slot_attachment(slot_id)
+            .and_then(|s| match s.params.get(key) {
+                Some(StoredParamValue::Text(v)) => Some(v.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Upserts a single text parameter `key` on `slot_id`, creating the slot entry if absent.
+    pub fn set_slot_text_param(
+        &mut self,
+        slot_id: &str,
+        device_id: &str,
+        key: &str,
+        value: String,
+    ) {
+        if let Some(slot) = self
+            .hardware
+            .slots
+            .iter_mut()
+            .find(|s| s.slot_id == slot_id)
+        {
+            slot.device_id = device_id.to_owned();
+            slot.params
+                .insert(key.to_owned(), StoredParamValue::Text(value));
+        } else {
+            let mut params = BTreeMap::new();
+            params.insert(key.to_owned(), StoredParamValue::Text(value));
+            self.hardware.slots.push(StoredSlotAttachment {
+                slot_id: slot_id.to_owned(),
+                device_id: device_id.to_owned(),
+                params,
+            });
+        }
+    }
 }
 
 /// Builds the default IDE storage layout for `desc` (`ide0-master` HDD + `ide1-master` CD-ROM).
