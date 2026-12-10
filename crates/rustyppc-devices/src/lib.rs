@@ -11,6 +11,7 @@ pub mod i2c;
 pub mod input;
 pub mod irq;
 pub mod macio;
+pub mod net;
 pub mod pci;
 pub mod pmu;
 pub mod serial;

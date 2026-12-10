@@ -51,16 +51,18 @@ pub mod line {
     pub const PCI_SLOT_A: IrqId = IrqId(23);
     pub const PCI_SLOT_B: IrqId = IrqId(24);
     pub const PCI_SLOT_C: IrqId = IrqId(25);
-    pub const BMAC_RX: IrqId = IrqId(33);
-    pub const BMAC_TX: IrqId = IrqId(42);
+    pub const BMAC_TX_DMA: IrqId = IrqId(32);
+    pub const BMAC_RX_DMA: IrqId = IrqId(33);
+    pub const BMAC: IrqId = IrqId(42);
 }
 
-/// Default level-triggered bitmasks for Heathrow (`IRQ 12..=31` in low bank, `IRQ 32..=63` in high bank).
+/// Default level-triggered bitmasks for Heathrow (`IRQ 12..=31` in low bank, `IRQ 34..=63` in high bank).
 ///
-/// Low IRQs `0..=11` correspond to internal DBDMA/edge sources; device and PCI lines `12..=63`
-/// are level-sensitive and remain latched in `EVENTS` while their input wire stays asserted.
+/// Low IRQs `0..=11` and high IRQs `32..=33` (`BMAC_TX`/`BMAC_RX`) correspond to internal
+/// DBDMA/edge sources; device and PCI lines `12..=31` and `34..=63` are level-sensitive and
+/// remain latched in `EVENTS` while their input wire stays asserted.
 pub const DEFAULT_LEVEL_MASK_LOW: u32 = 0xFFFF_F000;
-pub const DEFAULT_LEVEL_MASK_HIGH: u32 = 0xFFFF_FFFF;
+pub const DEFAULT_LEVEL_MASK_HIGH: u32 = 0xFFFF_FFFC;
 
 #[derive(Debug)]
 struct IrqBank {
@@ -432,12 +434,12 @@ mod tests {
         pic.write_reg(0x28, AccessSize::U32, 1 << 2).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
 
-        // High bank IRQ 42 (BMAC_TX -> bit 10 in high bank 0x10..0x1C).
-        pic.raise(line::BMAC_TX);
+        // High bank IRQ 42 (BMAC -> bit 10 in high bank 0x10..0x1C).
+        pic.raise(line::BMAC);
         pic.write_reg(0x14, AccessSize::U32, 1 << 10).unwrap();
         assert!(pic.is_pending_for(CpuId(0)));
-        assert_eq!(pic.acknowledge(CpuId(0)), Some(line::BMAC_TX));
-        pic.lower(line::BMAC_TX);
+        assert_eq!(pic.acknowledge(CpuId(0)), Some(line::BMAC));
+        pic.lower(line::BMAC);
         assert!(!pic.is_pending_for(CpuId(0)));
     }
 
