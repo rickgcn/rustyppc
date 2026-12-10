@@ -75,6 +75,8 @@ pub struct VmTelemetry {
     pub mips_x10: u32,
     /// Cumulative completed storage I/O operations across attached block controllers.
     pub storage_io_ops: u64,
+    /// Cumulative Ethernet frames transmitted or received across attached NICs.
+    pub net_io_ops: u64,
 }
 
 /// Result returned by [`crate::handle::VmHandle::gdb_feed`].

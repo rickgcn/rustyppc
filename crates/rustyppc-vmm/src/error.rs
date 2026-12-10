@@ -32,6 +32,8 @@ pub enum VmmError {
     VmNotFound(u64),
     /// Host storage image open, lock, creation, or runtime media hot-swap failed.
     Storage(String),
+    /// Virtual switch or guest network attachment operation failed.
+    Network(String),
     /// Target VM worker thread has already exited.
     WorkerDisconnected,
 }
@@ -62,6 +64,7 @@ impl fmt::Display for VmmError {
             ),
             Self::VmNotFound(id) => write!(f, "VM instance {id} not found"),
             Self::Storage(reason) => write!(f, "storage error: {reason}"),
+            Self::Network(reason) => write!(f, "network error: {reason}"),
             Self::WorkerDisconnected => f.write_str("VM worker thread disconnected"),
         }
     }

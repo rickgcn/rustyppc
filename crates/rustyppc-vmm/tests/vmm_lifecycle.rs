@@ -790,3 +790,231 @@ fn gossamer_storage_locks_hotswap_and_guest_eject_event() {
     let _ = std::fs::remove_file(&hdd_path);
     let _ = std::fs::remove_file(&iso_path);
 }
+
+#[test]
+fn two_gossamer_vms_exchange_l2_frames_over_virtual_switch() {
+    use std::time::Instant;
+
+    use rustyppc_machine::boards::gossamer::{GOSSAMER_ETH_SLOT, GOSSAMER_ID, GOSSAMER_ROM_SIZE};
+    use rustyppc_machine::boards::register_default_boards;
+    use rustyppc_machine::catalog::register_default_devices;
+    use rustyppc_vmm::net::switch::SwitchConfig;
+
+    fn addi(rt: u32, ra: u32, imm: i16) -> u32 {
+        (14 << 26) | (rt << 21) | (ra << 16) | (imm as u16 as u32)
+    }
+    fn addis(rt: u32, ra: u32, imm: i16) -> u32 {
+        (15 << 26) | (rt << 21) | (ra << 16) | (imm as u16 as u32)
+    }
+    fn ori(ra: u32, rs: u32, imm: u16) -> u32 {
+        (24 << 26) | (rs << 21) | (ra << 16) | u32::from(imm)
+    }
+    fn stw(rs: u32, ra: u32, d: i16) -> u32 {
+        (36 << 26) | (rs << 21) | (ra << 16) | (d as u16 as u32)
+    }
+    fn sth(rs: u32, ra: u32, d: i16) -> u32 {
+        (44 << 26) | (rs << 21) | (ra << 16) | (d as u16 as u32)
+    }
+    fn load_u32(reg: u32, val: u32, out: &mut Vec<u32>) {
+        out.push(addis(reg, 0, (val >> 16) as u16 as i16));
+        out.push(ori(reg, reg, val as u16));
+    }
+    fn map_heathrow(out: &mut Vec<u32>) {
+        // r3 = 0xFEC0_0000 (Grackle CONFIG_ADDR), r4 = 0xFEE0_0000 (CONFIG_DATA)
+        out.push(addis(3, 0, -320));
+        out.push(addis(4, 0, -288));
+        // Heathrow (00:10.0) BAR0 (0x10): LE 0x8000_8010 -> BE 0x1080_0080
+        load_u32(5, 0x1080_0080, out);
+        out.push(stw(5, 3, 0));
+        // BAR0 = 0xF300_0000 (LE -> BE 0x0000_00F3)
+        out.push(addi(5, 0, 0x00F3));
+        out.push(stw(5, 4, 0));
+        // Heathrow CMD (0x04): LE 0x8000_8004 -> BE 0x0480_0080
+        load_u32(5, 0x0480_0080, out);
+        out.push(stw(5, 3, 0));
+        // MEM | BUS_MASTER (LE 0x0006 -> BE 0x0600_0000)
+        out.push(addis(5, 0, 0x0600));
+        out.push(stw(5, 4, 0));
+    }
+    fn pack_rom(insns: &[u32]) -> Arc<[u8]> {
+        let mut rom = vec![0u8; GOSSAMER_ROM_SIZE];
+        let reset_off = 0x30_0100usize;
+        for (i, &w) in insns.iter().enumerate() {
+            let pos = reset_off + i * 4;
+            rom[pos..pos + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        Arc::from(rom)
+    }
+
+    let mac_a: [u8; 6] = [0x00, 0x05, 0x02, 0x00, 0x00, 0x0A];
+    let mac_b: [u8; 6] = [0x00, 0x05, 0x02, 0x00, 0x00, 0x0B];
+
+    // VM B ROM: enable BMAC RX (MACEnable | CRCNoStrip) and arm DBDMA Ch 3 (0xF300_8300) at 0x0300 -> RAM 0x2000.
+    let mut rx_insns = Vec::new();
+    map_heathrow(&mut rx_insns);
+    // r6 = 0xF301_1000 (BMAC base)
+    load_u32(6, 0xF301_1000, &mut rx_insns);
+    // RXCFG (0x630): LE 0x0101 -> BE 0x0101 (symmetric!)
+    rx_insns.push(addi(5, 0, 0x0101));
+    rx_insns.push(sth(5, 6, 0x0630));
+    // Build RX descriptor at RAM 0x0300: req_count=1520 (0x05F0), cmd=INPUT_LAST (0x3000)
+    // LE word0 = 0x3000_05F0 -> BE bytes F0 05 00 30 = 0xF005_0030
+    // LE word1 (addr=0x0000_2000) -> BE 0x0020_0000
+    load_u32(7, 0x0000_0300, &mut rx_insns);
+    load_u32(5, 0xF005_0030, &mut rx_insns);
+    rx_insns.push(stw(5, 7, 0));
+    load_u32(5, 0x0020_0000, &mut rx_insns);
+    rx_insns.push(stw(5, 7, 4));
+    rx_insns.push(addi(5, 0, 0));
+    rx_insns.push(stw(5, 7, 8));
+    rx_insns.push(stw(5, 7, 12));
+    // STOP descriptor at RAM 0x0310: cmd=STOP (0x7000) -> LE word0 0x7000_0000 -> BE 0x0000_0070
+    rx_insns.push(addi(5, 0, 0x0070));
+    rx_insns.push(stw(5, 7, 16));
+    // Arm DBDMA Ch 3 (0xF300_8300): cmdptr = 0x0300 (LE -> BE 0x0003_0000), control = RUN|WAKE (0x9000_9000 -> BE 0x0090_0090)
+    load_u32(8, 0xF300_8300, &mut rx_insns);
+    load_u32(5, 0x0003_0000, &mut rx_insns);
+    rx_insns.push(stw(5, 8, 0x0C));
+    load_u32(5, 0x0090_0090, &mut rx_insns);
+    rx_insns.push(stw(5, 8, 0x00));
+    rx_insns.push(0x4800_0000); // spin
+    let rom_b = pack_rom(&rx_insns);
+
+    // VM A ROM: enable BMAC TX, place 60B frame (dst=MAC_B, src=MAC_A, ethertype=0x88B5, "HELLO-L2") at 0x1000, arm Ch 2.
+    let mut tx_insns = Vec::new();
+    map_heathrow(&mut tx_insns);
+    load_u32(6, 0xF301_1000, &mut tx_insns);
+    // XIFC (0x000) = LE 0x0001 -> BE 0x0100
+    tx_insns.push(addi(5, 0, 0x0100));
+    tx_insns.push(sth(5, 6, 0x0000));
+    // TXCFG (0x430) = LE 0x0001 -> BE 0x0100
+    tx_insns.push(sth(5, 6, 0x0430));
+    // Write Ethernet header + "HELLO-L2" payload at RAM 0x1000 (big-endian network order)
+    load_u32(7, 0x0000_1000, &mut tx_insns);
+    load_u32(5, 0x0005_0200, &mut tx_insns); // dst[0..4]
+    tx_insns.push(stw(5, 7, 0));
+    load_u32(5, 0x000B_0005, &mut tx_insns); // dst[4..6] | src[0..2]
+    tx_insns.push(stw(5, 7, 4));
+    load_u32(5, 0x0200_000A, &mut tx_insns); // src[2..6]
+    tx_insns.push(stw(5, 7, 8));
+    load_u32(5, 0x88B5_4845, &mut tx_insns); // EtherType 0x88B5 + "HE"
+    tx_insns.push(stw(5, 7, 12));
+    load_u32(5, 0x4C4C_4F2D, &mut tx_insns); // "LLO-"
+    tx_insns.push(stw(5, 7, 16));
+    load_u32(5, 0x4C32_0000, &mut tx_insns); // "L2\0\0"
+    tx_insns.push(stw(5, 7, 20));
+    // Build TX descriptor at RAM 0x0200: req_count=60 (0x003C), cmd=OUTPUT_LAST (0x1000)
+    // LE word0 = 0x1000_003C -> BE 0x3C00_0010
+    // LE word1 (addr=0x0000_1000) -> BE 0x0010_0000
+    load_u32(7, 0x0000_0200, &mut tx_insns);
+    load_u32(5, 0x3C00_0010, &mut tx_insns);
+    tx_insns.push(stw(5, 7, 0));
+    load_u32(5, 0x0010_0000, &mut tx_insns);
+    tx_insns.push(stw(5, 7, 4));
+    tx_insns.push(addi(5, 0, 0));
+    tx_insns.push(stw(5, 7, 8));
+    tx_insns.push(stw(5, 7, 12));
+    // STOP at RAM 0x0210
+    tx_insns.push(addi(5, 0, 0x0070));
+    tx_insns.push(stw(5, 7, 16));
+    // Arm DBDMA Ch 2 (0xF300_8200): cmdptr=0x0200 (BE 0x0002_0000), control=RUN|WAKE
+    load_u32(8, 0xF300_8200, &mut tx_insns);
+    load_u32(5, 0x0002_0000, &mut tx_insns);
+    tx_insns.push(stw(5, 8, 0x0C));
+    load_u32(5, 0x0090_0090, &mut tx_insns);
+    tx_insns.push(stw(5, 8, 0x00));
+    tx_insns.push(0x4800_0000); // spin
+    let rom_a = pack_rom(&tx_insns);
+
+    let mut factory = MachineFactory::new();
+    register_default_boards(&mut factory);
+    let mut devices = DeviceCatalog::new();
+    register_default_devices(&mut devices);
+    let mut vmm = Vmm::new(factory, devices);
+
+    let sw = vmm
+        .create_switch("lan", SwitchConfig::internal("Internal LAN"))
+        .unwrap();
+
+    let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+    spec.dimm_mib = vec![32, 0, 0];
+    spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+
+    let (vm_b, _ev_b) = vmm
+        .create_vm(
+            &spec,
+            BuildResources::with_rom(rom_b)
+                .with_net_backend(GOSSAMER_ETH_SLOT, Box::new(sw.attach_port("vm-b")))
+                .with_net_mac(GOSSAMER_ETH_SLOT, mac_b),
+            fast_options(),
+        )
+        .unwrap();
+
+    let (vm_a, _ev_a) = vmm
+        .create_vm(
+            &spec,
+            BuildResources::with_rom(rom_a)
+                .with_net_backend(GOSSAMER_ETH_SLOT, Box::new(sw.attach_port("vm-a")))
+                .with_net_mac(GOSSAMER_ETH_SLOT, mac_a),
+            fast_options(),
+        )
+        .unwrap();
+
+    // Deleting a switch with attached ports must fail.
+    assert!(matches!(
+        vmm.delete_switch("lan"),
+        Err(VmmError::Network(_))
+    ));
+
+    // Start VM B first so its RX descriptor ring is armed before VM A transmits.
+    let hb = vmm.vm(vm_b).unwrap();
+    hb.start().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hb.telemetry().unwrap().retired_steps < 500 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let ha = vmm.vm(vm_a).unwrap();
+    ha.start().unwrap();
+
+    // Wait until both VM A transmitted and VM B received the frame over the virtual switch.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (ha.telemetry().unwrap().net_io_ops == 0 || hb.telemetry().unwrap().net_io_ops == 0)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(ha.telemetry().unwrap().net_io_ops >= 1);
+    assert!(hb.telemetry().unwrap().net_io_ops >= 1);
+
+    // Pause VM B and inspect guest RAM at 0x2000 via GDB RSP to verify exact L2 frame + status word.
+    hb.pause().unwrap();
+    let rsp = hb.gdb_feed(&encode_packet(b"m2000,42")).unwrap();
+    let text = String::from_utf8(rsp.outgoing).unwrap();
+    let start = text.find('$').expect("RSP packet start") + 1;
+    let end = text[start..].find('#').expect("RSP packet end") + start;
+    let hex_body = &text[start..end];
+    assert_eq!(hex_body.len(), 66 * 2);
+    let mut rx_bytes = [0u8; 66];
+    for i in 0..66 {
+        rx_bytes[i] = u8::from_str_radix(&hex_body[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    assert_eq!(&rx_bytes[0..6], &mac_b);
+    assert_eq!(&rx_bytes[6..12], &mac_a);
+    assert_eq!(&rx_bytes[12..14], &[0x88, 0xB5]);
+    assert_eq!(&rx_bytes[14..22], b"HELLO-L2");
+    assert_eq!(u16::from_be_bytes([rx_bytes[64], rx_bytes[65]]), 64);
+
+    // Verify switch learned MAC_A in its FDB and counted the forwarded frame.
+    let info = sw.info();
+    assert_eq!(info.ports.len(), 2);
+    assert!(info.total_frames >= 1);
+    assert!(info.fdb.iter().any(|e| e.mac == mac_a));
+
+    // Destroying both VMs detaches their switch ports, allowing clean switch removal.
+    vmm.destroy_vm(vm_a).unwrap();
+    vmm.destroy_vm(vm_b).unwrap();
+    assert_eq!(sw.port_count(), 0);
+    vmm.delete_switch("lan").unwrap();
+    assert!(vmm.list_switches().is_empty());
+}

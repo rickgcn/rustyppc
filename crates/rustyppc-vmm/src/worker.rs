@@ -15,6 +15,7 @@ use rustyppc_debug::gdb::{
 };
 use rustyppc_debug::trace::{TraceChannel, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 use rustyppc_devices::input::HostInputEvent;
+use rustyppc_devices::net::NetBackend;
 use rustyppc_devices::storage::BlockBackend;
 use rustyppc_machine::machine::{BatchOutcome, Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
@@ -66,6 +67,11 @@ pub(crate) enum WorkerCommand {
     },
     EjectMedia {
         slot_id: String,
+        reply: SyncSender<Result<(), VmmError>>,
+    },
+    ReplaceNetBackend {
+        slot_id: String,
+        backend: Box<dyn NetBackend>,
         reply: SyncSender<Result<(), VmmError>>,
     },
     Shutdown(SyncSender<()>),
@@ -310,6 +316,7 @@ impl VmWorker {
             speed_percent: self.speed_percent,
             mips_x10: self.mips_x10,
             storage_io_ops: self.machine.storage_io_ops(),
+            net_io_ops: self.machine.net_io_ops(),
         }
     }
 
@@ -568,6 +575,17 @@ impl VmWorker {
                     .machine
                     .eject_media(&slot_id)
                     .map_err(VmmError::Storage);
+                let _ = reply.send(res);
+            }
+            WorkerCommand::ReplaceNetBackend {
+                slot_id,
+                backend,
+                reply,
+            } => {
+                let res = self
+                    .machine
+                    .replace_net_backend(&slot_id, backend)
+                    .map_err(VmmError::Network);
                 let _ = reply.send(res);
             }
             WorkerCommand::Shutdown(reply) => {

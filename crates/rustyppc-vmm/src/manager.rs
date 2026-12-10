@@ -23,6 +23,7 @@ use crate::audio::AudioChannel;
 use crate::display::DisplayChannel;
 use crate::error::VmmError;
 use crate::handle::VmHandle;
+use crate::net::switch::{SwitchConfig, SwitchId, SwitchInfo, VirtualSwitch};
 use crate::protocol::{VmId, VmOptions, VmmEvent};
 use crate::storage::RawFileBackend;
 use crate::worker::spawn_worker;
@@ -32,6 +33,7 @@ pub struct Vmm {
     factory: MachineFactory,
     devices: DeviceCatalog,
     vms: BTreeMap<VmId, VmHandle>,
+    switches: BTreeMap<SwitchId, VirtualSwitch>,
     next_vm_id: u64,
 }
 
@@ -41,8 +43,62 @@ impl Vmm {
             factory,
             devices,
             vms: BTreeMap::new(),
+            switches: BTreeMap::new(),
             next_vm_id: 1,
         }
+    }
+
+    /// Creates and registers a named [`VirtualSwitch`] owned by this [`Vmm`] instance.
+    pub fn create_switch(
+        &mut self,
+        id: impl Into<String>,
+        config: SwitchConfig,
+    ) -> Result<VirtualSwitch, VmmError> {
+        let key = SwitchId(id.into());
+        if key.0.trim().is_empty() {
+            return Err(VmmError::Network(
+                "virtual switch id cannot be empty".to_owned(),
+            ));
+        }
+        if self.switches.contains_key(&key) {
+            return Err(VmmError::Network(format!(
+                "virtual switch '{}' already exists",
+                key.0
+            )));
+        }
+        let sw = VirtualSwitch::new(key.clone(), config);
+        self.switches.insert(key, sw.clone());
+        Ok(sw)
+    }
+
+    /// Looks up a registered [`VirtualSwitch`] by identifier.
+    pub fn switch(&self, id: &str) -> Option<VirtualSwitch> {
+        self.switches.get(&SwitchId(id.to_owned())).cloned()
+    }
+
+    /// Lists point-in-time summaries for every registered [`VirtualSwitch`].
+    pub fn list_switches(&self) -> Vec<SwitchInfo> {
+        self.switches.values().map(VirtualSwitch::info).collect()
+    }
+
+    /// Removes a [`VirtualSwitch`] once no guest ports remain attached to it.
+    pub fn delete_switch(&mut self, id: &str) -> Result<(), VmmError> {
+        let key = SwitchId(id.to_owned());
+        let Some(sw) = self.switches.get(&key) else {
+            return Err(VmmError::Network(format!(
+                "virtual switch '{id}' not found"
+            )));
+        };
+        if sw.port_count() > 0 {
+            return Err(VmmError::Network(format!(
+                "virtual switch '{id}' still has {} attached port(s)",
+                sw.port_count()
+            )));
+        }
+        if let Some(removed) = self.switches.remove(&key) {
+            removed.shutdown();
+        }
+        Ok(())
     }
 
     pub fn machine_catalog(&self) -> &MachineCatalog {
@@ -153,5 +209,14 @@ impl Vmm {
         let mut handle = self.vms.remove(&id).ok_or(VmmError::VmNotFound(id.0))?;
         handle.shutdown();
         Ok(())
+    }
+}
+
+impl Drop for Vmm {
+    fn drop(&mut self) {
+        self.vms.clear();
+        for sw in self.switches.values() {
+            sw.shutdown();
+        }
     }
 }

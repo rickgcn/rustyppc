@@ -8,6 +8,7 @@ use rustyppc_core::addr::EffAddr;
 use rustyppc_core::irq::CpuId;
 use rustyppc_debug::trace::{TraceChannel, TraceFilter};
 use rustyppc_devices::input::HostInputEvent;
+use rustyppc_devices::net::NetBackend;
 use rustyppc_devices::storage::BlockBackend;
 use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
 use rustyppc_machine::catalog::machine::MachineId;
@@ -200,6 +201,20 @@ impl VmHandle {
     pub fn eject_media(&self, slot_id: impl Into<String>) -> Result<(), VmmError> {
         let slot_id = slot_id.into();
         self.call_result(|reply| WorkerCommand::EjectMedia { slot_id, reply })
+    }
+
+    /// Hot-swaps the Layer 2 [`NetBackend`] attached to the named NIC slot at a safe boundary.
+    pub fn replace_net_backend(
+        &self,
+        slot_id: impl Into<String>,
+        backend: Box<dyn NetBackend>,
+    ) -> Result<(), VmmError> {
+        let slot_id = slot_id.into();
+        self.call_result(|reply| WorkerCommand::ReplaceNetBackend {
+            slot_id,
+            backend,
+            reply,
+        })
     }
 
     /// Stops and joins the underlying VM worker thread idempotently.

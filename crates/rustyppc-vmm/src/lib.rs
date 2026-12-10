@@ -7,6 +7,7 @@ pub mod display;
 pub mod error;
 pub mod handle;
 pub mod manager;
+pub mod net;
 pub mod protocol;
 pub mod snapshot;
 pub mod state;
