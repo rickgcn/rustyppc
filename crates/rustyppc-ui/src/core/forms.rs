@@ -13,9 +13,8 @@ use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::validate::validate_spec;
 
 use crate::core::store::{
-    FilterMode, RomCheck, ScaleMode, SerialBackendKind, VmLibrary, VmProfile,
-    default_storage_slots, format_bytes, resolve_profile_path, split_dimms_for_ram,
-    validate_rom_path,
+    RomCheck, SerialBackendKind, VmLibrary, VmProfile, default_storage_slots, format_bytes,
+    resolve_profile_path, split_dimms_for_ram, validate_rom_path,
 };
 
 /// Availability state of a command, menu item, toolbar button, or form field.
@@ -174,7 +173,6 @@ pub enum SettingsCategory {
     General,
     System,
     Firmware,
-    Display,
     Storage,
     Devices,
     ExpansionSlots,
@@ -182,11 +180,10 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::System,
         Self::Firmware,
-        Self::Display,
         Self::Storage,
         Self::Devices,
         Self::ExpansionSlots,
@@ -198,7 +195,6 @@ impl SettingsCategory {
             Self::General => "General",
             Self::System => "System",
             Self::Firmware => "Firmware & NVRAM",
-            Self::Display => "Display",
             Self::Storage => "Storage",
             Self::Devices => "Serial Devices",
             Self::ExpansionSlots => "Expansion Slots",
@@ -528,51 +524,6 @@ pub fn build_settings_sections(
                 },
             ]
         }
-        SettingsCategory::Display => vec![FormSection {
-            title: "Viewport & Scaling",
-            fields: vec![
-                FormField {
-                    id: FieldId::ScaleMode,
-                    label: "Scaling Mode",
-                    help: "",
-                    enabled: Enabled::Yes,
-                    kind: FieldKind::Select {
-                        options: ScaleMode::ALL
-                            .iter()
-                            .map(|m| SelectOption {
-                                value: format!("{m:?}"),
-                                label: m.label().to_owned(),
-                                subtitle: None,
-                            })
-                            .collect(),
-                        selected: ScaleMode::ALL
-                            .iter()
-                            .position(|&m| m == draft.display.scale_mode)
-                            .unwrap_or(0),
-                    },
-                },
-                FormField {
-                    id: FieldId::FilterMode,
-                    label: "Sampling Filter",
-                    help: "",
-                    enabled: Enabled::Yes,
-                    kind: FieldKind::Select {
-                        options: FilterMode::ALL
-                            .iter()
-                            .map(|m| SelectOption {
-                                value: format!("{m:?}"),
-                                label: m.label().to_owned(),
-                                subtitle: None,
-                            })
-                            .collect(),
-                        selected: FilterMode::ALL
-                            .iter()
-                            .position(|&m| m == draft.display.filter_mode)
-                            .unwrap_or(0),
-                    },
-                },
-            ],
-        }],
         SettingsCategory::Storage => {
             let Some(desc) = desc else {
                 return Vec::new();

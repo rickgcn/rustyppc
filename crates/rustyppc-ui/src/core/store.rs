@@ -128,6 +128,8 @@ pub struct WindowGeometry {
 pub struct LibraryPrefs {
     pub schema_version: u32,
     pub theme: ThemeMode,
+    pub scale_mode: ScaleMode,
+    pub filter_mode: FilterMode,
     pub last_selected_vm: Option<String>,
     pub recent_rom_dir: Option<String>,
     pub main_window: Option<WindowGeometry>,
@@ -139,6 +141,8 @@ impl Default for LibraryPrefs {
         Self {
             schema_version: LIBRARY_SCHEMA_VERSION,
             theme: ThemeMode::System,
+            scale_mode: ScaleMode::Fit,
+            filter_mode: FilterMode::Linear,
             last_selected_vm: None,
             recent_rom_dir: None,
             main_window: None,
@@ -241,14 +245,6 @@ impl HardwareSection {
 #[serde(default)]
 pub struct FirmwareSection {
     pub rom_path: String,
-}
-
-/// `[display]` section of `machine.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DisplaySection {
-    pub scale_mode: ScaleMode,
-    pub filter_mode: FilterMode,
 }
 
 /// Per-port serial host binding under `[devices.serial_a]`.
@@ -393,7 +389,6 @@ pub struct VmProfile {
     pub vm: VmIdentitySection,
     pub hardware: HardwareSection,
     pub firmware: FirmwareSection,
-    pub display: DisplaySection,
     pub devices: DevicesSection,
     pub debug: DebugSection,
 }
@@ -406,7 +401,6 @@ impl Default for VmProfile {
             vm: VmIdentitySection::default(),
             hardware: HardwareSection::default(),
             firmware: FirmwareSection::default(),
-            display: DisplaySection::default(),
             devices: DevicesSection::default(),
             debug: DebugSection::default(),
         }
@@ -1255,10 +1249,18 @@ mod tests {
         assert!(toml_text.contains("[vm]"));
         assert!(toml_text.contains("[hardware]"));
         assert!(toml_text.contains("[firmware]"));
-        assert!(toml_text.contains("[display]"));
+        assert!(!toml_text.contains("[display]"));
         assert!(toml_text.contains("[devices.serial_a]"));
         assert!(toml_text.contains("[debug]"));
         assert!(!toml_text.contains("[boot]"));
+
+        // Global display preferences persist in library.toml across reopen.
+        lib.prefs_mut().scale_mode = ScaleMode::Double;
+        lib.prefs_mut().filter_mode = FilterMode::Nearest;
+        lib.save_prefs().expect("save library prefs");
+        let reopened = VmLibrary::open(lib.root().to_path_buf()).expect("reopen library");
+        assert_eq!(reopened.prefs().scale_mode, ScaleMode::Double);
+        assert_eq!(reopened.prefs().filter_mode, FilterMode::Nearest);
 
         // Save snapshot + PNG preview roundtrip.
         let rgba = vec![0x10, 0x20, 0x30, 0xFF, 0xFF, 0x80, 0x00, 0xFF];

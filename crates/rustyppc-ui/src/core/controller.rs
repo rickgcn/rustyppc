@@ -25,9 +25,9 @@ use crate::core::forms::{
 use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
 use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
 use crate::core::store::{
-    FilterMode, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry, ThemeMode, VmLibrary,
-    VmProfile, WindowGeometry, default_storage_slots, encode_rgba_png, format_bytes, now_unix_secs,
-    split_dimms_for_ram, validate_rom_path,
+    FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry, ThemeMode,
+    VmLibrary, VmProfile, WindowGeometry, default_storage_slots, encode_rgba_png, format_bytes,
+    now_unix_secs, split_dimms_for_ram, validate_rom_path,
 };
 
 /// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
@@ -598,6 +598,12 @@ impl AppController {
         let enabled = match cmd {
             CommandId::NewMachine
             | CommandId::Quit
+            | CommandId::ScaleFit
+            | CommandId::ScaleActual
+            | CommandId::ScaleDouble
+            | CommandId::ScaleStretch
+            | CommandId::FilterLinear
+            | CommandId::FilterNearest
             | CommandId::ToggleFullscreen
             | CommandId::ThemeSystem
             | CommandId::ThemeLight
@@ -608,13 +614,7 @@ impl AppController {
             | CommandId::DeleteMachine
             | CommandId::OpenSettings
             | CommandId::RevealMachineFolder
-            | CommandId::OpenSnapshots
-            | CommandId::ScaleFit
-            | CommandId::ScaleActual
-            | CommandId::ScaleDouble
-            | CommandId::ScaleStretch
-            | CommandId::FilterLinear
-            | CommandId::FilterNearest => need_sel,
+            | CommandId::OpenSnapshots => need_sel,
 
             CommandId::PowerOn | CommandId::BootToOpenFirmware => {
                 if !has_sel {
@@ -704,26 +704,24 @@ impl AppController {
             }
         };
 
-        let checked = match (cmd, sel_profile) {
-            (CommandId::ScaleFit, Some(p)) => p.display.scale_mode == ScaleMode::Fit,
-            (CommandId::ScaleActual, Some(p)) => p.display.scale_mode == ScaleMode::Actual,
-            (CommandId::ScaleDouble, Some(p)) => p.display.scale_mode == ScaleMode::Double,
-            (CommandId::ScaleStretch, Some(p)) => p.display.scale_mode == ScaleMode::Stretch,
-            (CommandId::FilterLinear, Some(p)) => p.display.filter_mode == FilterMode::Linear,
-            (CommandId::FilterNearest, Some(p)) => p.display.filter_mode == FilterMode::Nearest,
-            (CommandId::ToggleFullscreen, _) => self.fullscreen,
-            (CommandId::ThemeSystem, _) => self.library.prefs().theme == ThemeMode::System,
-            (CommandId::ThemeLight, _) => self.library.prefs().theme == ThemeMode::Light,
-            (CommandId::ThemeDark, _) => self.library.prefs().theme == ThemeMode::Dark,
-            (CommandId::ToggleGdbServer, _) => sel_live.is_some_and(|v| v.gdb.is_some()),
-            (CommandId::OpenSerialConsole, _) => self
+        let checked = match cmd {
+            CommandId::ScaleFit => self.library.prefs().scale_mode == ScaleMode::Fit,
+            CommandId::ScaleActual => self.library.prefs().scale_mode == ScaleMode::Actual,
+            CommandId::ScaleDouble => self.library.prefs().scale_mode == ScaleMode::Double,
+            CommandId::ScaleStretch => self.library.prefs().scale_mode == ScaleMode::Stretch,
+            CommandId::FilterLinear => self.library.prefs().filter_mode == FilterMode::Linear,
+            CommandId::FilterNearest => self.library.prefs().filter_mode == FilterMode::Nearest,
+            CommandId::ToggleFullscreen => self.fullscreen,
+            CommandId::ThemeSystem => self.library.prefs().theme == ThemeMode::System,
+            CommandId::ThemeLight => self.library.prefs().theme == ThemeMode::Light,
+            CommandId::ThemeDark => self.library.prefs().theme == ThemeMode::Dark,
+            CommandId::ToggleGdbServer => sel_live.is_some_and(|v| v.gdb.is_some()),
+            CommandId::OpenSerialConsole => self
                 .library
                 .prefs()
                 .dock
                 .is_open(DockPanelId::SerialConsole),
-            (CommandId::OpenDebugTrace, _) => {
-                self.library.prefs().dock.is_open(DockPanelId::DebugTrace)
-            }
+            CommandId::OpenDebugTrace => self.library.prefs().dock.is_open(DockPanelId::DebugTrace),
             _ => false,
         };
 
@@ -953,8 +951,8 @@ impl AppController {
                 slug: slug.to_owned(),
                 name: profile.vm.name.clone(),
                 state: live.telemetry.state,
-                scale_mode: profile.display.scale_mode,
-                filter_mode: profile.display.filter_mode,
+                scale_mode: self.library.prefs().scale_mode,
+                filter_mode: self.library.prefs().filter_mode,
                 captured: self.capture.is_captured(),
                 resolution: live.telemetry.display_resolution,
                 virtual_ms: live.telemetry.virtual_time.as_nanos() / 1_000_000,
@@ -1619,23 +1617,21 @@ impl AppController {
                     self.eject_cd_slot(&slug, &slot_id, effects);
                 }
             }
-            CommandId::ScaleFit => {
-                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Fit)
-            }
+            CommandId::ScaleFit => self.update_display_prefs(|p| p.scale_mode = ScaleMode::Fit),
             CommandId::ScaleActual => {
-                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Actual);
+                self.update_display_prefs(|p| p.scale_mode = ScaleMode::Actual);
             }
             CommandId::ScaleDouble => {
-                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Double);
+                self.update_display_prefs(|p| p.scale_mode = ScaleMode::Double);
             }
             CommandId::ScaleStretch => {
-                self.update_selected_display(|p| p.display.scale_mode = ScaleMode::Stretch);
+                self.update_display_prefs(|p| p.scale_mode = ScaleMode::Stretch);
             }
             CommandId::FilterLinear => {
-                self.update_selected_display(|p| p.display.filter_mode = FilterMode::Linear);
+                self.update_display_prefs(|p| p.filter_mode = FilterMode::Linear);
             }
             CommandId::FilterNearest => {
-                self.update_selected_display(|p| p.display.filter_mode = FilterMode::Nearest);
+                self.update_display_prefs(|p| p.filter_mode = FilterMode::Nearest);
             }
             CommandId::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
@@ -1730,13 +1726,9 @@ impl AppController {
         effects.push(Effect::ThemeChanged(mode));
     }
 
-    fn update_selected_display(&mut self, mutate: impl FnOnce(&mut VmProfile)) {
-        if let Some(slug) = self.selected_slug.clone()
-            && let Some(mut profile) = self.library.get(&slug).cloned()
-        {
-            mutate(&mut profile);
-            let _ = self.library.save_profile(&profile);
-        }
+    fn update_display_prefs(&mut self, mutate: impl FnOnce(&mut LibraryPrefs)) {
+        mutate(self.library.prefs_mut());
+        let _ = self.library.save_prefs();
     }
 
     fn apply_wizard_field(&mut self, id: FieldId, val: FieldValue) {
@@ -1862,16 +1854,6 @@ impl AppController {
                 }
             }
             (FieldId::RomPath, FieldValue::Text(s)) => st.profile.firmware.rom_path = s,
-            (FieldId::ScaleMode, FieldValue::Index(idx)) => {
-                if let Some(&mode) = ScaleMode::ALL.get(idx) {
-                    st.profile.display.scale_mode = mode;
-                }
-            }
-            (FieldId::FilterMode, FieldValue::Index(idx)) => {
-                if let Some(&mode) = FilterMode::ALL.get(idx) {
-                    st.profile.display.filter_mode = mode;
-                }
-            }
             (FieldId::SerialABackend, FieldValue::Index(idx)) => {
                 if let Some(&kind) = SerialBackendKind::ALL.get(idx) {
                     st.profile.devices.serial_a.backend = kind;
