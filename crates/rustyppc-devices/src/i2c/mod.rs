@@ -11,6 +11,7 @@
 //! - **Clock stretching and bus timing faults**: Slaves respond deterministically within a single
 //!   host transaction without simulating `SCL` hold delays.
 
+pub mod perch;
 pub mod spd;
 pub mod tda7433;
 
