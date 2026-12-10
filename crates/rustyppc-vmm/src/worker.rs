@@ -316,6 +316,9 @@ impl VmWorker {
             speed_percent: self.speed_percent,
             mips_x10: self.mips_x10,
             storage_io_ops: self.machine.storage_io_ops(),
+            hdd_io_ops: self.machine.hdd_io_ops(),
+            cd_io_ops: self.machine.cd_io_ops(),
+            fdd_io_ops: self.machine.fdd_io_ops(),
             net_io_ops: self.machine.net_io_ops(),
         }
     }

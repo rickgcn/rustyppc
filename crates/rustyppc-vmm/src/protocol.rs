@@ -75,6 +75,12 @@ pub struct VmTelemetry {
     pub mips_x10: u32,
     /// Cumulative completed storage I/O operations across attached block controllers.
     pub storage_io_ops: u64,
+    /// Cumulative completed hard disk I/O operations (ATA and SCSI disks).
+    pub hdd_io_ops: u64,
+    /// Cumulative completed optical drive I/O operations (ATAPI and SCSI CD-ROMs).
+    pub cd_io_ops: u64,
+    /// Cumulative completed floppy drive I/O operations.
+    pub fdd_io_ops: u64,
     /// Cumulative Ethernet frames transmitted or received across attached NICs.
     pub net_io_ops: u64,
 }
