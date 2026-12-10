@@ -466,6 +466,7 @@ impl ModalState {
             .app_settings_category()
             .unwrap_or(AppSettingsCategory::General);
         let sections = self.ctrl().app_settings_sections();
+        let validation = self.ctrl().app_settings_validation();
         let body_h = (h - FOOTER_H).max(0.0);
 
         // 1. Left category navigation rail.
@@ -566,8 +567,15 @@ impl ModalState {
 
         let btn_h = 30.0;
         let btn_y = footer.y + (footer.h - btn_h) * 0.5;
+        let can_submit = validation.as_ref().is_none_or(|v| v.can_submit);
         let save_rect = RectF::new(w - 104.0, btn_y, 88.0, btn_h);
-        self.draw_footer_button(save_rect, "Save", ChromeTarget::AppSettingsSave, true, true);
+        self.draw_footer_button(
+            save_rect,
+            "Save",
+            ChromeTarget::AppSettingsSave,
+            true,
+            can_submit,
+        );
         let cancel_rect = RectF::new(w - 196.0, btn_y, 84.0, btn_h);
         self.draw_footer_button(
             cancel_rect,
@@ -576,6 +584,9 @@ impl ModalState {
             false,
             true,
         );
+        if let Some(val) = validation {
+            self.draw_validation_status(footer, w - 208.0, val.tone, &val.message);
+        }
     }
 
     fn render_settings(
@@ -978,8 +989,8 @@ pub fn run_app_settings_modal(owner: HWND, ctrl: &mut AppController, palette: Wi
         owner,
         DialogMode::AppSettings,
         "Settings",
-        680.0,
-        440.0,
+        740.0,
+        540.0,
         ctrl,
         palette,
     );
@@ -1213,7 +1224,9 @@ unsafe extern "system" fn dialog_wnd_proc(
                         let text = st.edits.read_text(field_id);
                         st.edits.record_user_text(field_id, text.clone());
                         let val = match field_id {
-                            FieldId::SerialATcpPort | FieldId::GdbPort => {
+                            FieldId::SerialATcpPort
+                            | FieldId::GdbPort
+                            | FieldId::AppSwitchPrefixLen => {
                                 if let Ok(n) = text.trim().parse::<u32>() {
                                     FieldValue::Uint(n)
                                 } else {
@@ -1377,6 +1390,7 @@ fn app_category_icon(cat: AppSettingsCategory) -> &'static str {
     match cat {
         AppSettingsCategory::General => "\u{E713}", // Settings
         AppSettingsCategory::Display => "\u{E7F4}", // Monitor
+        AppSettingsCategory::VirtualSwitches => "\u{E968}", // Ethernet / Switch
     }
 }
 
@@ -1386,6 +1400,7 @@ fn category_icon(cat: SettingsCategory) -> &'static str {
         SettingsCategory::System => "\u{E950}",         // Component / CPU
         SettingsCategory::Firmware => "\u{E7F1}",       // ROM / Memory card
         SettingsCategory::Storage => "\u{EDA2}",        // HardDrive
+        SettingsCategory::Network => "\u{E839}",        // Ethernet / Network
         SettingsCategory::Devices => "\u{E756}",        // CommandPrompt
         SettingsCategory::ExpansionSlots => "\u{EA86}", // Puzzle / Expansion
         SettingsCategory::Debug => "\u{EBE8}",          // Bug

@@ -848,7 +848,7 @@ fn render_summary_pane(
 
     // ── Full-Width Hardware Card ──
     let has_notes = !summary.notes.trim().is_empty();
-    let hw_h = 152.0_f32;
+    let hw_h = 180.0_f32;
     if y + 116.0 <= rect.bottom() {
         let clamped_hw = hw_h.min((rect.bottom() - y - 16.0).max(116.0));
         let hw_card = RectF::new(content_x, y, content_w, clamped_hw);
@@ -1297,7 +1297,7 @@ fn render_hardware_card(
         palette.border.d2d(),
     );
 
-    // Clean 2-column × 2-row hardware spec grid (zero internal board slugs).
+    // Clean 2-column × 3-row hardware spec grid (zero internal board slugs).
     let col_gap = 28.0;
     let col_w = ((w - col_gap) * 0.5).max(120.0);
     let col2_x = x + col_w + col_gap;
@@ -1325,6 +1325,15 @@ fn render_hardware_card(
     draw_kv_row(
         canvas,
         palette,
+        x,
+        row0 + step * 2.0,
+        col_w,
+        "Network",
+        &summary.network_summary,
+    );
+    draw_kv_row(
+        canvas,
+        palette,
         col2_x,
         row0,
         col_w,
@@ -1340,9 +1349,18 @@ fn render_hardware_card(
         "Serial Port A",
         &summary.serial_summary,
     );
+    draw_kv_row(
+        canvas,
+        palette,
+        col2_x,
+        row0 + step * 2.0,
+        col_w,
+        "MAC Address",
+        &summary.mac_address,
+    );
 
     // Neutral Fluent DIMM slot strip along bottom of Hardware card.
-    let dimm_y = row0 + step * 2.0 + 6.0;
+    let dimm_y = row0 + step * 3.0 + 6.0;
     if dimm_y + 26.0 <= card.bottom() - 8.0 && summary.dimm_slots > 0 {
         canvas.draw_text(
             "DIMM Slots",

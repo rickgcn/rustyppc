@@ -11,11 +11,12 @@ use rustyppc_machine::catalog::device::{BusKind, DeviceCatalog};
 use rustyppc_machine::catalog::machine::{MachineCatalog, MachineDescriptor, SlotDescriptor};
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::validate::validate_spec;
+use rustyppc_vmm::net::switch::SwitchInfo;
 
 use crate::core::store::{
-    FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, ThemeMode, VmLibrary,
-    VmProfile, default_storage_slots, format_bytes, resolve_profile_path, split_dimms_for_ram,
-    validate_rom_path,
+    FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, StoredSwitchMode, ThemeMode,
+    VmLibrary, VmProfile, default_storage_slots, format_bytes, parse_mac_address,
+    resolve_profile_path, split_dimms_for_ram, validate_rom_path,
 };
 
 /// Availability state of a command, menu item, toolbar button, or form field.
@@ -58,6 +59,20 @@ pub enum FieldId {
     PramState,
     AppTheme,
     LibraryLocation,
+    AppSwitchSelect,
+    AppSwitchActions,
+    AppSwitchName,
+    AppSwitchMode,
+    AppSwitchGateway,
+    AppSwitchPrefixLen,
+    AppSwitchDhcpEnabled,
+    AppSwitchDhcpStart,
+    AppSwitchDhcpEnd,
+    AppSwitchStatus,
+    EthSwitch,
+    EthConnected,
+    EthMac,
+    EthActions,
     StorageDevice(u8),
     StorageImage(u8),
     StorageReadOnly(u8),
@@ -74,6 +89,11 @@ pub enum FieldActionId {
     ImportPram,
     ExportPram,
     OpenLibraryFolder,
+    AddVirtualSwitch,
+    DeleteVirtualSwitch,
+    StartSwitchPcap,
+    StopSwitchPcap,
+    GenerateMacAddress,
     CreateDiskImage { slot: u8, size_mib: u32 },
     ClearStorageImage(u8),
     InsertDiscImage(u8),
@@ -176,15 +196,17 @@ pub struct FormSection {
 pub enum AppSettingsCategory {
     General,
     Display,
+    VirtualSwitches,
 }
 
 impl AppSettingsCategory {
-    pub const ALL: [Self; 2] = [Self::General, Self::Display];
+    pub const ALL: [Self; 3] = [Self::General, Self::Display, Self::VirtualSwitches];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Display => "Display",
+            Self::VirtualSwitches => "Virtual Switches",
         }
     }
 }
@@ -196,17 +218,19 @@ pub enum SettingsCategory {
     System,
     Firmware,
     Storage,
+    Network,
     Devices,
     ExpansionSlots,
     Debug,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::System,
         Self::Firmware,
         Self::Storage,
+        Self::Network,
         Self::Devices,
         Self::ExpansionSlots,
         Self::Debug,
@@ -218,6 +242,7 @@ impl SettingsCategory {
             Self::System => "System",
             Self::Firmware => "Firmware & NVRAM",
             Self::Storage => "Storage",
+            Self::Network => "Network",
             Self::Devices => "Serial Devices",
             Self::ExpansionSlots => "Expansion Slots",
             Self::Debug => "Debug",
@@ -328,6 +353,16 @@ pub fn validate_profile_draft(
             message: "Memory configuration is invalid for the selected board.".to_owned(),
         };
     }
+    let raw_mac = draft.devices.ethernet.mac_address.trim();
+    if !raw_mac.is_empty()
+        && let Err(msg) = parse_mac_address(raw_mac)
+    {
+        return FormValidation {
+            tone: StatusTone::Error,
+            can_submit: false,
+            message: msg,
+        };
+    }
 
     let resolved_rom = match vm_dir {
         Some(dir) => draft.resolved_rom_path(dir),
@@ -376,11 +411,38 @@ pub fn validate_profile_draft(
     }
 }
 
+/// Validates global application settings (including every configured virtual switch).
+pub fn validate_app_settings_draft(draft: &LibraryPrefs) -> FormValidation {
+    if draft.switches.is_empty() {
+        return FormValidation {
+            tone: StatusTone::Error,
+            can_submit: false,
+            message: "At least one virtual switch must be configured.".to_owned(),
+        };
+    }
+    for sw in &draft.switches {
+        if let Err(err) = sw.to_switch_config() {
+            return FormValidation {
+                tone: StatusTone::Error,
+                can_submit: false,
+                message: err,
+            };
+        }
+    }
+    FormValidation {
+        tone: StatusTone::Ok,
+        can_submit: true,
+        message: "Settings valid.".to_owned(),
+    }
+}
+
 /// Builds declarative form sections for the active global [`AppSettingsCategory`].
 pub fn build_app_settings_sections(
     draft: &LibraryPrefs,
     category: AppSettingsCategory,
     library_root: &Path,
+    selected_switch_idx: usize,
+    live_switch_info: Option<&SwitchInfo>,
 ) -> Vec<FormSection> {
     match category {
         AppSettingsCategory::General => vec![
@@ -470,6 +532,242 @@ pub fn build_app_settings_sections(
                 },
             ],
         }],
+        AppSettingsCategory::VirtualSwitches => {
+            let sw_idx = selected_switch_idx.min(draft.switches.len().saturating_sub(1));
+            let switch_options: Vec<SelectOption> = draft
+                .switches
+                .iter()
+                .map(|sw| SelectOption {
+                    value: sw.id.clone(),
+                    label: if sw.name.trim().is_empty() {
+                        sw.id.clone()
+                    } else {
+                        sw.name.clone()
+                    },
+                    subtitle: Some(sw.subtitle()),
+                })
+                .collect();
+
+            let attached_ports = live_switch_info.map_or(0, |info| info.ports.len());
+            let is_capturing = live_switch_info.is_some_and(|info| info.pcap_path.is_some());
+            let action_status = match live_switch_info {
+                Some(info) => {
+                    let cap = if info.pcap_path.is_some() {
+                        " · Capturing .pcap"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} attached port(s) · {} frame(s){cap}",
+                        info.ports.len(),
+                        info.total_frames
+                    )
+                }
+                None => "Pending (click Save to create switch)".to_owned(),
+            };
+
+            let delete_enabled = if draft.switches.len() <= 1 {
+                Enabled::No("At least one virtual switch must remain.")
+            } else if attached_ports > 0 {
+                Enabled::No("Disconnect attached VMs before deleting this switch.")
+            } else {
+                Enabled::Yes
+            };
+
+            let mut actions = vec![
+                FieldAction {
+                    id: FieldActionId::AddVirtualSwitch,
+                    label: "New Switch",
+                    enabled: Enabled::Yes,
+                },
+                FieldAction {
+                    id: FieldActionId::DeleteVirtualSwitch,
+                    label: "Delete",
+                    enabled: delete_enabled,
+                },
+            ];
+            if is_capturing {
+                actions.push(FieldAction {
+                    id: FieldActionId::StopSwitchPcap,
+                    label: "Stop Capture",
+                    enabled: Enabled::Yes,
+                });
+            } else {
+                actions.push(FieldAction {
+                    id: FieldActionId::StartSwitchPcap,
+                    label: "Capture .pcap...",
+                    enabled: if live_switch_info.is_some() {
+                        Enabled::Yes
+                    } else {
+                        Enabled::No("Save settings first to start packet capture.")
+                    },
+                });
+            }
+
+            let mut sections = vec![FormSection {
+                title: "Virtual Switches",
+                fields: vec![
+                    FormField {
+                        id: FieldId::AppSwitchSelect,
+                        label: "Selected Switch",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Select {
+                            options: switch_options,
+                            selected: sw_idx,
+                        },
+                    },
+                    FormField {
+                        id: FieldId::AppSwitchActions,
+                        label: "Manage & SPAN Capture",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ActionRow {
+                            status: action_status,
+                            actions,
+                        },
+                    },
+                ],
+            }];
+
+            if let Some(sw) = draft.switches.get(sw_idx) {
+                let mut cfg_fields = vec![
+                    FormField {
+                        id: FieldId::AppSwitchName,
+                        label: "Switch Name",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Text {
+                            value: sw.name.clone(),
+                            placeholder: "Default NAT",
+                            multiline: false,
+                        },
+                    },
+                    FormField {
+                        id: FieldId::AppSwitchMode,
+                        label: "Network Mode",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Select {
+                            options: StoredSwitchMode::ALL
+                                .iter()
+                                .map(|m| SelectOption {
+                                    value: format!("{m:?}"),
+                                    label: m.label().to_owned(),
+                                    subtitle: None,
+                                })
+                                .collect(),
+                            selected: StoredSwitchMode::ALL
+                                .iter()
+                                .position(|&m| m == sw.mode)
+                                .unwrap_or(0),
+                        },
+                    },
+                ];
+                if sw.mode == StoredSwitchMode::Nat {
+                    cfg_fields.push(FormField {
+                        id: FieldId::AppSwitchGateway,
+                        label: "Gateway IPv4 Address",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Text {
+                            value: sw.gateway_ip.clone(),
+                            placeholder: "10.0.2.1",
+                            multiline: false,
+                        },
+                    });
+                    cfg_fields.push(FormField {
+                        id: FieldId::AppSwitchPrefixLen,
+                        label: "Subnet Prefix Length",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::IntNumber {
+                            value: u32::from(sw.prefix_len),
+                            min: 8,
+                            max: 30,
+                        },
+                    });
+                    cfg_fields.push(FormField {
+                        id: FieldId::AppSwitchDhcpEnabled,
+                        label: "Enable built-in DHCPv4 server",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Checkbox {
+                            checked: sw.dhcp_enabled,
+                        },
+                    });
+                    if sw.dhcp_enabled {
+                        cfg_fields.push(FormField {
+                            id: FieldId::AppSwitchDhcpStart,
+                            label: "DHCP Pool Start",
+                            help: "",
+                            enabled: Enabled::Yes,
+                            kind: FieldKind::Text {
+                                value: sw.dhcp_start.clone(),
+                                placeholder: "10.0.2.10",
+                                multiline: false,
+                            },
+                        });
+                        cfg_fields.push(FormField {
+                            id: FieldId::AppSwitchDhcpEnd,
+                            label: "DHCP Pool End",
+                            help: "",
+                            enabled: Enabled::Yes,
+                            kind: FieldKind::Text {
+                                value: sw.dhcp_end.clone(),
+                                placeholder: "10.0.2.200",
+                                multiline: false,
+                            },
+                        });
+                    }
+                }
+                sections.push(FormSection {
+                    title: "Switch Configuration",
+                    fields: cfg_fields,
+                });
+            }
+
+            if let Some(info) = live_switch_info {
+                let port_desc = if info.ports.is_empty() {
+                    "None".to_owned()
+                } else {
+                    info.ports
+                        .iter()
+                        .map(|p| {
+                            if p.link_up {
+                                p.label.clone()
+                            } else {
+                                format!("{} (unplugged)", p.label)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let pcap_desc = info
+                    .pcap_path
+                    .as_ref()
+                    .map(|p| format!(" · Capture: {}", p.display()))
+                    .unwrap_or_default();
+                let summary = format!(
+                    "Ports: {port_desc} · Learned MACs: {} · Traffic: {} ({} frames){pcap_desc}",
+                    info.fdb.len(),
+                    format_bytes(info.total_bytes),
+                    info.total_frames
+                );
+                sections.push(FormSection {
+                    title: "Live Switch Telemetry",
+                    fields: vec![FormField {
+                        id: FieldId::AppSwitchStatus,
+                        label: "Fabric State",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ReadOnly { value: summary },
+                    }],
+                });
+            }
+
+            sections
+        }
     }
 }
 
@@ -826,6 +1124,85 @@ pub fn build_settings_sections(
                     }
                 })
                 .collect()
+        }
+        SettingsCategory::Network => {
+            let switches = &lib.prefs().switches;
+            let mut options = Vec::with_capacity(switches.len() + 1);
+            options.push(SelectOption {
+                value: String::new(),
+                label: "Not Connected".to_owned(),
+                subtitle: Some("Unplugged".to_owned()),
+            });
+            for sw in switches {
+                options.push(SelectOption {
+                    value: sw.id.clone(),
+                    label: sw.name.clone(),
+                    subtitle: Some(sw.subtitle()),
+                });
+            }
+            let selected = match draft.devices.ethernet.switch_id.as_deref() {
+                None => 0,
+                Some(sw_id) => switches
+                    .iter()
+                    .position(|s| s.id == sw_id)
+                    .map_or(0, |idx| idx + 1),
+            };
+            let link_enabled = if draft.devices.ethernet.switch_id.is_some() {
+                Enabled::Yes
+            } else {
+                Enabled::No("Attach to a virtual switch first.")
+            };
+
+            vec![FormSection {
+                title: "Built-in Ethernet (BMAC 10Base-T)",
+                fields: vec![
+                    FormField {
+                        id: FieldId::EthSwitch,
+                        label: "Virtual Switch",
+                        help: if is_live {
+                            "Can be switched live without rebooting the VM."
+                        } else {
+                            ""
+                        },
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::Select { options, selected },
+                    },
+                    FormField {
+                        id: FieldId::EthConnected,
+                        label: "Link connected (Ethernet cable plugged in)",
+                        help: "",
+                        enabled: link_enabled,
+                        kind: FieldKind::Checkbox {
+                            checked: draft.devices.ethernet.connected,
+                        },
+                    },
+                    FormField {
+                        id: FieldId::EthMac,
+                        label: "Station MAC Address",
+                        help: "",
+                        enabled: hw_enabled,
+                        kind: FieldKind::Text {
+                            value: draft.devices.ethernet.mac_address.clone(),
+                            placeholder: "00:05:02:XX:XX:XX",
+                            multiline: false,
+                        },
+                    },
+                    FormField {
+                        id: FieldId::EthActions,
+                        label: "Hardware Address",
+                        help: "",
+                        enabled: Enabled::Yes,
+                        kind: FieldKind::ActionRow {
+                            status: "Apple OUI (00:05:02) unicast address".to_owned(),
+                            actions: vec![FieldAction {
+                                id: FieldActionId::GenerateMacAddress,
+                                label: "Generate Random MAC",
+                                enabled: hw_enabled,
+                            }],
+                        },
+                    },
+                ],
+            }]
         }
         SettingsCategory::Devices => {
             let mut fields = vec![FormField {

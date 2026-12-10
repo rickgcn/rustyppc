@@ -25,9 +25,10 @@ use crate::core::forms::{
 use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
 use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
 use crate::core::store::{
-    FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry, ThemeMode,
-    VmLibrary, VmProfile, WindowGeometry, default_storage_slots, encode_rgba_png, format_bytes,
-    now_unix_secs, split_dimms_for_ram, validate_rom_path,
+    FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry,
+    StoredSwitchMode, StoredVirtualSwitch, ThemeMode, VmLibrary, VmProfile, WindowGeometry,
+    default_storage_slots, encode_rgba_png, format_bytes, format_mac_address, generate_unique_mac,
+    now_unix_secs, parse_mac_address, split_dimms_for_ram, validate_rom_path,
 };
 
 /// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
@@ -113,6 +114,7 @@ pub enum DialogId {
     PickStorageImage { slot: u8, is_cdrom: bool },
     CreateDiskImage { slot: u8, size_mib: u32 },
     HotInsertCdImage { slug: String, slot_id: String },
+    StartSwitchPcap(String),
 }
 
 /// Result returned by a native shell dialog back into [`AppController::apply`].
@@ -309,6 +311,8 @@ pub struct MachineSummary {
     pub nvram_summary: String,
     pub pram_summary: String,
     pub serial_summary: String,
+    pub network_summary: String,
+    pub mac_address: String,
     pub drives: Vec<SummaryDrive>,
     pub snapshot_count: usize,
     pub notes: String,
@@ -369,6 +373,7 @@ struct SettingsDraftState {
 struct AppSettingsDraftState {
     prefs: LibraryPrefs,
     category: AppSettingsCategory,
+    selected_switch_idx: usize,
 }
 
 /// Root toolkit-agnostic VM Manager controller.
@@ -389,7 +394,8 @@ impl AppController {
     /// Opens the VM library at `root` and initializes the multi-VM runtime.
     pub fn new(root: PathBuf, wake: Arc<dyn WakeSink>) -> Result<Self, String> {
         let library = VmLibrary::open(root)?;
-        let runtime = VmRuntime::new(wake);
+        let mut runtime = VmRuntime::new(wake);
+        runtime.sync_switches(&library.prefs().switches);
         let selected_slug = library
             .prefs()
             .last_selected_vm
@@ -515,7 +521,23 @@ impl AppController {
         let Some(ref st) = self.app_settings else {
             return Vec::new();
         };
-        forms::build_app_settings_sections(&st.prefs, st.category, self.library.root())
+        let live_info = st
+            .prefs
+            .switches
+            .get(st.selected_switch_idx)
+            .and_then(|sw| self.runtime.switch_info(&sw.id));
+        forms::build_app_settings_sections(
+            &st.prefs,
+            st.category,
+            self.library.root(),
+            st.selected_switch_idx,
+            live_info.as_ref(),
+        )
+    }
+
+    pub fn app_settings_validation(&self) -> Option<FormValidation> {
+        let st = self.app_settings.as_ref()?;
+        Some(forms::validate_app_settings_draft(&st.prefs))
     }
 
     pub fn settings_category(&self) -> Option<SettingsCategory> {
@@ -1046,6 +1068,8 @@ impl AppController {
             nvram_summary: file_summary(&self.library.nvram_path(slug)),
             pram_summary: file_summary(&self.library.pram_path(slug)),
             serial_summary: profile.devices.serial_a.backend.label().to_owned(),
+            network_summary: self.format_network_summary(profile),
+            mac_address: profile.devices.ethernet.mac_address.clone(),
             drives: build_summary_drives(profile, &vm_dir),
             snapshot_count: self.library.list_snapshots(slug).len(),
             notes: profile.vm.notes.clone(),
@@ -1077,6 +1101,12 @@ impl AppController {
         let gdb_on = live.is_some_and(|v| v.gdb.is_some());
         let ide_on = live.is_some_and(|v| v.ide_led_active(now));
         let ide_ops = live.map_or(0, |v| v.telemetry.storage_io_ops);
+        let net_on = live.is_some_and(|v| v.net_led_active(now));
+        let net_ops = live.map_or(0, |v| v.telemetry.net_io_ops);
+        let net_label = self
+            .selected_profile()
+            .map(|p| self.format_network_summary(p))
+            .unwrap_or_else(|| "Not connected".to_owned());
         let has_cdrom = self
             .selected_profile()
             .and_then(VmProfile::first_cdrom_slot)
@@ -1133,10 +1163,18 @@ impl AppController {
             },
             StatusLed {
                 label: "NET",
-                active: false,
-                tone: StatusTone::Neutral,
-                tooltip: "Ethernet activity (reserved)".to_owned(),
-                on_click: None,
+                active: net_on,
+                tone: if net_on {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                tooltip: if live.is_some() {
+                    format!("Ethernet: {net_label} ({net_ops} frames)")
+                } else {
+                    format!("Ethernet: {net_label}")
+                },
+                on_click: Some(CommandId::OpenVmSettings),
             },
         ];
 
@@ -1250,10 +1288,9 @@ impl AppController {
             AppAction::AppSettingsFieldChanged(id, val) => {
                 self.apply_app_settings_field(id, val);
             }
-            AppAction::AppSettingsFieldAction(FieldActionId::OpenLibraryFolder) => {
-                effects.push(Effect::RevealPath(self.library.root().to_path_buf()));
+            AppAction::AppSettingsFieldAction(act_id) => {
+                self.handle_app_settings_field_action(act_id, &mut effects);
             }
-            AppAction::AppSettingsFieldAction(_) => {}
             AppAction::AppSettingsSave => self.save_app_settings(&mut effects),
             AppAction::AppSettingsCancel => {
                 self.app_settings = None;
@@ -1522,6 +1559,7 @@ impl AppController {
                 self.app_settings = Some(AppSettingsDraftState {
                     prefs: self.library.prefs().clone(),
                     category: AppSettingsCategory::General,
+                    selected_switch_idx: 0,
                 });
                 effects.push(Effect::OpenSubWindow(SubWindow::AppSettings));
             }
@@ -1807,6 +1845,147 @@ impl AppController {
                     st.prefs.filter_mode = mode;
                 }
             }
+            (FieldId::AppSwitchSelect, FieldValue::Index(idx)) => {
+                if idx < st.prefs.switches.len() {
+                    st.selected_switch_idx = idx;
+                }
+            }
+            (FieldId::AppSwitchName, FieldValue::Text(name)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.name = name;
+                }
+            }
+            (FieldId::AppSwitchMode, FieldValue::Index(idx)) => {
+                if let Some(&mode) = StoredSwitchMode::ALL.get(idx)
+                    && let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx)
+                {
+                    sw.mode = mode;
+                }
+            }
+            (FieldId::AppSwitchGateway, FieldValue::Text(ip)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.gateway_ip = ip;
+                }
+            }
+            (FieldId::AppSwitchPrefixLen, FieldValue::Uint(prefix)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.prefix_len = prefix.clamp(8, 30) as u8;
+                }
+            }
+            (FieldId::AppSwitchDhcpEnabled, FieldValue::Bool(enabled)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.dhcp_enabled = enabled;
+                }
+            }
+            (FieldId::AppSwitchDhcpStart, FieldValue::Text(ip)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.dhcp_start = ip;
+                }
+            }
+            (FieldId::AppSwitchDhcpEnd, FieldValue::Text(ip)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.dhcp_end = ip;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_app_settings_field_action(&mut self, act: FieldActionId, effects: &mut Vec<Effect>) {
+        match act {
+            FieldActionId::OpenLibraryFolder => {
+                effects.push(Effect::RevealPath(self.library.root().to_path_buf()));
+            }
+            FieldActionId::AddVirtualSwitch => {
+                let Some(ref mut st) = self.app_settings else {
+                    return;
+                };
+                let mut n = st.prefs.switches.len() + 1;
+                let id = loop {
+                    let candidate = format!("switch-{n}");
+                    if !st.prefs.switches.iter().any(|s| s.id == candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                let octet = ((n as u8).saturating_add(2)).clamp(3, 250);
+                st.prefs.switches.push(StoredVirtualSwitch {
+                    id,
+                    name: format!("Virtual Switch {n}"),
+                    mode: StoredSwitchMode::Internal,
+                    gateway_ip: format!("10.0.{octet}.1"),
+                    prefix_len: 24,
+                    dhcp_enabled: true,
+                    dhcp_start: format!("10.0.{octet}.10"),
+                    dhcp_end: format!("10.0.{octet}.200"),
+                });
+                st.selected_switch_idx = st.prefs.switches.len() - 1;
+            }
+            FieldActionId::DeleteVirtualSwitch => {
+                let Some(ref mut st) = self.app_settings else {
+                    return;
+                };
+                if st.prefs.switches.len() <= 1 {
+                    return;
+                }
+                let Some(sw_id) = st
+                    .prefs
+                    .switches
+                    .get(st.selected_switch_idx)
+                    .map(|s| s.id.clone())
+                else {
+                    return;
+                };
+                if self
+                    .runtime
+                    .switch_info(&sw_id)
+                    .is_some_and(|info| !info.ports.is_empty())
+                {
+                    self.emit_error(
+                        "Switch In Use",
+                        "Disconnect attached VMs before deleting this virtual switch.".to_owned(),
+                        effects,
+                    );
+                    return;
+                }
+                st.prefs.switches.remove(st.selected_switch_idx);
+                if st.selected_switch_idx >= st.prefs.switches.len() {
+                    st.selected_switch_idx = st.prefs.switches.len().saturating_sub(1);
+                }
+            }
+            FieldActionId::StartSwitchPcap => {
+                let Some(sw_id) = self
+                    .app_settings
+                    .as_ref()
+                    .and_then(|st| st.prefs.switches.get(st.selected_switch_idx))
+                    .map(|s| s.id.clone())
+                else {
+                    return;
+                };
+                effects.push(Effect::SaveFile {
+                    id: DialogId::StartSwitchPcap(sw_id.clone()),
+                    title: "Start Switch SPAN Packet Capture".to_owned(),
+                    default_name: format!("{sw_id}.pcap"),
+                    filter_name: "Packet Capture",
+                    extensions: &["pcap"],
+                });
+            }
+            FieldActionId::StopSwitchPcap => {
+                let Some(sw_id) = self
+                    .app_settings
+                    .as_ref()
+                    .and_then(|st| st.prefs.switches.get(st.selected_switch_idx))
+                    .map(|s| s.id.clone())
+                else {
+                    return;
+                };
+                match self.runtime.stop_switch_pcap(&sw_id) {
+                    Ok(()) => {
+                        self.status_message = format!("Stopped packet capture on '{sw_id}'.");
+                    }
+                    Err(err) => self.emit_error("Stop Capture Failed", err, effects),
+                }
+            }
             _ => {}
         }
     }
@@ -1815,15 +1994,23 @@ impl AppController {
         let Some(st) = self.app_settings.take() else {
             return;
         };
+        let validation = forms::validate_app_settings_draft(&st.prefs);
+        if !validation.can_submit {
+            self.app_settings = Some(st);
+            self.emit_error("Invalid Settings", validation.message, effects);
+            return;
+        }
         let prev_theme = self.library.prefs().theme;
         {
             let prefs = self.library.prefs_mut();
             prefs.theme = st.prefs.theme;
             prefs.scale_mode = st.prefs.scale_mode;
             prefs.filter_mode = st.prefs.filter_mode;
+            prefs.switches = st.prefs.switches.clone();
         }
         match self.library.save_prefs() {
             Ok(()) => {
+                self.runtime.sync_switches(&self.library.prefs().switches);
                 if st.prefs.theme != prev_theme {
                     effects.push(Effect::ThemeChanged(st.prefs.theme));
                 }
@@ -1971,6 +2158,23 @@ impl AppController {
             (FieldId::SerialALogPath, FieldValue::Text(path)) => {
                 st.profile.devices.serial_a.log_path = path;
             }
+            (FieldId::EthSwitch, FieldValue::Index(idx)) => {
+                st.profile.devices.ethernet.switch_id = if idx == 0 {
+                    None
+                } else {
+                    self.library
+                        .prefs()
+                        .switches
+                        .get(idx - 1)
+                        .map(|s| s.id.clone())
+                };
+            }
+            (FieldId::EthConnected, FieldValue::Bool(connected)) => {
+                st.profile.devices.ethernet.connected = connected;
+            }
+            (FieldId::EthMac, FieldValue::Text(mac)) => {
+                st.profile.devices.ethernet.mac_address = mac;
+            }
             (FieldId::FastIdle, FieldValue::Bool(b)) => st.profile.debug.fast_idle = b,
             (FieldId::GdbPort, FieldValue::Uint(port)) => {
                 st.profile.debug.gdb_port = port.clamp(1024, 65535) as u16;
@@ -2112,9 +2316,28 @@ impl AppController {
                     }
                 }
             }
+            FieldActionId::GenerateMacAddress => {
+                let mut existing: Vec<String> = self
+                    .library
+                    .vms()
+                    .iter()
+                    .map(|v| v.devices.ethernet.mac_address.clone())
+                    .collect();
+                if let Some(ref st) = self.settings {
+                    existing.push(st.profile.devices.ethernet.mac_address.clone());
+                }
+                let next = generate_unique_mac(&existing);
+                if let Some(ref mut st) = self.settings {
+                    st.profile.devices.ethernet.mac_address = next;
+                }
+            }
             FieldActionId::OpenLibraryFolder => {
                 effects.push(Effect::RevealPath(self.library.root().to_path_buf()));
             }
+            FieldActionId::AddVirtualSwitch
+            | FieldActionId::DeleteVirtualSwitch
+            | FieldActionId::StartSwitchPcap
+            | FieldActionId::StopSwitchPcap => {}
         }
     }
 
@@ -2135,6 +2358,9 @@ impl AppController {
         }
         let mut updated = st.profile.clone();
         updated.vm.name = updated.vm.name.trim().to_owned();
+        if let Ok(mac) = parse_mac_address(&updated.devices.ethernet.mac_address) {
+            updated.devices.ethernet.mac_address = format_mac_address(mac);
+        }
         let slug = updated.slug.clone();
         let prev = self.library.get(&slug).cloned();
         if let Some(ref prev) = prev {
@@ -2145,6 +2371,16 @@ impl AppController {
         if self.runtime.is_live(&slug)
             && let Some(prev) = prev
         {
+            if prev.devices.ethernet != updated.devices.ethernet
+                && let Err(err) = self.runtime.apply_live_ethernet(
+                    &slug,
+                    &updated.vm.name,
+                    &updated.devices.ethernet,
+                )
+            {
+                self.emit_error("Network Update Failed", err, effects);
+                return;
+            }
             for slot in &updated.hardware.slots {
                 if slot.device_id != ATAPI_CDROM_ID.0 {
                     continue;
@@ -2347,6 +2583,15 @@ impl AppController {
                     .unwrap_or("disc image");
                 self.status_message = format!("Inserted '{name}' into {slot_id}.");
             }
+            (DialogId::StartSwitchPcap(sw_id), DialogAnswer::Path(Some(path))) => {
+                match self.runtime.start_switch_pcap(&sw_id, &path) {
+                    Ok(()) => {
+                        self.status_message =
+                            format!("Capturing traffic on '{sw_id}' to '{}'.", path.display());
+                    }
+                    Err(err) => self.emit_error("Packet Capture Failed", err, effects),
+                }
+            }
             _ => {}
         }
     }
@@ -2445,6 +2690,24 @@ impl AppController {
             let _ = self.library.save_profile(&profile);
         }
         self.status_message = format!("Ejected disc from {slot_id}.");
+    }
+
+    fn format_network_summary(&self, profile: &VmProfile) -> String {
+        let Some(ref sw_id) = profile.devices.ethernet.switch_id else {
+            return "Not connected".to_owned();
+        };
+        let label = self
+            .library
+            .prefs()
+            .switches
+            .iter()
+            .find(|s| &s.id == sw_id)
+            .map_or(sw_id.as_str(), |s| s.name.as_str());
+        if profile.devices.ethernet.connected {
+            label.to_owned()
+        } else {
+            format!("{label} (unplugged)")
+        }
     }
 
     fn emit_error(&mut self, title: &str, body: String, effects: &mut Vec<Effect>) {
@@ -2651,6 +2914,65 @@ mod tests {
         assert_eq!(ctrl.theme_mode(), ThemeMode::Dark);
         assert!(ctrl.command_state(CommandId::ScaleDouble).checked);
         assert!(ctrl.command_state(CommandId::FilterNearest).checked);
+
+        // Global App Settings -> Virtual Switches creates, validates, and persists custom switch.
+        let _ = ctrl.apply(AppAction::Command(CommandId::OpenAppSettings));
+        let _ = ctrl.apply(AppAction::AppSettingsSelectCategory(
+            AppSettingsCategory::VirtualSwitches,
+        ));
+        assert!(ctrl.app_settings_validation().unwrap().can_submit);
+        let _ = ctrl.apply(AppAction::AppSettingsFieldAction(
+            FieldActionId::AddVirtualSwitch,
+        ));
+        let _ = ctrl.apply(AppAction::AppSettingsFieldChanged(
+            FieldId::AppSwitchName,
+            FieldValue::Text("Lab LAN".to_owned()),
+        ));
+        let _ = ctrl.apply(AppAction::AppSettingsSave);
+        assert_eq!(ctrl.library.prefs().switches.len(), 3);
+        assert_eq!(ctrl.library.prefs().switches[2].name, "Lab LAN");
+        assert!(
+            ctrl.runtime
+                .switch_info(&ctrl.library.prefs().switches[2].id)
+                .is_some()
+        );
+
+        // VM Settings -> Network binds to custom switch, toggles link, and regenerates MAC.
+        let _ = ctrl.apply(AppAction::Command(CommandId::OpenVmSettings));
+        let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Network));
+        let orig_mac = ctrl
+            .selected_profile()
+            .unwrap()
+            .devices
+            .ethernet
+            .mac_address
+            .clone();
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::EthSwitch,
+            FieldValue::Index(3), // 0 = Not Connected, 1..=3 = switches
+        ));
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::EthConnected,
+            FieldValue::Bool(false),
+        ));
+        let _ = ctrl.apply(AppAction::SettingsFieldAction(
+            FieldActionId::GenerateMacAddress,
+        ));
+        let _ = ctrl.apply(AppAction::SettingsSave);
+        let updated_eth = &ctrl.selected_profile().unwrap().devices.ethernet;
+        assert_eq!(
+            updated_eth.switch_id.as_deref(),
+            Some(ctrl.library.prefs().switches[2].id.as_str())
+        );
+        assert!(!updated_eth.connected);
+        assert_ne!(updated_eth.mac_address, orig_mac);
+        match ctrl.right_pane() {
+            RightPaneView::Summary(sum) => {
+                assert_eq!(sum.network_summary, "Lab LAN (unplugged)");
+                assert_eq!(sum.mac_address, updated_eth.mac_address);
+            }
+            other => panic!("expected Summary view, got {other:?}"),
+        }
 
         // Settings editor updates Storage (create sparse disk) and Debug.fast_idle and persists.
         let _ = ctrl.apply(AppAction::Command(CommandId::OpenVmSettings));
