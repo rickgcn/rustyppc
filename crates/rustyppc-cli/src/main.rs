@@ -24,10 +24,12 @@ use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
 use rustyppc_machine::spec::{MachineSpec, SlotAttachment};
 use rustyppc_vmm::manager::Vmm;
+use rustyppc_vmm::net::nat::NatConfig;
+use rustyppc_vmm::net::switch::SwitchConfig;
 use rustyppc_vmm::protocol::{IdlePolicy, VmOptions, VmmEvent};
 use rustyppc_vmm::storage::create_raw_disk_image;
 
-use crate::args::{Cli, Command, RunArgs, SerialSpec, split_dimms_for_ram};
+use crate::args::{Cli, Command, NetSpec, RunArgs, SerialSpec, split_dimms_for_ram};
 use crate::gdb_tcp::GdbTcpServer;
 use crate::serial::{StdioSerial, TcpSerial};
 
@@ -158,6 +160,28 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
         SerialSpec::Null => Box::new(NullSerial),
     };
     resources = resources.with_serial(0, serial_backend);
+
+    if let Some(mac) = args.mac {
+        resources = resources.with_net_mac("ethernet0", mac.0);
+    }
+    match args.net {
+        NetSpec::None => {}
+        NetSpec::Nat | NetSpec::Internal => {
+            let sw_cfg = match args.net {
+                NetSpec::Nat => SwitchConfig::nat("CLI NAT", NatConfig::default()),
+                NetSpec::Internal => SwitchConfig::internal("CLI Internal"),
+                NetSpec::None => unreachable!(),
+            };
+            let sw = vmm
+                .create_switch("cli-net", sw_cfg)
+                .map_err(|e| format!("failed to create virtual switch: {e}"))?;
+            if let Some(ref pcap_path) = args.pcap {
+                sw.start_pcap_capture(pcap_path)?;
+                eprintln!("[net] capturing SPAN frames to '{}'", pcap_path.display());
+            }
+            resources = resources.with_net_backend("ethernet0", Box::new(sw.attach_port("cli-vm")));
+        }
+    }
 
     let mut gdb_server = match args.gdb {
         Some(addr) => {

@@ -78,6 +78,18 @@ pub struct RunArgs {
     #[arg(long, default_value = "stdio")]
     pub serial: SerialSpec,
 
+    /// Network virtual switch attachment (`none`, `nat`, or `internal`).
+    #[arg(long, default_value = "none")]
+    pub net: NetSpec,
+
+    /// Optional Ethernet MAC address override (`XX:XX:XX:XX:XX:XX`).
+    #[arg(long)]
+    pub mac: Option<MacAddrArg>,
+
+    /// Optional `.pcap` capture output path mirroring all frames on the virtual switch.
+    #[arg(long)]
+    pub pcap: Option<PathBuf>,
+
     /// Optional GDB Remote Serial Protocol TCP listen address (for example `127.0.0.1:1234`).
     #[arg(long)]
     pub gdb: Option<SocketAddr>,
@@ -89,6 +101,58 @@ pub struct RunArgs {
     /// Fast-forward idle periods immediately instead of real-time parking.
     #[arg(long, default_value_t = false)]
     pub fast_idle: bool,
+}
+
+/// Host attachment mode for a guest network interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetSpec {
+    None,
+    Nat,
+    Internal,
+}
+
+impl FromStr for NetSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else if s.eq_ignore_ascii_case("nat") {
+            Ok(Self::Nat)
+        } else if s.eq_ignore_ascii_case("internal") {
+            Ok(Self::Internal)
+        } else {
+            Err(format!(
+                "unsupported net mode '{s}'; expected 'none', 'nat', or 'internal'"
+            ))
+        }
+    }
+}
+
+/// Parsed 6-byte Ethernet MAC address CLI argument (`XX:XX:XX:XX:XX:XX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacAddrArg(pub [u8; 6]);
+
+impl FromStr for MacAddrArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = s.split([':', '-']).collect();
+        if parts.len() != 6 {
+            return Err(format!(
+                "invalid MAC address '{s}'; expected 6 hex octets like 00:05:02:11:22:33"
+            ));
+        }
+        let mut out = [0u8; 6];
+        for (i, part) in parts.iter().enumerate() {
+            if part.len() != 2 {
+                return Err(format!("invalid MAC octet '{part}' in '{s}'"));
+            }
+            out[i] = u8::from_str_radix(part, 16)
+                .map_err(|_| format!("invalid hex octet '{part}' in '{s}'"))?;
+        }
+        Ok(Self(out))
+    }
 }
 
 /// Host attachment mode for a guest serial channel.
@@ -192,6 +256,15 @@ mod tests {
             SerialSpec::Tcp("127.0.0.1:4444".parse().unwrap())
         );
         assert!(SerialSpec::from_str("usb:0").is_err());
+        assert_eq!(NetSpec::from_str("nat").unwrap(), NetSpec::Nat);
+        assert_eq!(NetSpec::from_str("internal").unwrap(), NetSpec::Internal);
+        assert_eq!(NetSpec::from_str("none").unwrap(), NetSpec::None);
+        assert!(NetSpec::from_str("bridge").is_err());
+        assert_eq!(
+            MacAddrArg::from_str("00:05:02:AA:BB:CC").unwrap().0,
+            [0x00, 0x05, 0x02, 0xAA, 0xBB, 0xCC]
+        );
+        assert!(MacAddrArg::from_str("00:05:02").is_err());
 
         let cli = Cli::try_parse_from([
             "rustyppc-cli",
@@ -208,6 +281,12 @@ mod tests {
             "macos9.iso",
             "--serial",
             "tcp:127.0.0.1:4444",
+            "--net",
+            "nat",
+            "--mac",
+            "00:05:02:12:34:56",
+            "--pcap",
+            "capture.pcap",
             "--gdb",
             "127.0.0.1:1234",
             "--wait-gdb",
@@ -220,6 +299,12 @@ mod tests {
                 assert_eq!(args.hda, Some(PathBuf::from("disk0.img")));
                 assert_eq!(args.hdb, Some(PathBuf::from("disk1.img")));
                 assert_eq!(args.cdrom, Some(PathBuf::from("macos9.iso")));
+                assert_eq!(args.net, NetSpec::Nat);
+                assert_eq!(
+                    args.mac,
+                    Some(MacAddrArg([0x00, 0x05, 0x02, 0x12, 0x34, 0x56]))
+                );
+                assert_eq!(args.pcap, Some(PathBuf::from("capture.pcap")));
                 assert!(args.wait_gdb);
                 assert_eq!(args.gdb, Some("127.0.0.1:1234".parse().unwrap()));
             }
