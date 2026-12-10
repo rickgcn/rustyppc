@@ -21,6 +21,7 @@ license = "BSD-3-Clause"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+cpal = "0.18"
 directories = "6"
 embed-resource = "3"
 png = "0.18"

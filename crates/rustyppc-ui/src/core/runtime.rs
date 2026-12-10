@@ -28,6 +28,7 @@ use rustyppc_vmm::protocol::{IdlePolicy, VmId, VmOptions, VmTelemetry, VmmEvent}
 use rustyppc_vmm::snapshot::SnapshotBlob;
 use rustyppc_vmm::state::VmState;
 
+use crate::core::audio::AudioMixer;
 use crate::core::store::{SerialBackendKind, SnapshotEntry, VmLibrary, VmProfile, write_atomic};
 
 const MAX_SERIAL_LOG_BYTES: usize = 64 * 1024;
@@ -529,6 +530,7 @@ pub struct PollSummary {
 pub struct VmRuntime {
     vmm: Vmm,
     live: BTreeMap<String, LiveVm>,
+    audio: AudioMixer,
     wake: Arc<dyn WakeSink>,
 }
 
@@ -542,6 +544,7 @@ impl VmRuntime {
         Self {
             vmm,
             live: BTreeMap::new(),
+            audio: AudioMixer::new(),
             wake,
         }
     }
@@ -693,6 +696,7 @@ impl VmRuntime {
 
         let handle = self.vmm.vm(vm_id).expect("newly created VM exists");
         let viewport = handle.attach_display();
+        let audio_consumer = handle.attach_audio();
         if let Some(ref vp) = viewport {
             let wake = Arc::clone(&self.wake);
             vp.set_frame_notify(Some(Arc::new(move || wake.wake())));
@@ -727,6 +731,10 @@ impl VmRuntime {
             .telemetry()
             .map_err(|e| format!("Failed to query telemetry: {e}"))?;
         let release_after = hold_of.then_some(telemetry.presented_frames.saturating_add(2));
+
+        if let Some(consumer) = audio_consumer {
+            self.audio.attach(profile.slug.clone(), consumer);
+        }
 
         self.live.insert(
             profile.slug.clone(),
@@ -796,6 +804,7 @@ impl VmRuntime {
     /// Persists NVRAM/PRAM and latest preview PNG, then shuts down and destroys the VM worker.
     pub fn power_off(&mut self, slug: &str, lib: &VmLibrary) -> Result<(), String> {
         self.persist_vm_state(slug, lib);
+        self.audio.detach(slug);
         if let Some(vm) = self.live.remove(slug) {
             self.vmm
                 .destroy_vm(vm.vm_id)
@@ -1077,6 +1086,7 @@ impl VmRuntime {
 
     /// Persists NVRAM/PRAM and previews and cleanly shuts down every live VM before exit.
     pub fn shutdown_all(&mut self, lib: &VmLibrary) {
+        self.audio.clear();
         let slugs: Vec<String> = self.live.keys().cloned().collect();
         for slug in slugs {
             self.persist_vm_state(&slug, lib);

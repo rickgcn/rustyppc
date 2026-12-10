@@ -11,6 +11,7 @@ name = "rustyppc"
 path = "src/main.rs"
 
 [dependencies]
+cpal = { workspace = true }
 directories = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }

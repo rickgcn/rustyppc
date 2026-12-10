@@ -2,6 +2,7 @@
 //!
 //! This module contains zero `unsafe` code and never imports any OS windowing or UI toolkit.
 
+pub mod audio;
 pub mod controller;
 pub mod display;
 pub mod dock;
