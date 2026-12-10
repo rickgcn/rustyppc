@@ -41,7 +41,10 @@ use rustyppc_core::time::VirtTime;
 use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::adb::AdbBus;
-use crate::dma::dbdma::{DbdmaChannel, DbdmaController, DrainDbdmaTarget, NullDbdmaTarget};
+use crate::dma::dbdma::{
+    DbdmaChannel, DbdmaController, DbdmaStreamResult, DbdmaTarget, DrainDbdmaTarget,
+    NullDbdmaTarget,
+};
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
@@ -156,6 +159,26 @@ impl HeathrowConfig {
             ide1_drives: [None, None],
             trace: Arc::new(NullTrace),
         }
+    }
+}
+
+/// Minimal zero-fill [`DbdmaTarget`] for Heathrow's unimplemented `AUDIO_IN` DBDMA channel (Ch 9).
+///
+/// Supplies PCM silence so guest audio drivers probing or stopping an input ring retire cleanly
+/// to `STOP` until the full `Screamer` / `AWACS` capture engine is implemented.
+struct SilenceDbdmaTarget;
+
+impl DbdmaTarget for SilenceDbdmaTarget {
+    fn dma_read(&mut self, _key: u8, buf: &mut [u8], _is_last: bool) -> DbdmaStreamResult {
+        buf.fill(0);
+        DbdmaStreamResult::Progress {
+            transferred: buf.len(),
+            end_of_record: false,
+        }
+    }
+
+    fn dma_write(&mut self, _key: u8, _buf: &[u8], _is_last: bool) -> DbdmaStreamResult {
+        DbdmaStreamResult::Stalled
     }
 }
 
@@ -291,6 +314,11 @@ impl Heathrow {
                 // TODO: Route Channel 8 to the Screamer / AWACS audio mixer once implemented.
                 let mut drain = DrainDbdmaTarget;
                 ch.step(dma.as_ref(), &mut drain, self.now);
+            }
+            dbdma_channel::AUDIO_IN => {
+                // TODO: Route Channel 9 to the Screamer / AWACS capture path once implemented.
+                let mut silence = SilenceDbdmaTarget;
+                ch.step(dma.as_ref(), &mut silence, self.now);
             }
             dbdma_channel::IDE0 => {
                 let mut target = self.ide0.lock().unwrap();
@@ -710,5 +738,97 @@ impl Snapshotable for Heathrow {
         }
         let nvram_ver = reader.read_u32()?;
         self.nvram.lock().unwrap().load_state(nvram_ver, reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::dma::dbdma::{cmd, cond, key, reg as dma_reg, status as dma_status};
+    use rustyppc_core::addr::PhysAddr;
+    use rustyppc_core::bus::DmaBus;
+
+    struct TestRam(Mutex<Vec<u8>>);
+
+    impl TestRam {
+        fn new(len: usize, fill: u8) -> Self {
+            Self(Mutex::new(vec![fill; len]))
+        }
+    }
+
+    impl DmaBus for TestRam {
+        fn read_bytes(&self, addr: PhysAddr, dst: &mut [u8]) -> BusResult<()> {
+            let guard = self.0.lock().unwrap();
+            let start = addr.raw() as usize;
+            let end = start.checked_add(dst.len()).ok_or(BusFault::Unmapped)?;
+            if end > guard.len() {
+                return Err(BusFault::Unmapped);
+            }
+            dst.copy_from_slice(&guard[start..end]);
+            Ok(())
+        }
+
+        fn write_bytes(&self, addr: PhysAddr, src: &[u8]) -> BusResult<()> {
+            let mut guard = self.0.lock().unwrap();
+            let start = addr.raw() as usize;
+            let end = start.checked_add(src.len()).ok_or(BusFault::Unmapped)?;
+            if end > guard.len() {
+                return Err(BusFault::Unmapped);
+            }
+            guard[start..end].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn audio_in_dbdma_supplies_pcm_silence_and_retires_to_stop() {
+        let ram = Arc::new(TestRam::new(0x4000, 0xAA));
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut cfg = HeathrowConfig::minimal(irq);
+        cfg.dma = Some(ram.clone());
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Build a 2-descriptor AUDIO_IN (Ch 9) ring at 0x0100: INPUT_LAST 64B -> 0x1000, then STOP.
+        let in_cmd = (u16::from(cmd::INPUT_LAST) << 12)
+            | (u16::from(key::STREAM0) << 8)
+            | (u16::from(cond::NEVER) << 4);
+        let mut desc0 = [0u8; 16];
+        desc0[0..2].copy_from_slice(&64u16.to_le_bytes());
+        desc0[2..4].copy_from_slice(&in_cmd.to_le_bytes());
+        desc0[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &desc0).unwrap();
+
+        let stop_cmd = u16::from(cmd::STOP) << 12;
+        let mut desc1 = [0u8; 16];
+        desc1[2..4].copy_from_slice(&stop_cmd.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &desc1).unwrap();
+
+        let ch9_base = offset::DBDMA_START + (dbdma_channel::AUDIO_IN as u64) * 0x100;
+        heathrow
+            .write_bar(0, ch9_base + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0100)
+            .unwrap();
+        let run_val = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
+            | u32::from(dma_status::RUN);
+        heathrow
+            .write_bar(
+                0,
+                ch9_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(run_val),
+            )
+            .unwrap();
+
+        // Channel retires cleanly to ACTIVE=0, DEAD=0, and destination buffer is zero-filled.
+        let status = heathrow
+            .read_bar(0, ch9_base + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(status & (dma_status::ACTIVE | dma_status::DEAD), 0);
+
+        let mut pcm = [0xFFu8; 64];
+        ram.read_bytes(PhysAddr::from_u32(0x1000), &mut pcm)
+            .unwrap();
+        assert!(pcm.iter().all(|&b| b == 0));
     }
 }
