@@ -15,6 +15,7 @@ use rustyppc_cpu::cpu::{Cpu, StepStatus};
 use rustyppc_debug::trace::TraceSink;
 use rustyppc_devices::audio::AudioSink;
 use rustyppc_devices::input::HostInputEvent;
+use rustyppc_devices::net::NetBackend;
 use rustyppc_devices::serial::SerialBackend;
 use rustyppc_devices::storage::BlockBackend;
 use rustyppc_devices::video::DisplaySink;
@@ -62,6 +63,10 @@ pub struct BuildResources {
     pub display: Option<Arc<dyn DisplaySink>>,
     /// Optional host audio consumer for the board's primary sound controller.
     pub audio: Option<Arc<dyn AudioSink>>,
+    /// Host Layer 2 network backends keyed by board NIC slot identifier (for example `"ethernet0"`).
+    pub net_backends: BTreeMap<String, Box<dyn NetBackend>>,
+    /// Factory station MAC addresses keyed by board NIC slot identifier.
+    pub net_mac_addresses: BTreeMap<String, [u8; 6]>,
     /// Optional per-VM hardware trace sink shared across CPUs, buses, and devices.
     pub trace: Option<Arc<dyn TraceSink>>,
 }
@@ -110,6 +115,20 @@ impl BuildResources {
 
     pub fn with_audio(mut self, audio: Arc<dyn AudioSink>) -> Self {
         self.audio = Some(audio);
+        self
+    }
+
+    pub fn with_net_backend(
+        mut self,
+        slot_id: impl Into<String>,
+        backend: Box<dyn NetBackend>,
+    ) -> Self {
+        self.net_backends.insert(slot_id.into(), backend);
+        self
+    }
+
+    pub fn with_net_mac(mut self, slot_id: impl Into<String>, mac: [u8; 6]) -> Self {
+        self.net_mac_addresses.insert(slot_id.into(), mac);
         self
     }
 
@@ -247,6 +266,22 @@ pub trait Machine: Snapshotable + Send {
 
     /// Cumulative completed storage I/O operations across all attached storage controllers.
     fn storage_io_ops(&self) -> u64 {
+        0
+    }
+
+    /// Hot-swaps the Layer 2 network backend attached to the named NIC slot (for example `"ethernet0"`).
+    fn replace_net_backend(
+        &mut self,
+        slot_id: &str,
+        _backend: Box<dyn NetBackend>,
+    ) -> Result<(), String> {
+        Err(format!(
+            "network slot '{slot_id}' does not exist on this board"
+        ))
+    }
+
+    /// Cumulative Ethernet frames transmitted or received across all attached NICs.
+    fn net_io_ops(&self) -> u64 {
         0
     }
 }

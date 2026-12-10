@@ -14,8 +14,8 @@
 //! - **PCI expansion slots (`pci-slot-a/b/c`)**: Declared in [`GOSSAMER_DESCRIPTOR`] for
 //!   configuration validation; pluggable PCI device instantiation will be wired once optional
 //!   expansion cards are added to `rustyppc-devices`.
-//! - **Onboard audio, SCSI, floppy, and Ethernet cells**: Handled as stubs inside Heathrow until
-//!   their respective device models land.
+//! - **Onboard SCSI and floppy cells**: Handled as stubs inside Heathrow until their respective
+//!   device models land.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,6 +46,8 @@ use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::irq::heathrow::{HeathrowIrq, line};
 use rustyppc_devices::macio::heathrow::{HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig};
 use rustyppc_devices::macio::nvram::HeathrowNvram;
+use rustyppc_devices::net::bmac::{BMac, DEFAULT_MAC_ADDRESS};
+use rustyppc_devices::net::{NetBackend, NullNet};
 use rustyppc_devices::pmu::PowerSink;
 use rustyppc_devices::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE};
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
@@ -74,6 +76,9 @@ use crate::spec::MachineSpec;
 
 /// Stable machine registry identifier for Power Macintosh G3 (Beige) Rev B/C.
 pub const GOSSAMER_ID: MachineId = MachineId("apple.gossamer-rev-bc");
+
+/// Slot identifier for Gossamer's onboard Heathrow `BMAC` 10Base-T Ethernet interface.
+pub const GOSSAMER_ETH_SLOT: &str = "ethernet0";
 
 /// Expected size of the Old World Gossamer system ROM image (4 MiB).
 pub const GOSSAMER_ROM_SIZE: usize = 4 * 1024 * 1024;
@@ -482,6 +487,7 @@ pub struct GossamerBoard {
     adb_bus: Arc<Mutex<AdbBus>>,
     ide_channels: [Arc<Mutex<AppleIdeChannel>>; 2],
     has_removable_drive: bool,
+    bmac: Arc<Mutex<BMac>>,
     nvram: Arc<Mutex<HeathrowNvram>>,
     pram: Arc<Mutex<[u8; PRAM_SIZE]>>,
     trace: Arc<dyn TraceSink>,
@@ -875,6 +881,22 @@ impl Machine for GossamerBoard {
             .map(|ch| ch.lock().unwrap().total_io_ops())
             .fold(0u64, u64::saturating_add)
     }
+
+    fn replace_net_backend(
+        &mut self,
+        slot_id: &str,
+        backend: Box<dyn NetBackend>,
+    ) -> Result<(), String> {
+        if slot_id != GOSSAMER_ETH_SLOT {
+            return Err(format!("unknown network slot '{slot_id}'"));
+        }
+        self.bmac.lock().unwrap().replace_backend(backend);
+        Ok(())
+    }
+
+    fn net_io_ops(&self) -> u64 {
+        self.bmac.lock().unwrap().io_ops()
+    }
 }
 
 /// [`MachineBuilder`] constructing [`GossamerBoard`] instances from validated [`MachineSpec`]s.
@@ -994,6 +1016,15 @@ impl MachineBuilder for GossamerBuilder {
         adb.attach(Box::new(AdbMouse::new()));
         let adb_bus = Arc::new(Mutex::new(adb));
 
+        let net_backend: Box<dyn NetBackend> = resources
+            .net_backends
+            .remove(GOSSAMER_ETH_SLOT)
+            .unwrap_or_else(|| Box::new(NullNet));
+        let mac_address = resources
+            .net_mac_addresses
+            .remove(GOSSAMER_ETH_SLOT)
+            .unwrap_or(DEFAULT_MAC_ADDRESS);
+
         let heathrow = Heathrow::new(HeathrowConfig {
             irq: Arc::clone(&irq),
             dma: Some(Arc::clone(&ram) as Arc<dyn DmaBus>),
@@ -1010,12 +1041,16 @@ impl MachineBuilder for GossamerBuilder {
             ide0_drives,
             ide1_drives,
             audio_sink: resources.audio.take(),
+            net_backend,
+            mac_address,
             trace: Arc::clone(&trace),
         });
         let ide_channels = [
             heathrow.ide_channel(0).expect("Heathrow IDE0"),
             heathrow.ide_channel(1).expect("Heathrow IDE1"),
         ];
+        let bmac = heathrow.bmac_handle();
+        bmac.lock().unwrap().set_rx_notify(Arc::clone(&io_wake));
         let nvram = heathrow.nvram_handle();
         let pram = heathrow.pram_handle();
 
@@ -1124,6 +1159,7 @@ impl MachineBuilder for GossamerBuilder {
             adb_bus,
             ide_channels,
             has_removable_drive,
+            bmac,
             nvram,
             pram,
             trace,

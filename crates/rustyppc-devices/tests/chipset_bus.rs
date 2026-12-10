@@ -333,6 +333,8 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         ide0_drives: [None, None],
         ide1_drives: [None, None],
         audio_sink: None,
+        net_backend: Box::new(rustyppc_devices::net::NullNet),
+        mac_address: rustyppc_devices::net::bmac::DEFAULT_MAC_ADDRESS,
         trace: Arc::new(rustyppc_debug::trace::NullTrace),
     });
     assert!(grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)));

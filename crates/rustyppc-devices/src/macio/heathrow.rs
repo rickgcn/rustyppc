@@ -6,13 +6,15 @@
 //! - `0x00010..=0x0002F`: 64-line interrupt controller ([`HeathrowIrq`])
 //! - `0x00034..=0x0003F`: Media Bay Control (`MBCR`), Feature Control (`FCR`), and `Aux FCR`
 //! - `0x08000..=0x08FFF`: 16-channel `DBDMA` controller ([`DbdmaController`], `0x100`-byte stride)
+//! - `0x11000..=0x11FFF`: `BMAC` 10Base-T Ethernet MAC ([`BMac`], `IRQ 42`, `DBDMA` Ch 2/3)
 //! - `0x12000..=0x12FFF`: `Z85C30` ESCC legacy 68k-compatible alias (`+0` B ctrl, `+2` A ctrl,
 //!   `+4` B data, `+6` A data)
 //! - `0x13000..=0x13FFF`: `Z85C30` ESCC `MacRISC` 16-byte stride (`+0x00` B ctrl, `+0x10` B data,
 //!   `+0x20` A ctrl, `+0x30` A data)
-//! - `0x16000..=0x17FFF`: `VIA1` + Apple `Cuda` ([`ViaCuda`]) with 512-byte register stride
-//! - `0x20000..=0x20FFF`: Internal `IDE0` channel ([`AppleIdeChannel`], `IRQ 13`, `DBDMA` Ch 11)
 //! - `0x14000..=0x14FFF`: `Screamer` / `AWACS` audio codec ([`ScreamerAudio`], `IRQ 17`, `DBDMA` Ch 8/9)
+//! - `0x16000..=0x17FFF`: `VIA1` + Apple `Cuda` ([`ViaCuda`]) with 512-byte register stride
+//! - `0x19000..=0x19FFF`: `ENET_ROM` 16-byte-strided bit-reversed station MAC address ROM
+//! - `0x20000..=0x20FFF`: Internal `IDE0` channel ([`AppleIdeChannel`], `IRQ 13`, `DBDMA` Ch 11)
 //! - `0x21000..=0x21FFF`: Internal `IDE1` channel ([`AppleIdeChannel`], `IRQ 14`, `DBDMA` Ch 12)
 //! - `0x60000..=0x7FFFF`: 8 KiB strided NVRAM ([`HeathrowNvram`])
 //!
@@ -25,7 +27,6 @@
 //!   0xE2`, `IRQ 12`) that completes `RESETMESH`/`ARBITRATE`/`BUSFREE` and reports Selection Timeout
 //!   (`EXC_SELTO`) on `SELECT` so firmware and OS SCSI bus scans finish cleanly without attached
 //!   SCSI targets. Full SCSI target/DBDMA support is deferred.
-//! - **`BMAC` Ethernet controller** (`0x11000..=0x11FFF`): 10Base-T Ethernet MAC and PHY.
 //! - **`SWIM3` floppy controller** (`0x15000..=0x15FFF`): Internal floppy drive interface.
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
 //!   for readback without gating clocks or holding sub-cells in reset.
@@ -48,6 +49,8 @@ use crate::dma::dbdma::{DbdmaChannel, DbdmaController, NullDbdmaTarget, status a
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
+use crate::net::bmac::{BMAC_TX_LATENCY_NS, BMac, BMacConfig, DEFAULT_MAC_ADDRESS};
+use crate::net::{NetBackend, NullNet};
 use crate::pci::{BarKind, BarSpec, PciAddress, PciConfigSpace, PciDevice, PciHeaderInit};
 use crate::pmu::PowerSink;
 use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE, ViaCuda};
@@ -76,6 +79,8 @@ pub mod offset {
     pub const DBDMA_END: u64 = 0x0_8FFF;
     pub const MESH_START: u64 = 0x1_0000;
     pub const MESH_END: u64 = 0x1_0FFF;
+    pub const BMAC_START: u64 = 0x1_1000;
+    pub const BMAC_END: u64 = 0x1_1FFF;
     pub const ESCC_LEGACY_START: u64 = 0x1_2000;
     pub const ESCC_LEGACY_END: u64 = 0x1_2FFF;
     pub const ESCC_START: u64 = 0x1_3000;
@@ -84,6 +89,8 @@ pub mod offset {
     pub const AUDIO_END: u64 = 0x1_4FFF;
     pub const VIA1_START: u64 = 0x1_6000;
     pub const VIA1_END: u64 = 0x1_7FFF;
+    pub const ENET_ROM_START: u64 = 0x1_9000;
+    pub const ENET_ROM_END: u64 = 0x1_9FFF;
     pub const IDE0_START: u64 = 0x2_0000;
     pub const IDE0_END: u64 = 0x2_0FFF;
     pub const IDE1_START: u64 = 0x2_1000;
@@ -143,6 +150,8 @@ pub struct HeathrowConfig {
     pub ide0_drives: [Option<IdeDevice>; 2],
     pub ide1_drives: [Option<IdeDevice>; 2],
     pub audio_sink: Option<Arc<dyn AudioSink>>,
+    pub net_backend: Box<dyn NetBackend>,
+    pub mac_address: [u8; 6],
     pub trace: Arc<dyn TraceSink>,
 }
 
@@ -163,6 +172,8 @@ impl HeathrowConfig {
             ide0_drives: [None, None],
             ide1_drives: [None, None],
             audio_sink: None,
+            net_backend: Box::new(NullNet),
+            mac_address: DEFAULT_MAC_ADDRESS,
             trace: Arc::new(NullTrace),
         }
     }
@@ -393,6 +404,8 @@ pub struct Heathrow {
     dma: Option<Arc<dyn DmaBus>>,
     dbdma: DbdmaController,
     mesh: EmptyMeshScsi,
+    bmac: Arc<Mutex<BMac>>,
+    bmac_tx_dma_deadline: Option<VirtTime>,
     scc: Z8530,
     audio: ScreamerAudio,
     audio_dma_deadline: [Option<VirtTime>; 2],
@@ -456,6 +469,13 @@ impl Heathrow {
         via_cuda.set_trace(Arc::clone(&cfg.trace));
 
         let mesh = EmptyMeshScsi::new(Arc::clone(&irq_sink));
+        let bmac = Arc::new(Mutex::new(BMac::new(BMacConfig {
+            irq: Arc::clone(&irq_sink),
+            irq_line: line::BMAC,
+            mac_address: cfg.mac_address,
+            backend: cfg.net_backend,
+            trace: Arc::clone(&cfg.trace),
+        })));
         let mut audio =
             ScreamerAudio::new(Some(Arc::clone(&irq_sink)), line::AUDIO, cfg.audio_sink);
         audio.set_trace(Arc::clone(&cfg.trace));
@@ -480,6 +500,8 @@ impl Heathrow {
             dma: cfg.dma,
             dbdma,
             mesh,
+            bmac,
+            bmac_tx_dma_deadline: None,
             scc,
             audio,
             audio_dma_deadline: [None, None],
@@ -510,6 +532,10 @@ impl Heathrow {
             1 => Some(Arc::clone(&self.ide1)),
             _ => None,
         }
+    }
+
+    pub fn bmac_handle(&self) -> Arc<Mutex<BMac>> {
+        Arc::clone(&self.bmac)
     }
 
     fn is_audio_channel_runnable(&self, channel_idx: usize) -> bool {
@@ -545,6 +571,18 @@ impl Heathrow {
             return;
         };
         let deferred = match channel_idx {
+            dbdma_channel::BMAC_TX => {
+                let mut guard = self.bmac.lock().unwrap();
+                let mut target = guard.tx_dma_target(self.now);
+                ch.step(dma.as_ref(), &mut target, self.now);
+                Vec::new()
+            }
+            dbdma_channel::BMAC_RX => {
+                let mut guard = self.bmac.lock().unwrap();
+                let mut target = guard.rx_dma_target(self.now);
+                ch.step(dma.as_ref(), &mut target, self.now);
+                Vec::new()
+            }
             dbdma_channel::AUDIO_OUT => {
                 let mut target = self.audio.playback_target(AUDIO_CHUNK_BYTES, bar0_base);
                 ch.step(dma.as_ref(), &mut target, self.now);
@@ -691,6 +729,20 @@ impl PciDevice for Heathrow {
             offset::MESH_START..=offset::MESH_END => {
                 Ok(self.mesh.read(offset - offset::MESH_START))
             }
+            offset::BMAC_START..=offset::BMAC_END => {
+                self.bmac
+                    .lock()
+                    .unwrap()
+                    .read_reg(offset - offset::BMAC_START, size, self.now)
+            }
+            offset::ENET_ROM_START..=offset::ENET_ROM_END => {
+                let byte = self
+                    .bmac
+                    .lock()
+                    .unwrap()
+                    .read_enet_rom(offset - offset::ENET_ROM_START);
+                Ok(u64::from(byte))
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 Ok(self.read_escc(ch, is_data))
@@ -806,6 +858,19 @@ impl PciDevice for Heathrow {
                     .write(offset - offset::DBDMA_START, size, value)?
                 {
                     match ch_idx {
+                        dbdma_channel::BMAC_TX => {
+                            if self.is_audio_channel_runnable(dbdma_channel::BMAC_TX) {
+                                self.bmac_tx_dma_deadline =
+                                    Some(self.now.saturating_add(BMAC_TX_LATENCY_NS));
+                            } else {
+                                self.bmac_tx_dma_deadline = None;
+                            }
+                        }
+                        dbdma_channel::BMAC_RX => {
+                            if self.bmac.lock().unwrap().poll_backend(self.now) {
+                                self.step_dbdma_channel(dbdma_channel::BMAC_RX);
+                            }
+                        }
                         dbdma_channel::AUDIO_OUT => {
                             let reg_off = (offset - offset::DBDMA_START) & 0xFF;
                             if self
@@ -863,6 +928,12 @@ impl PciDevice for Heathrow {
                 self.mesh.write(offset - offset::MESH_START, value);
                 Ok(())
             }
+            offset::BMAC_START..=offset::BMAC_END => self.bmac.lock().unwrap().write_reg(
+                offset - offset::BMAC_START,
+                size,
+                value,
+                self.now,
+            ),
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 self.write_escc(ch, is_data, value);
@@ -926,6 +997,8 @@ impl PciDevice for Heathrow {
         self.irq.reset_shared();
         self.dbdma.reset();
         self.mesh.reset();
+        self.bmac.lock().unwrap().reset();
+        self.bmac_tx_dma_deadline = None;
         self.scc.reset();
         self.audio.reset(hard);
         self.audio_dma_deadline = [None, None];
@@ -941,6 +1014,19 @@ impl PciDevice for Heathrow {
         self.audio.set_now(now);
         self.via_cuda.tick(now);
         self.scc.poll_rx();
+        if self.bmac.lock().unwrap().poll_backend(now) {
+            self.step_dbdma_channel(dbdma_channel::BMAC_RX);
+        }
+        if self
+            .bmac_tx_dma_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.bmac_tx_dma_deadline = None;
+            self.step_dbdma_channel(dbdma_channel::BMAC_TX);
+            if self.bmac.lock().unwrap().has_rx_frame() {
+                self.step_dbdma_channel(dbdma_channel::BMAC_RX);
+            }
+        }
         self.ide0.lock().unwrap().tick(now);
         self.ide1.lock().unwrap().tick(now);
         if self.ide_dma_deadline[0].is_some_and(|deadline| now >= deadline) {
@@ -966,6 +1052,7 @@ impl PciDevice for Heathrow {
     fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
         let candidates = [
             self.via_cuda.next_deadline(now),
+            self.bmac_tx_dma_deadline,
             self.ide0.lock().unwrap().next_deadline(now),
             self.ide1.lock().unwrap().next_deadline(now),
             self.ide_dma_deadline[0],
@@ -994,6 +1081,14 @@ impl Snapshotable for Heathrow {
         writer.write_u32(self.dbdma.snapshot_version())?;
         self.dbdma.save_state(writer)?;
         self.mesh.save_state(writer)?;
+        let bmac = self.bmac.lock().unwrap();
+        writer.write_u32(bmac.snapshot_version())?;
+        bmac.save_state(writer)?;
+        drop(bmac);
+        writer.write_u64(
+            self.bmac_tx_dma_deadline
+                .map_or(u64::MAX, VirtTime::as_nanos),
+        )?;
         writer.write_u32(self.scc.snapshot_version())?;
         self.scc.save_state(writer)?;
         writer.write_u32(self.audio.snapshot_version())?;
@@ -1038,6 +1133,11 @@ impl Snapshotable for Heathrow {
         let dbdma_ver = reader.read_u32()?;
         self.dbdma.load_state(dbdma_ver, reader)?;
         self.mesh.load_state(reader)?;
+        let bmac_ver = reader.read_u32()?;
+        self.bmac.lock().unwrap().load_state(bmac_ver, reader)?;
+        let bmac_tx_ns = reader.read_u64()?;
+        self.bmac_tx_dma_deadline =
+            (bmac_tx_ns != u64::MAX).then(|| VirtTime::from_nanos(bmac_tx_ns));
         let scc_ver = reader.read_u32()?;
         self.scc.load_state(scc_ver, reader)?;
         let audio_ver = reader.read_u32()?;
@@ -1555,5 +1655,136 @@ mod tests {
             irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
             0
         );
+    }
+
+    #[test]
+    fn bmac_dbdma_tx_loopback_rx_and_enet_rom_work_through_heathrow() {
+        use crate::net::bmac::{bits as bmac_bits, reg as bmac_reg};
+
+        let ram = Arc::new(TestRam::new(0x8000, 0x00));
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut cfg = HeathrowConfig::minimal(Arc::clone(&irq));
+        cfg.dma = Some(ram.clone());
+        cfg.mac_address = [0x00, 0x05, 0x02, 0x12, 0x34, 0x56];
+        let mut heathrow = Heathrow::new(cfg);
+
+        // ENET_ROM at 0x19000 returns bit-reversed MAC bytes at 16-byte stride.
+        for (i, &expected) in [0x00u8, 0x05, 0x02, 0x12, 0x34, 0x56].iter().enumerate() {
+            let b = heathrow
+                .read_bar(
+                    0,
+                    offset::ENET_ROM_START + (i as u64) * 0x10,
+                    AccessSize::U8,
+                )
+                .unwrap() as u8;
+            assert_eq!(b, expected.reverse_bits());
+        }
+
+        // Enable BMAC TX/RX in XIF loopback mode with CRC_NO_STRIP.
+        let bmac_w = |h: &mut Heathrow, reg: u64, val: u16| {
+            h.write_bar(0, offset::BMAC_START + reg, AccessSize::U16, u64::from(val))
+                .unwrap();
+        };
+        bmac_w(
+            &mut heathrow,
+            bmac_reg::XIFC,
+            bmac_bits::XIFC_TX_OUTPUT_ENABLE | bmac_bits::XIFC_XIF_LOOPBACK,
+        );
+        bmac_w(&mut heathrow, bmac_reg::TXCFG, bmac_bits::TXCFG_MAC_ENABLE);
+        bmac_w(
+            &mut heathrow,
+            bmac_reg::RXCFG,
+            bmac_bits::RXCFG_MAC_ENABLE | bmac_bits::RXCFG_CRC_NO_STRIP,
+        );
+
+        // Place a 60-byte Ethernet frame at RAM 0x1000.
+        let mut tx_frame = vec![0u8; 60];
+        tx_frame[0..6].copy_from_slice(&[0x00, 0x05, 0x02, 0x12, 0x34, 0x56]);
+        tx_frame[6..12].copy_from_slice(&[0x00, 0x05, 0x02, 0x12, 0x34, 0x56]);
+        tx_frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        tx_frame[14..18].copy_from_slice(b"PING");
+        ram.write_bytes(PhysAddr::from_u32(0x1000), &tx_frame)
+            .unwrap();
+
+        // Arm RX DBDMA Ch 3 at 0x0300: INPUT_LAST 1520B -> 0x2000 (INTR_ALWAYS), then STOP.
+        let rx_cmd = (u16::from(cmd::INPUT_LAST) << 12) | (u16::from(cond::ALWAYS) << 4);
+        let mut rx_d0 = [0u8; 16];
+        rx_d0[0..2].copy_from_slice(&1520u16.to_le_bytes());
+        rx_d0[2..4].copy_from_slice(&rx_cmd.to_le_bytes());
+        rx_d0[4..8].copy_from_slice(&0x2000u32.to_le_bytes());
+        let mut stop_desc = [0u8; 16];
+        stop_desc[2..4].copy_from_slice(&(u16::from(cmd::STOP) << 12).to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0300), &rx_d0).unwrap();
+        ram.write_bytes(PhysAddr::from_u32(0x0310), &stop_desc)
+            .unwrap();
+
+        let rx_ch = offset::DBDMA_START + (dbdma_channel::BMAC_RX as u64) * 0x100;
+        heathrow
+            .write_bar(0, rx_ch + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0300)
+            .unwrap();
+        let run_wake = u64::from(dma_status::RUN | dma_status::WAKE);
+        heathrow
+            .write_bar(
+                0,
+                rx_ch + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                (run_wake << 16) | run_wake,
+            )
+            .unwrap();
+
+        // Arm TX DBDMA Ch 2 at 0x0200 with Linux-style WAIT_IFCLR on S5 (`wait_sel = 0x0020_0020`).
+        let tx_cmd = (u16::from(cmd::OUTPUT_LAST) << 12)
+            | (u16::from(cond::ALWAYS) << 4)
+            | u16::from(cond::IF_FALSE);
+        let mut tx_d0 = [0u8; 16];
+        tx_d0[0..2].copy_from_slice(&60u16.to_le_bytes());
+        tx_d0[2..4].copy_from_slice(&tx_cmd.to_le_bytes());
+        tx_d0[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0200), &tx_d0).unwrap();
+        ram.write_bytes(PhysAddr::from_u32(0x0210), &stop_desc)
+            .unwrap();
+
+        let tx_ch = offset::DBDMA_START + (dbdma_channel::BMAC_TX as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                tx_ch + dma_reg::WAIT_SELECT,
+                AccessSize::U32,
+                0x0020_0020,
+            )
+            .unwrap();
+        heathrow
+            .write_bar(0, tx_ch + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0200)
+            .unwrap();
+        heathrow
+            .write_bar(
+                0,
+                tx_ch + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                (run_wake << 16) | run_wake,
+            )
+            .unwrap();
+
+        // Advance past TX DMA virtual-time latency; loopback delivers 60B + 4B FCS + 2B status = 66B.
+        heathrow.tick(VirtTime::from_nanos(BMAC_TX_LATENCY_NS));
+
+        let mut rx_status_word = [0u8; 4];
+        ram.read_bytes(PhysAddr::from_u32(0x030C), &mut rx_status_word)
+            .unwrap();
+        let rx_res = u16::from_le_bytes([rx_status_word[0], rx_status_word[1]]);
+        let rx_xfer = u16::from_le_bytes([rx_status_word[2], rx_status_word[3]]);
+        assert_ne!(rx_xfer & dma_status::ACTIVE, 0);
+        assert_eq!(1520 - rx_res, 66);
+
+        let mut rx_buf = [0u8; 66];
+        ram.read_bytes(PhysAddr::from_u32(0x2000), &mut rx_buf)
+            .unwrap();
+        assert_eq!(&rx_buf[..60], &tx_frame[..]);
+        assert_eq!(u16::from_be_bytes([rx_buf[64], rx_buf[65]]), 64);
+
+        // High-bank DBDMA edge IRQs 32 (TX) and 33 (RX) are both latched in EVENTS & LEVELS.
+        let high_events = irq.read_reg(0x10, AccessSize::U32).unwrap() as u32;
+        assert_ne!(high_events & (1 << 0), 0); // IRQ 32 BMAC_TX_DMA
+        assert_ne!(high_events & (1 << 1), 0); // IRQ 33 BMAC_RX_DMA
     }
 }
