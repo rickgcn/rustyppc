@@ -266,6 +266,23 @@ pub trait Machine: Snapshotable + Send {
 
     /// Cumulative completed storage I/O operations across all attached storage controllers.
     fn storage_io_ops(&self) -> u64 {
+        self.hdd_io_ops()
+            .saturating_add(self.cd_io_ops())
+            .saturating_add(self.fdd_io_ops())
+    }
+
+    /// Cumulative completed hard disk I/O operations (ATA and SCSI disks).
+    fn hdd_io_ops(&self) -> u64 {
+        0
+    }
+
+    /// Cumulative completed optical drive I/O operations (ATAPI and SCSI CD-ROMs).
+    fn cd_io_ops(&self) -> u64 {
+        0
+    }
+
+    /// Cumulative completed floppy drive I/O operations.
+    fn fdd_io_ops(&self) -> u64 {
         0
     }
 

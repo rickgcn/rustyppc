@@ -6,6 +6,7 @@
 //! - `0x00010..=0x0002F`: 64-line interrupt controller ([`HeathrowIrq`])
 //! - `0x00034..=0x0003F`: Media Bay Control (`MBCR`), Feature Control (`FCR`), and `Aux FCR`
 //! - `0x08000..=0x08FFF`: 16-channel `DBDMA` controller ([`DbdmaController`], `0x100`-byte stride)
+//! - `0x10000..=0x10FFF`: `MESH` 8-bit SCSI controller ([`MeshScsi`], `IRQ 12`, `DBDMA` Ch 0)
 //! - `0x11000..=0x11FFF`: `BMAC` 10Base-T Ethernet MAC ([`BMac`], `IRQ 42`, `DBDMA` Ch 2/3)
 //! - `0x12000..=0x12FFF`: `Z85C30` ESCC legacy 68k-compatible alias (`+0` B ctrl, `+2` A ctrl,
 //!   `+4` B data, `+6` A data)
@@ -23,10 +24,6 @@
 //! The following internal Heathrow functional blocks currently decode as zero-returning stubs
 //! (writes ignored) so firmware device probing completes without bus faults:
 //!
-//! - **`MESH` SCSI controller** (`0x10000..=0x10FFF`): Minimal empty-bus register shell (`MESH_ID =
-//!   0xE2`, `IRQ 12`) that completes `RESETMESH`/`ARBITRATE`/`BUSFREE` and reports Selection Timeout
-//!   (`EXC_SELTO`) on `SELECT` so firmware and OS SCSI bus scans finish cleanly without attached
-//!   SCSI targets. Full SCSI target/DBDMA support is deferred.
 //! - **`SWIM3` floppy controller** (`0x15000..=0x15FFF`): Internal floppy drive interface.
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
 //!   for readback without gating clocks or holding sub-cells in reset.
@@ -57,6 +54,11 @@ use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE, ViaCuda};
 use crate::serial::z8530::{Channel, Z8530};
 use crate::serial::{NullSerial, SerialBackend};
 use crate::storage::apple_ide::{AppleIdeChannel, IDE_CMD_LATENCY_NS, IdeDevice};
+use crate::storage::mesh::MeshScsi;
+use crate::storage::scsi::{SCSI_MAX_TARGETS, ScsiDevice};
+
+/// Virtual-time delay (20 µs) between arming MESH DBDMA Ch 0 and executing its descriptor ring.
+const MESH_DMA_LATENCY_NS: u64 = 20_000;
 
 /// Standard PCI slot for Apple Heathrow on Gossamer (`00:10.0`).
 pub const HEATHROW_PCI_ADDR: PciAddress = PciAddress {
@@ -149,6 +151,7 @@ pub struct HeathrowConfig {
     pub adb_bus: Arc<Mutex<AdbBus>>,
     pub ide0_drives: [Option<IdeDevice>; 2],
     pub ide1_drives: [Option<IdeDevice>; 2],
+    pub scsi_targets: [Option<ScsiDevice>; SCSI_MAX_TARGETS],
     pub audio_sink: Option<Arc<dyn AudioSink>>,
     pub net_backend: Box<dyn NetBackend>,
     pub mac_address: [u8; 6],
@@ -171,225 +174,12 @@ impl HeathrowConfig {
             adb_bus: Arc::new(Mutex::new(AdbBus::new())),
             ide0_drives: [None, None],
             ide1_drives: [None, None],
+            scsi_targets: std::array::from_fn(|_| None),
             audio_sink: None,
             net_backend: Box::new(NullNet),
             mac_address: DEFAULT_MAC_ADDRESS,
             trace: Arc::new(NullTrace),
         }
-    }
-}
-
-/// Minimal empty-bus Apple `MESH` SCSI register shell (`0x10000..=0x10FFF`, `IRQ 12`).
-///
-/// Implements the 16-byte-strided `MESH` register file (`MESH_ID = 0xE2`) for an unpopulated SCSI
-/// bus so Classic Mac OS SCSI Manager bus scans complete cleanly via Selection Timeout.
-struct EmptyMeshScsi {
-    count_lo: u8,
-    count_hi: u8,
-    sequence: u8,
-    bus_status0: u8,
-    bus_status1: u8,
-    exception: u8,
-    error: u8,
-    intr_mask: u8,
-    interrupt: u8,
-    source_id: u8,
-    dest_id: u8,
-    sync_parms: u8,
-    sel_timeout: u8,
-    irq_sink: Arc<dyn IrqSink>,
-}
-
-impl EmptyMeshScsi {
-    const MESH_ID_HEATHROW: u8 = 0xE2;
-    const BS0_BSY: u8 = 0x20;
-    const BS1_RST: u8 = 0x80;
-    const EXC_SELTO: u8 = 0x01;
-    const ERR_SCSIRESET: u8 = 0x20;
-    const INT_CMDDONE: u8 = 0x01;
-    const INT_EXCEPTION: u8 = 0x02;
-    const INT_ERROR: u8 = 0x04;
-
-    fn new(irq_sink: Arc<dyn IrqSink>) -> Self {
-        Self {
-            count_lo: 0,
-            count_hi: 0,
-            sequence: 0,
-            bus_status0: 0,
-            bus_status1: 0,
-            exception: 0,
-            error: 0,
-            intr_mask: 0,
-            interrupt: 0,
-            source_id: 7,
-            dest_id: 0,
-            sync_parms: 0x02,
-            sel_timeout: 0,
-            irq_sink,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.count_lo = 0;
-        self.count_hi = 0;
-        self.sequence = 0;
-        self.bus_status0 = 0;
-        self.bus_status1 = 0;
-        self.exception = 0;
-        self.error = 0;
-        self.intr_mask = 0;
-        self.interrupt = 0;
-        self.source_id = 7;
-        self.dest_id = 0;
-        self.sync_parms = 0x02;
-        self.sel_timeout = 0;
-        self.sync_irq();
-    }
-
-    fn sync_irq(&self) {
-        let active = (self.interrupt & self.intr_mask & 0x07) != 0;
-        self.irq_sink.set_level(line::MESH_SCSI, active);
-    }
-
-    fn read(&self, rel: u64) -> u64 {
-        let val = match rel & 0xF0 {
-            0x00 => self.count_lo,
-            0x10 => self.count_hi,
-            0x20 => 0,
-            0x30 => self.sequence,
-            0x40 => self.bus_status0,
-            0x50 => self.bus_status1,
-            0x60 => 0,
-            0x70 => self.exception,
-            0x80 => self.error,
-            0x90 => self.intr_mask,
-            0xA0 => self.interrupt,
-            0xB0 => self.source_id,
-            0xC0 => self.dest_id,
-            0xD0 => self.sync_parms,
-            0xE0 => Self::MESH_ID_HEATHROW,
-            0xF0 => self.sel_timeout,
-            _ => 0,
-        };
-        u64::from(val)
-    }
-
-    fn write(&mut self, rel: u64, value: u64) {
-        let byte = value as u8;
-        match rel & 0xF0 {
-            0x00 => self.count_lo = byte,
-            0x10 => self.count_hi = byte,
-            0x20 => {}
-            0x30 => {
-                self.sequence = byte;
-                match byte & 0x0F {
-                    // ARBITRATE: empty bus is immediately won.
-                    0x01 => {
-                        self.bus_status0 = Self::BS0_BSY;
-                        self.interrupt |= Self::INT_CMDDONE;
-                    }
-                    // SELECT: no targets attached on empty bus -> Selection Timeout.
-                    0x02 => {
-                        self.bus_status0 = 0;
-                        self.exception |= Self::EXC_SELTO;
-                        self.interrupt |= Self::INT_CMDDONE | Self::INT_EXCEPTION;
-                    }
-                    // COMMAND / STATUS / DATA / MSG / BUSFREE: complete cleanly.
-                    0x03..=0x09 => {
-                        if (byte & 0x0F) == 0x09 {
-                            self.bus_status0 = 0;
-                        }
-                        self.interrupt |= Self::INT_CMDDONE;
-                    }
-                    // RESETMESH: clear bus/error state and signal command done.
-                    0x0E => {
-                        self.bus_status0 = 0;
-                        self.bus_status1 = 0;
-                        self.exception = 0;
-                        self.error = 0;
-                        self.interrupt = Self::INT_CMDDONE;
-                    }
-                    // ENBPARSEL / DISPARSEL / ENBRESEL / DISRESEL / FLUSHFIFO / NOP: no IRQ.
-                    _ => {}
-                }
-                self.sync_irq();
-            }
-            0x50 => {
-                let prev_rst = (self.bus_status1 & Self::BS1_RST) != 0;
-                self.bus_status1 = byte & Self::BS1_RST;
-                if !prev_rst && (self.bus_status1 & Self::BS1_RST) != 0 {
-                    self.bus_status0 = 0;
-                    self.error |= Self::ERR_SCSIRESET;
-                    self.interrupt |= Self::INT_ERROR;
-                }
-                self.sync_irq();
-            }
-            0x70 => {
-                self.exception &= !byte;
-            }
-            0x80 => {
-                self.error &= !byte;
-            }
-            0x90 => {
-                self.intr_mask = byte & 0x07;
-                self.sync_irq();
-            }
-            0xA0 => {
-                self.interrupt &= !(byte & 0x07);
-                if (byte & Self::INT_EXCEPTION) != 0 {
-                    self.exception = 0;
-                }
-                if (byte & Self::INT_ERROR) != 0 {
-                    self.error = 0;
-                }
-                self.sync_irq();
-            }
-            0xB0 => self.source_id = byte & 0x07,
-            0xC0 => self.dest_id = byte & 0x07,
-            0xD0 => self.sync_parms = byte,
-            0xF0 => self.sel_timeout = byte,
-            _ => {}
-        }
-    }
-
-    fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
-        writer.write_bytes(&[
-            self.count_lo,
-            self.count_hi,
-            self.sequence,
-            self.bus_status0,
-            self.bus_status1,
-            self.exception,
-            self.error,
-            self.intr_mask,
-            self.interrupt,
-            self.source_id,
-            self.dest_id,
-            self.sync_parms,
-            self.sel_timeout,
-        ])
-    }
-
-    fn load_state(&mut self, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
-        let buf = reader.read_bytes()?;
-        if buf.len() != 13 {
-            return Err(SnapshotError::CorruptData("unexpected MESH state length"));
-        }
-        self.count_lo = buf[0];
-        self.count_hi = buf[1];
-        self.sequence = buf[2];
-        self.bus_status0 = buf[3];
-        self.bus_status1 = buf[4];
-        self.exception = buf[5];
-        self.error = buf[6];
-        self.intr_mask = buf[7];
-        self.interrupt = buf[8];
-        self.source_id = buf[9];
-        self.dest_id = buf[10];
-        self.sync_parms = buf[11];
-        self.sel_timeout = buf[12];
-        self.sync_irq();
-        Ok(())
     }
 }
 
@@ -403,7 +193,8 @@ pub struct Heathrow {
     irq: Arc<HeathrowIrq>,
     dma: Option<Arc<dyn DmaBus>>,
     dbdma: DbdmaController,
-    mesh: EmptyMeshScsi,
+    mesh: Arc<Mutex<MeshScsi>>,
+    mesh_dma_deadline: Option<VirtTime>,
     bmac: Arc<Mutex<BMac>>,
     bmac_tx_dma_deadline: Option<VirtTime>,
     scc: Z8530,
@@ -468,7 +259,12 @@ impl Heathrow {
         );
         via_cuda.set_trace(Arc::clone(&cfg.trace));
 
-        let mesh = EmptyMeshScsi::new(Arc::clone(&irq_sink));
+        let mesh = Arc::new(Mutex::new(MeshScsi::new(
+            cfg.scsi_targets,
+            line::MESH_SCSI,
+            Arc::clone(&irq_sink),
+            Arc::clone(&cfg.trace),
+        )));
         let bmac = Arc::new(Mutex::new(BMac::new(BMacConfig {
             irq: Arc::clone(&irq_sink),
             irq_line: line::BMAC,
@@ -500,6 +296,7 @@ impl Heathrow {
             dma: cfg.dma,
             dbdma,
             mesh,
+            mesh_dma_deadline: None,
             bmac,
             bmac_tx_dma_deadline: None,
             scc,
@@ -538,6 +335,10 @@ impl Heathrow {
         Arc::clone(&self.bmac)
     }
 
+    pub fn mesh_handle(&self) -> Arc<Mutex<MeshScsi>> {
+        Arc::clone(&self.mesh)
+    }
+
     fn is_audio_channel_runnable(&self, channel_idx: usize) -> bool {
         let Some(ch) = self.dbdma.channel(channel_idx) else {
             return false;
@@ -571,6 +372,11 @@ impl Heathrow {
             return;
         };
         let deferred = match channel_idx {
+            dbdma_channel::MESH_SCSI => {
+                let mut target = self.mesh.lock().unwrap();
+                ch.step(dma.as_ref(), &mut *target, self.now);
+                Vec::new()
+            }
             dbdma_channel::BMAC_TX => {
                 let mut guard = self.bmac.lock().unwrap();
                 let mut target = guard.tx_dma_target(self.now);
@@ -727,7 +533,7 @@ impl PciDevice for Heathrow {
                 self.dbdma.read(offset - offset::DBDMA_START, size)
             }
             offset::MESH_START..=offset::MESH_END => {
-                Ok(self.mesh.read(offset - offset::MESH_START))
+                Ok(self.mesh.lock().unwrap().read(offset - offset::MESH_START))
             }
             offset::BMAC_START..=offset::BMAC_END => {
                 self.bmac
@@ -911,6 +717,10 @@ impl PciDevice for Heathrow {
                             }
                             self.sync_audio_dma_schedule(1, dbdma_channel::AUDIO_IN);
                         }
+                        dbdma_channel::MESH_SCSI => {
+                            self.mesh_dma_deadline =
+                                Some(self.now.saturating_add(MESH_DMA_LATENCY_NS));
+                        }
                         dbdma_channel::IDE0 => {
                             self.ide_dma_deadline[0] =
                                 Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
@@ -925,7 +735,14 @@ impl PciDevice for Heathrow {
                 Ok(())
             }
             offset::MESH_START..=offset::MESH_END => {
-                self.mesh.write(offset - offset::MESH_START, value);
+                let dma_ready = {
+                    let mut mesh = self.mesh.lock().unwrap();
+                    mesh.write(offset - offset::MESH_START, value, self.now);
+                    mesh.is_dma_ready()
+                };
+                if dma_ready {
+                    self.mesh_dma_deadline = Some(self.now.saturating_add(MESH_DMA_LATENCY_NS));
+                }
                 Ok(())
             }
             offset::BMAC_START..=offset::BMAC_END => self.bmac.lock().unwrap().write_reg(
@@ -996,7 +813,8 @@ impl PciDevice for Heathrow {
         self.aux_fcr = 0;
         self.irq.reset_shared();
         self.dbdma.reset();
-        self.mesh.reset();
+        self.mesh.lock().unwrap().reset();
+        self.mesh_dma_deadline = None;
         self.bmac.lock().unwrap().reset();
         self.bmac_tx_dma_deadline = None;
         self.scc.reset();
@@ -1029,6 +847,13 @@ impl PciDevice for Heathrow {
         }
         self.ide0.lock().unwrap().tick(now);
         self.ide1.lock().unwrap().tick(now);
+        if self
+            .mesh_dma_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.mesh_dma_deadline = None;
+            self.step_dbdma_channel(dbdma_channel::MESH_SCSI);
+        }
         if self.ide_dma_deadline[0].is_some_and(|deadline| now >= deadline) {
             self.ide_dma_deadline[0] = None;
             self.step_dbdma_channel(dbdma_channel::IDE0);
@@ -1052,6 +877,7 @@ impl PciDevice for Heathrow {
     fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
         let candidates = [
             self.via_cuda.next_deadline(now),
+            self.mesh_dma_deadline,
             self.bmac_tx_dma_deadline,
             self.ide0.lock().unwrap().next_deadline(now),
             self.ide1.lock().unwrap().next_deadline(now),
@@ -1080,7 +906,11 @@ impl Snapshotable for Heathrow {
         self.irq.save_state(writer)?;
         writer.write_u32(self.dbdma.snapshot_version())?;
         self.dbdma.save_state(writer)?;
-        self.mesh.save_state(writer)?;
+        let mesh = self.mesh.lock().unwrap();
+        writer.write_u32(mesh.snapshot_version())?;
+        mesh.save_state(writer)?;
+        drop(mesh);
+        writer.write_u64(self.mesh_dma_deadline.map_or(u64::MAX, VirtTime::as_nanos))?;
         let bmac = self.bmac.lock().unwrap();
         writer.write_u32(bmac.snapshot_version())?;
         bmac.save_state(writer)?;
@@ -1132,7 +962,11 @@ impl Snapshotable for Heathrow {
         self.irq.load_state_shared(irq_ver, reader)?;
         let dbdma_ver = reader.read_u32()?;
         self.dbdma.load_state(dbdma_ver, reader)?;
-        self.mesh.load_state(reader)?;
+        let mesh_ver = reader.read_u32()?;
+        self.mesh.lock().unwrap().load_state(mesh_ver, reader)?;
+        let mesh_dma_ns = reader.read_u64()?;
+        self.mesh_dma_deadline =
+            (mesh_dma_ns != u64::MAX).then(|| VirtTime::from_nanos(mesh_dma_ns));
         let bmac_ver = reader.read_u32()?;
         self.bmac.lock().unwrap().load_state(bmac_ver, reader)?;
         let bmac_tx_ns = reader.read_u64()?;
@@ -1617,9 +1451,12 @@ mod tests {
         // Enable all 3 MESH interrupt classes (CMDDONE | EXCEPTION | ERROR) via INTR_MASK (0x90).
         mesh_w(&mut heathrow, 0x90, 0x07);
 
-        // RESETMESH (0x0E) sets CMDDONE in INTERRUPT (0xA0) and asserts Heathrow IRQ 12.
+        // RESETMESH (0x0E) sets CMDDONE in INTERRUPT (0xA0) and masks interrupts per CHRPIO Table 290.
         mesh_w(&mut heathrow, 0x30, 0x0E);
         assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x01);
+        assert_eq!(mesh_r(&mut heathrow, 0x90), 0x00);
+        // Re-enable all 3 MESH interrupt classes (CMDDONE | EXCEPTION | ERROR) via INTR_MASK (0x90).
+        mesh_w(&mut heathrow, 0x90, 0x07);
         assert_ne!(
             irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
             0
@@ -1630,16 +1467,16 @@ mod tests {
             0
         );
 
-        // ARBITRATE (0x01) wins the empty bus (BSY=1 in BUS_STATUS0 0x40, CMDDONE=1).
+        // ARBITRATE (0x01) wins the empty bus (BSY=1 in BUS_STATUS1 0x50, CMDDONE=1).
         mesh_w(&mut heathrow, 0x30, 0x01);
-        assert_eq!(mesh_r(&mut heathrow, 0x40), 0x20);
+        assert_eq!(mesh_r(&mut heathrow, 0x50), 0x40);
         assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x01);
         mesh_w(&mut heathrow, 0xA0, 0x01);
 
         // SELECT (0x02) to DEST_ID (0xC0) times out cleanly with EXC_SELTO (0x70) and CMDDONE|EXCEPTION.
         mesh_w(&mut heathrow, 0xC0, 3);
         mesh_w(&mut heathrow, 0x30, 0x02);
-        assert_eq!(mesh_r(&mut heathrow, 0x40), 0x00);
+        assert_eq!(mesh_r(&mut heathrow, 0x50), 0x00);
         assert_eq!(mesh_r(&mut heathrow, 0x70), 0x01);
         assert_eq!(mesh_r(&mut heathrow, 0xA0), 0x03);
         assert_ne!(
@@ -1655,6 +1492,177 @@ mod tests {
             irq.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << line::MESH_SCSI.0),
             0
         );
+    }
+
+    #[test]
+    fn mesh_dbdma_ch0_reads_scsi_disk_sector_through_heathrow() {
+        use crate::storage::MemoryBlock;
+        use crate::storage::mesh::seq;
+        use crate::storage::scsi::{ScsiDevice, ScsiDisk};
+
+        let ram = Arc::new(TestRam::new(0x4000, 0x00));
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut disk_bytes = vec![0u8; 4 * 512];
+        disk_bytes[512..516].copy_from_slice(b"ER\x02\x00");
+        disk_bytes[516..1024].fill(0x3D);
+        let mut cfg = HeathrowConfig::minimal(irq);
+        cfg.dma = Some(ram.clone());
+        cfg.scsi_targets[0] = Some(ScsiDevice::Disk(ScsiDisk::new(Box::new(
+            MemoryBlock::from_bytes(disk_bytes, 512, false),
+        ))));
+        let mut heathrow = Heathrow::new(cfg);
+
+        let mesh_w = |h: &mut Heathrow, reg_off: u64, val: u8| {
+            h.write_bar(
+                0,
+                offset::MESH_START + reg_off,
+                AccessSize::U8,
+                u64::from(val),
+            )
+            .unwrap();
+        };
+        let mesh_r = |h: &mut Heathrow, reg_off: u64| -> u8 {
+            h.read_bar(0, offset::MESH_START + reg_off, AccessSize::U8)
+                .unwrap() as u8
+        };
+
+        // Select ID 0 and send READ(10) LBA 1 count 1 (512 bytes).
+        mesh_w(&mut heathrow, 0xC0, 0);
+        mesh_w(&mut heathrow, 0x30, seq::SELECT);
+        mesh_w(&mut heathrow, 0xA0, 0x07);
+        mesh_w(&mut heathrow, 0x00, 10);
+        mesh_w(&mut heathrow, 0x30, seq::COMMAND);
+        for &b in &[0x28u8, 0, 0, 0, 0, 1, 0, 0, 1, 0] {
+            mesh_w(&mut heathrow, 0x20, b);
+        }
+        mesh_w(&mut heathrow, 0xA0, 0x07);
+
+        // Program DBDMA Ch 0 (MESH_SCSI) ring at 0x0100: INPUT_LAST 512 B -> 0x1000, then STOP.
+        let in_cmd = (u16::from(cmd::INPUT_LAST) << 12)
+            | (u16::from(key::STREAM0) << 8)
+            | (u16::from(cond::NEVER) << 4);
+        let mut desc0 = [0u8; 16];
+        desc0[0..2].copy_from_slice(&512u16.to_le_bytes());
+        desc0[2..4].copy_from_slice(&in_cmd.to_le_bytes());
+        desc0[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &desc0).unwrap();
+        let stop_cmd = u16::from(cmd::STOP) << 12;
+        let mut desc1 = [0u8; 16];
+        desc1[2..4].copy_from_slice(&stop_cmd.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &desc1).unwrap();
+
+        let ch0_base = offset::DBDMA_START + (dbdma_channel::MESH_SCSI as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                ch0_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0100,
+            )
+            .unwrap();
+        let run_val = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
+            | u32::from(dma_status::RUN);
+        heathrow
+            .write_bar(
+                0,
+                ch0_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(run_val),
+            )
+            .unwrap();
+
+        // Issue MESH DATAIN | DMA_MODE for 512 bytes, then advance virtual time to deadline.
+        mesh_w(&mut heathrow, 0x00, 0x00);
+        mesh_w(&mut heathrow, 0x10, 0x02);
+        mesh_w(&mut heathrow, 0x30, seq::DATAIN | seq::DMA_MODE);
+        let deadline = heathrow
+            .next_deadline(VirtTime::ZERO)
+            .expect("mesh dma deadline armed");
+        heathrow.tick(deadline);
+
+        assert_eq!(mesh_r(&mut heathrow, 0xA0) & 0x01, 0x01);
+        let mut out = [0u8; 512];
+        ram.read_bytes(PhysAddr::from_u32(0x1000), &mut out)
+            .unwrap();
+        assert_eq!(&out[..4], b"ER\x02\x00");
+        assert!(out[4..].iter().all(|&b| b == 0x3D));
+    }
+
+    #[test]
+    fn mesh_dbdma_ch0_executes_non_stream_commands_and_flush_when_mesh_idle() {
+        let ram = Arc::new(TestRam::new(0x4000, 0x00));
+        ram.write_bytes(PhysAddr::from_u32(0x0200), &0xCAFE_BABEu32.to_le_bytes())
+            .unwrap();
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut cfg = HeathrowConfig::minimal(irq);
+        cfg.dma = Some(ram.clone());
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Program DBDMA Ch 0 with LOAD_QUAD (KEY_SYSTEM) + STOP while MESH is idle (no DMA_MODE).
+        let load_cmd = (u16::from(cmd::LOAD_QUAD) << 12) | (u16::from(key::SYSTEM) << 8);
+        let mut desc0 = [0u8; 16];
+        desc0[0..2].copy_from_slice(&4u16.to_le_bytes());
+        desc0[2..4].copy_from_slice(&load_cmd.to_le_bytes());
+        desc0[4..8].copy_from_slice(&0x0200u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &desc0).unwrap();
+        let stop_cmd = u16::from(cmd::STOP) << 12;
+        let mut desc1 = [0u8; 16];
+        desc1[2..4].copy_from_slice(&stop_cmd.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &desc1).unwrap();
+
+        let ch0_base = offset::DBDMA_START + (dbdma_channel::MESH_SCSI as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                ch0_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0100,
+            )
+            .unwrap();
+        let run_val = (u32::from(dma_status::RUN) << 16) | u32::from(dma_status::RUN);
+        heathrow
+            .write_bar(
+                0,
+                ch0_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(run_val),
+            )
+            .unwrap();
+
+        // Channel must advance even though MESH has no active DMA phase.
+        let deadline = heathrow
+            .next_deadline(VirtTime::ZERO)
+            .expect("mesh dbdma deadline must be armed on channel control write");
+        heathrow.tick(deadline);
+
+        let st = heathrow
+            .read_bar(0, ch0_base + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(st & dma_status::ACTIVE, 0);
+        assert_eq!(st & dma_status::DEAD, 0);
+        let mut loaded = [0u8; 4];
+        ram.read_bytes(PhysAddr::from_u32(0x0108), &mut loaded)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(loaded), 0xCAFE_BABE);
+
+        // Issuing FLUSH while MESH is idle must also be serviced and cleared.
+        let flush_val = (u32::from(dma_status::FLUSH) << 16) | u32::from(dma_status::FLUSH);
+        heathrow
+            .write_bar(
+                0,
+                ch0_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(flush_val),
+            )
+            .unwrap();
+        let flush_deadline = heathrow
+            .next_deadline(deadline)
+            .expect("mesh dbdma flush deadline armed");
+        heathrow.tick(flush_deadline);
+        let st_after = heathrow
+            .read_bar(0, ch0_base + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(st_after & dma_status::FLUSH, 0);
     }
 
     #[test]

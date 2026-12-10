@@ -14,8 +14,8 @@
 //! - **PCI expansion slots (`pci-slot-a/b/c`)**: Declared in [`GOSSAMER_DESCRIPTOR`] for
 //!   configuration validation; pluggable PCI device instantiation will be wired once optional
 //!   expansion cards are added to `rustyppc-devices`.
-//! - **Onboard SCSI and floppy cells**: Handled as stubs inside Heathrow until their respective
-//!   device models land.
+//! - **Onboard floppy cell (`SWIM3`)**: Handled as a stub inside Heathrow until its device model
+//!   lands.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,6 +55,8 @@ use rustyppc_devices::storage::BlockBackend;
 use rustyppc_devices::storage::apple_ide::{AppleIdeChannel, IdeDevice};
 use rustyppc_devices::storage::ata::AtaDisk;
 use rustyppc_devices::storage::atapi::AtapiCdrom;
+use rustyppc_devices::storage::mesh::MeshScsi;
+use rustyppc_devices::storage::scsi::{SCSI_MAX_TARGETS, ScsiCdrom, ScsiDevice, ScsiDisk};
 use rustyppc_devices::video::NullDisplay;
 use rustyppc_devices::video::ati_rage_pro::{
     ATI_RAGE_PRO_PCI_ADDR, AtiRagePro, AtiRageProConfig, RageProVramSize,
@@ -66,7 +68,7 @@ use crate::catalog::machine::{
     CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology, RomSpec,
     SlotDescriptor,
 };
-use crate::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+use crate::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID};
 use crate::catalog::video::{ATI_RAGE_PRO_ID, ONBOARD_VIDEO_SLOT};
 use crate::machine::{
     BatchOutcome, BuildError, BuildResources, Machine, MachineBuilder, StepOutcome,
@@ -112,6 +114,9 @@ const TIMEBASE_CLOCK: ClockDomain = match ClockDomain::new(50_000_000, 3) {
 const GOSSAMER_PLL_4X: u8 = 0b1010;
 
 const IDE_SLOT_IDS: [[&str; 2]; 2] = [["ide0-master", "ide0-slave"], ["ide1-master", "ide1-slave"]];
+const SCSI_SLOT_IDS: [&str; SCSI_MAX_TARGETS] = [
+    "scsi-0", "scsi-1", "scsi-2", "scsi-3", "scsi-4", "scsi-5", "scsi-6",
+];
 
 fn decode_ide_slot(slot_id: &str) -> Option<(usize, usize)> {
     for (bus_id, devs) in IDE_SLOT_IDS.iter().enumerate() {
@@ -124,7 +129,11 @@ fn decode_ide_slot(slot_id: &str) -> Option<(usize, usize)> {
     None
 }
 
-const GOSSAMER_SLOTS: [SlotDescriptor; 8] = [
+fn decode_scsi_slot(slot_id: &str) -> Option<usize> {
+    SCSI_SLOT_IDS.iter().position(|&id| id == slot_id)
+}
+
+const GOSSAMER_SLOTS: [SlotDescriptor; 15] = [
     SlotDescriptor {
         id: ONBOARD_VIDEO_SLOT,
         label: "Onboard Video",
@@ -157,6 +166,55 @@ const GOSSAMER_SLOTS: [SlotDescriptor; 8] = [
         id: IDE_SLOT_IDS[1][1],
         label: "Internal IDE 1 Slave",
         bus: BusKind::IDE,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[0],
+        label: "SCSI Bus ID 0",
+        bus: BusKind::SCSI,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[1],
+        label: "SCSI Bus ID 1",
+        bus: BusKind::SCSI,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[2],
+        label: "SCSI Bus ID 2",
+        bus: BusKind::SCSI,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[3],
+        label: "SCSI Bus ID 3",
+        bus: BusKind::SCSI,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[4],
+        label: "SCSI Bus ID 4",
+        bus: BusKind::SCSI,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[5],
+        label: "SCSI Bus ID 5",
+        bus: BusKind::SCSI,
+        allowed_categories: &[DeviceCategory::Storage],
+        required: false,
+    },
+    SlotDescriptor {
+        id: SCSI_SLOT_IDS[6],
+        label: "SCSI Bus ID 6",
+        bus: BusKind::SCSI,
         allowed_categories: &[DeviceCategory::Storage],
         required: false,
     },
@@ -495,6 +553,7 @@ pub struct GossamerBoard {
     io_wake: Arc<AtomicBool>,
     adb_bus: Arc<Mutex<AdbBus>>,
     ide_channels: [Arc<Mutex<AppleIdeChannel>>; 2],
+    mesh: Arc<Mutex<MeshScsi>>,
     has_removable_drive: bool,
     bmac: Arc<Mutex<BMac>>,
     nvram: Arc<Mutex<HeathrowNvram>>,
@@ -847,25 +906,51 @@ impl Machine for GossamerBoard {
         slot_id: &str,
         backend: Box<dyn BlockBackend>,
     ) -> Result<(), String> {
-        let Some((bus_id, dev_id)) = decode_ide_slot(slot_id) else {
-            return Err(format!("unknown storage slot '{slot_id}'"));
-        };
-        self.ide_channels[bus_id]
-            .lock()
-            .unwrap()
-            .insert_media(dev_id, backend)
-            .map_err(str::to_string)
+        if let Some((bus_id, dev_id)) = decode_ide_slot(slot_id) {
+            return self.ide_channels[bus_id]
+                .lock()
+                .unwrap()
+                .insert_media(dev_id, backend)
+                .map_err(str::to_string);
+        }
+        if let Some(scsi_id) = decode_scsi_slot(slot_id) {
+            let mut mesh = self.mesh.lock().unwrap();
+            return match mesh.bus_mut().target_mut(scsi_id as u8) {
+                Some(ScsiDevice::Cdrom(cd)) => {
+                    cd.insert_media(backend);
+                    Ok(())
+                }
+                Some(ScsiDevice::Disk(_)) => Err(format!(
+                    "SCSI target '{slot_id}' is a fixed disk and does not support media insertion"
+                )),
+                None => Err(format!("no SCSI device attached to '{slot_id}'")),
+            };
+        }
+        Err(format!("unknown storage slot '{slot_id}'"))
     }
 
     fn eject_media(&mut self, slot_id: &str) -> Result<(), String> {
-        let Some((bus_id, dev_id)) = decode_ide_slot(slot_id) else {
-            return Err(format!("unknown storage slot '{slot_id}'"));
-        };
-        self.ide_channels[bus_id]
-            .lock()
-            .unwrap()
-            .eject_media(dev_id)
-            .map_err(str::to_string)
+        if let Some((bus_id, dev_id)) = decode_ide_slot(slot_id) {
+            return self.ide_channels[bus_id]
+                .lock()
+                .unwrap()
+                .eject_media(dev_id)
+                .map_err(str::to_string);
+        }
+        if let Some(scsi_id) = decode_scsi_slot(slot_id) {
+            let mut mesh = self.mesh.lock().unwrap();
+            return match mesh.bus_mut().target_mut(scsi_id as u8) {
+                Some(ScsiDevice::Cdrom(cd)) => {
+                    cd.eject_media();
+                    Ok(())
+                }
+                Some(ScsiDevice::Disk(_)) => Err(format!(
+                    "SCSI target '{slot_id}' is a fixed disk and does not support media ejection"
+                )),
+                None => Err(format!("no SCSI device attached to '{slot_id}'")),
+            };
+        }
+        Err(format!("unknown storage slot '{slot_id}'"))
     }
 
     fn take_guest_ejected_slots(&mut self) -> Vec<String> {
@@ -881,14 +966,37 @@ impl Machine for GossamerBoard {
                 }
             }
         }
+        {
+            let mut mesh = self.mesh.lock().unwrap();
+            for (scsi_id, &slot_id) in SCSI_SLOT_IDS.iter().enumerate() {
+                if let Some(ScsiDevice::Cdrom(cd)) = mesh.bus_mut().target_mut(scsi_id as u8)
+                    && cd.take_guest_ejected()
+                {
+                    ejected.push(slot_id.to_string());
+                }
+            }
+        }
         ejected
     }
 
-    fn storage_io_ops(&self) -> u64 {
-        self.ide_channels
+    fn hdd_io_ops(&self) -> u64 {
+        let ide_hdd = self
+            .ide_channels
             .iter()
-            .map(|ch| ch.lock().unwrap().total_io_ops())
-            .fold(0u64, u64::saturating_add)
+            .map(|ch| ch.lock().unwrap().hdd_io_ops())
+            .fold(0u64, u64::saturating_add);
+        let scsi_hdd = self.mesh.lock().unwrap().bus().hdd_io_ops();
+        ide_hdd.saturating_add(scsi_hdd)
+    }
+
+    fn cd_io_ops(&self) -> u64 {
+        let ide_cd = self
+            .ide_channels
+            .iter()
+            .map(|ch| ch.lock().unwrap().cd_io_ops())
+            .fold(0u64, u64::saturating_add);
+        let scsi_cd = self.mesh.lock().unwrap().bus().cd_io_ops();
+        ide_cd.saturating_add(scsi_cd)
     }
 
     fn replace_net_backend(
@@ -923,6 +1031,8 @@ impl MachineBuilder for GossamerBuilder {
     ) -> Result<Box<dyn Machine>, BuildError> {
         let mut ide0_drives: [Option<IdeDevice>; 2] = [None, None];
         let mut ide1_drives: [Option<IdeDevice>; 2] = [None, None];
+        let mut scsi_targets: [Option<ScsiDevice>; SCSI_MAX_TARGETS] =
+            std::array::from_fn(|_| None);
         let mut has_removable_drive = false;
         let mut vram_size = RageProVramSize::Mib6;
         let mut monitor = MonitorPreset::DdcMultisync;
@@ -960,6 +1070,31 @@ impl MachineBuilder for GossamerBuilder {
                         ))
                     })?;
                 }
+                continue;
+            }
+            if let Some(scsi_id) = decode_scsi_slot(&attach.slot_id) {
+                let device = if attach.device_id == SCSI_DISK_ID.0 {
+                    let backend = resources
+                        .block_backends
+                        .remove(&attach.slot_id)
+                        .ok_or_else(|| {
+                            BuildError::InvalidResource(format!(
+                                "missing block backend for SCSI disk in slot '{}'",
+                                attach.slot_id
+                            ))
+                        })?;
+                    ScsiDevice::Disk(ScsiDisk::new(backend))
+                } else if attach.device_id == SCSI_CDROM_ID.0 {
+                    has_removable_drive = true;
+                    let backend = resources.block_backends.remove(&attach.slot_id);
+                    ScsiDevice::Cdrom(ScsiCdrom::new(backend))
+                } else {
+                    return Err(BuildError::InvalidResource(format!(
+                        "unsupported SCSI device '{}' in slot '{}'",
+                        attach.device_id, attach.slot_id
+                    )));
+                };
+                scsi_targets[scsi_id] = Some(device);
                 continue;
             }
             let Some((bus_id, dev_id)) = decode_ide_slot(&attach.slot_id) else {
@@ -1085,6 +1220,7 @@ impl MachineBuilder for GossamerBuilder {
             adb_bus: Arc::clone(&adb_bus),
             ide0_drives,
             ide1_drives,
+            scsi_targets,
             audio_sink: resources.audio.take(),
             net_backend,
             mac_address,
@@ -1094,6 +1230,7 @@ impl MachineBuilder for GossamerBuilder {
             heathrow.ide_channel(0).expect("Heathrow IDE0"),
             heathrow.ide_channel(1).expect("Heathrow IDE1"),
         ];
+        let mesh = heathrow.mesh_handle();
         let bmac = heathrow.bmac_handle();
         bmac.lock().unwrap().set_rx_notify(Arc::clone(&io_wake));
         let nvram = heathrow.nvram_handle();
@@ -1206,6 +1343,7 @@ impl MachineBuilder for GossamerBuilder {
             io_wake,
             adb_bus,
             ide_channels,
+            mesh,
             has_removable_drive,
             bmac,
             nvram,
@@ -1379,5 +1517,51 @@ mod tests {
             .params
             .insert("vram_mib".to_owned(), ParamValue::String("16".to_owned()));
         assert!(validate_spec(&bad, factory.catalog(), &devices).is_err());
+    }
+
+    #[test]
+    fn scsi_slots_validate_wire_and_hotswap_on_gossamer() {
+        use crate::catalog::device::DeviceCatalog;
+        use crate::catalog::register_default_devices;
+        use crate::machine::MachineFactory;
+        use crate::spec::SlotAttachment;
+        use crate::validate::validate_spec;
+        use rustyppc_devices::storage::MemoryBlock;
+
+        let mut devices = DeviceCatalog::new();
+        register_default_devices(&mut devices);
+        let mut factory = MachineFactory::new();
+        crate::boards::register_default_boards(&mut factory);
+
+        let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+        spec.dimm_mib = vec![128];
+        spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+        spec.slots.push(
+            SlotAttachment::new("scsi-0", SCSI_DISK_ID.0)
+                .with_param("image", ParamValue::String("scsi0.img".to_owned())),
+        );
+        spec.slots
+            .push(SlotAttachment::new("scsi-3", SCSI_CDROM_ID.0));
+        assert!(validate_spec(&spec, factory.catalog(), &devices).is_ok());
+
+        let rom: Arc<[u8]> = Arc::from(vec![0u8; GOSSAMER_ROM_SIZE]);
+        let resources = BuildResources::with_rom(rom)
+            .with_block_backend("scsi-0", Box::new(MemoryBlock::new(4 * 512, 512, false)));
+        let mut board = factory
+            .build(&spec, &devices, resources)
+            .expect("build with scsi-0 disk + scsi-3 empty cdrom");
+
+        // Hot-swap SCSI CD-ROM media and reject media insertion on fixed SCSI disk.
+        assert!(
+            board
+                .insert_media("scsi-3", Box::new(MemoryBlock::new(2048, 2048, true)))
+                .is_ok()
+        );
+        assert!(board.eject_media("scsi-3").is_ok());
+        assert!(
+            board
+                .insert_media("scsi-0", Box::new(MemoryBlock::new(512, 512, true)))
+                .is_err()
+        );
     }
 }
