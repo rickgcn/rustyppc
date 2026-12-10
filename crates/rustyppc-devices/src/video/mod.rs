@@ -4,6 +4,7 @@
 //! through [`DisplaySink`] without depending on any windowing or GPU crate.
 
 pub mod ati_rage_pro;
+pub mod monitor;
 
 /// Tightly packed `RGBA8888` display frame produced by a video controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
