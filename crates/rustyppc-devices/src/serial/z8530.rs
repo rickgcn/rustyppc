@@ -68,6 +68,7 @@ const WR15_WR7P_EN: u8 = 1 << 0;
 const RR0_RX_AVAIL: u8 = 1 << 0;
 const RR0_TX_EMPTY: u8 = 1 << 2;
 const RR0_DCD: u8 = 1 << 3;
+const RR0_SYNC_HUNT: u8 = 1 << 4;
 const RR0_CTS: u8 = 1 << 5;
 const RR0_TX_UNDERRUN: u8 = 1 << 6;
 
@@ -175,6 +176,12 @@ impl ChannelState {
     fn rr0(&mut self) -> u8 {
         self.pull_backend_rx();
         let mut status = RR0_TX_EMPTY | RR0_DCD | RR0_CTS | RR0_TX_UNDERRUN;
+        // In synchronous / SDLC modes (`WR4[3:2] == 0b00`, non-external sync), an idle receiver
+        // stays in Hunt mode (`RR0[4] = 1`, `Z8530UM §5.3.1`) so LocalTalk carrier-sense sees an
+        // idle wire rather than waiting forever for an active peer transmission to finish.
+        if (self.wr[4] & 0x0C) == 0 && (self.wr[4] & 0x30) != 0x30 {
+            status |= RR0_SYNC_HUNT;
+        }
         if !self.rx_fifo.is_empty() || self.backend.has_rx() {
             status |= RR0_RX_AVAIL;
         }
@@ -698,5 +705,25 @@ mod tests {
         scc.write_data(Channel::B, 0xA5);
         assert_ne!(scc.read_control(Channel::B) & RR0_RX_AVAIL, 0);
         assert_eq!(scc.read_data(Channel::B), 0xA5);
+    }
+
+    #[test]
+    fn rr0_sync_hunt_reflects_idle_synchronous_modes() {
+        let mut scc = Z8530::new_null();
+
+        // SDLC mode (`WR4 = 0x20`: stop bits = 00, SDLC sync = 10) reports RR0_SYNC_HUNT.
+        scc.write_control(Channel::B, 0x04);
+        scc.write_control(Channel::B, 0x20);
+        assert_ne!(scc.read_control(Channel::B) & RR0_SYNC_HUNT, 0);
+
+        // Asynchronous mode (`WR4 = 0x44`: 1 stop bit) clears RR0_SYNC_HUNT.
+        scc.write_control(Channel::B, 0x04);
+        scc.write_control(Channel::B, 0x44);
+        assert_eq!(scc.read_control(Channel::B) & RR0_SYNC_HUNT, 0);
+
+        // External sync mode (`WR4 = 0x30`: WR4[5:4] = 0b11) clears RR0_SYNC_HUNT.
+        scc.write_control(Channel::B, 0x04);
+        scc.write_control(Channel::B, 0x30);
+        assert_eq!(scc.read_control(Channel::B) & RR0_SYNC_HUNT, 0);
     }
 }
