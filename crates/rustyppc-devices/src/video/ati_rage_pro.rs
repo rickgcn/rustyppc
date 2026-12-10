@@ -8,7 +8,7 @@
 //! - `BAR1` (256 B I/O): Block-decoded I/O register alias (`0x00..=0xFF` -> Block 0 dwords
 //!   `0x00..=0x3F`).
 //! - `BAR2` (4 KiB Memory32): Auxiliary MMIO register aperture (`0x000..0x3FF` Block 1,
-//!   `0x400..0x7FF` Block 0).
+//!   `0x400..0x7FF` Block 0, mirrored across the upper 2 KiB via `offset & 0x07FF`).
 //!
 //! `VBlank` deadlines are armed only while `CRTC_ENABLE` or `CRTC_VBLANK_INT_EN` is set, and are
 //! derived dynamically from the internal `PLL` pixel clock and `CRTC_H_TOTAL`/`CRTC_V_TOTAL`
@@ -1182,12 +1182,11 @@ impl PciDevice for AtiRagePro {
                 if offset >= u64::from(BAR2_MMIO_SIZE) {
                     return Err(BusFault::Unmapped);
                 }
-                if offset < BLOCK1_SIZE {
-                    self.read_mmio_block(true, offset, size)
-                } else if offset < BLOCK1_SIZE * 2 {
-                    self.read_mmio_block(false, offset - BLOCK1_SIZE, size)
+                let rel = offset & 0x07FF;
+                if rel < BLOCK1_SIZE {
+                    self.read_mmio_block(true, rel, size)
                 } else {
-                    Ok(0)
+                    self.read_mmio_block(false, rel - BLOCK1_SIZE, size)
                 }
             }
             _ => Err(BusFault::Unmapped),
@@ -1234,12 +1233,11 @@ impl PciDevice for AtiRagePro {
                 if offset >= u64::from(BAR2_MMIO_SIZE) {
                     return Err(BusFault::Unmapped);
                 }
-                if offset < BLOCK1_SIZE {
-                    self.write_mmio_block(true, offset, size, value)
-                } else if offset < BLOCK1_SIZE * 2 {
-                    self.write_mmio_block(false, offset - BLOCK1_SIZE, size, value)
+                let rel = offset & 0x07FF;
+                if rel < BLOCK1_SIZE {
+                    self.write_mmio_block(true, rel, size, value)
                 } else {
-                    Ok(())
+                    self.write_mmio_block(false, rel - BLOCK1_SIZE, size, value)
                 }
             }
             _ => Err(BusFault::Unmapped),
@@ -1754,5 +1752,43 @@ mod tests {
         gpu.write_bar(0, LOWER_APERTURE_LIMIT, AccessSize::U32, 0x3322_1100)
             .unwrap();
         assert_eq!(&gpu.vram()[0..4], &[0x33, 0x22, 0x11, 0x00]);
+    }
+
+    #[test]
+    fn bar2_upper_half_mirrors_block1_and_block0_registers() {
+        let mut gpu = AtiRagePro::new(AtiRageProConfig::default());
+
+        // Block 0 CONFIG_CHIP_ID (0xE0) appears at BAR2 + 0x4E0 and mirrored at BAR2 + 0xCE0.
+        let low_id = gpu
+            .read_bar(
+                2,
+                BLOCK1_SIZE + (reg0::CONFIG_CHIP_ID as u64) * 4,
+                AccessSize::U32,
+            )
+            .unwrap();
+        let high_id = gpu
+            .read_bar(
+                2,
+                0x800 + BLOCK1_SIZE + (reg0::CONFIG_CHIP_ID as u64) * 4,
+                AccessSize::U32,
+            )
+            .unwrap();
+        assert_eq!(low_id, 0x5C00_4750);
+        assert_eq!(high_id, low_id);
+
+        // Writes to mirrored Block 0 SCRATCH_REG1 (BAR2 + 0xC00 + 0x84*4) reflect in low BAR2.
+        let scratch_off = (reg0::SCRATCH_REG1 as u64) * 4;
+        gpu.write_bar(
+            2,
+            0x800 + BLOCK1_SIZE + scratch_off,
+            AccessSize::U32,
+            0xCAFE_BABE,
+        )
+        .unwrap();
+        assert_eq!(
+            gpu.read_bar(2, BLOCK1_SIZE + scratch_off, AccessSize::U32)
+                .unwrap(),
+            0xCAFE_BABE
+        );
     }
 }
