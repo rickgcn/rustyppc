@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use rustyppc_debug::trace::{TraceChannel, TraceSink};
+use rustyppc_devices::audio::AudioSink;
 use rustyppc_devices::storage::ata::ATA_SECTOR_SIZE;
 use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
 use rustyppc_devices::video::DisplaySink;
@@ -18,6 +19,7 @@ use rustyppc_machine::machine::{BuildError, BuildResources, MachineFactory};
 use rustyppc_machine::spec::MachineSpec;
 use rustyppc_machine::validate::validate_spec;
 
+use crate::audio::AudioChannel;
 use crate::display::DisplayChannel;
 use crate::error::VmmError;
 use crate::handle::VmHandle;
@@ -113,6 +115,15 @@ impl Vmm {
             None
         };
 
+        let audio = if resources.audio.is_none() {
+            let channel = AudioChannel::new();
+            let sink: Arc<dyn AudioSink> = Arc::new(channel.clone());
+            resources.audio = Some(sink);
+            Some(channel)
+        } else {
+            None
+        };
+
         let trace = TraceChannel::new(options.trace_capacity, options.trace_filter);
         if resources.trace.is_none() {
             let sink: Arc<dyn TraceSink> = Arc::new(trace.clone());
@@ -124,9 +135,15 @@ impl Vmm {
         let id = VmId(self.next_vm_id);
         self.next_vm_id = self.next_vm_id.checked_add(1).expect("VmId overflow");
 
-        let (cmd_tx, event_rx, join) =
-            spawn_worker(id, machine, display.clone(), trace.clone(), options);
-        let handle = VmHandle::new(id, machine_id, display, trace, cmd_tx, join);
+        let (cmd_tx, event_rx, join) = spawn_worker(
+            id,
+            machine,
+            display.clone(),
+            audio.clone(),
+            trace.clone(),
+            options,
+        );
+        let handle = VmHandle::new(id, machine_id, display, audio, trace, cmd_tx, join);
         self.vms.insert(id, handle);
         Ok((id, event_rx))
     }

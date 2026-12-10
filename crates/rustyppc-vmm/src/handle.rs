@@ -13,6 +13,7 @@ use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
 use rustyppc_machine::catalog::machine::MachineId;
 use rustyppc_machine::machine::StepOutcome;
 
+use crate::audio::{AudioChannel, AudioConsumer};
 use crate::display::{DisplayChannel, DisplayViewport};
 use crate::error::VmmError;
 use crate::protocol::{GdbFeedOutput, VmId, VmTelemetry};
@@ -28,6 +29,7 @@ pub struct VmHandle {
     id: VmId,
     machine_id: MachineId,
     display: Option<DisplayChannel>,
+    audio: Option<AudioChannel>,
     trace: TraceChannel,
     cmd_tx: Option<Sender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
@@ -38,6 +40,7 @@ impl VmHandle {
         id: VmId,
         machine_id: MachineId,
         display: Option<DisplayChannel>,
+        audio: Option<AudioChannel>,
         trace: TraceChannel,
         cmd_tx: Sender<WorkerCommand>,
         join: JoinHandle<()>,
@@ -46,6 +49,7 @@ impl VmHandle {
             id,
             machine_id,
             display,
+            audio,
             trace,
             cmd_tx: Some(cmd_tx),
             join: Some(join),
@@ -64,6 +68,12 @@ impl VmHandle {
     /// channel, or returns `None` if the VM was created with an externally supplied `DisplaySink`.
     pub fn attach_display(&self) -> Option<DisplayViewport> {
         self.display.as_ref().map(DisplayChannel::attach_viewport)
+    }
+
+    /// Attaches a bounded stereo [`AudioConsumer`] to this VM's VMM-managed audio channel, or
+    /// returns `None` if the VM was created with an externally supplied `AudioSink`.
+    pub fn attach_audio(&self) -> Option<AudioConsumer> {
+        self.audio.as_ref().map(AudioChannel::attach_consumer)
     }
 
     /// Returns a cloneable handle to this VM's streaming [`TraceChannel`].

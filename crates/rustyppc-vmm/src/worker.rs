@@ -19,6 +19,7 @@ use rustyppc_devices::storage::BlockBackend;
 use rustyppc_machine::machine::{BatchOutcome, Machine, StepOutcome};
 use rustyppc_machine::runtime::power::PowerRequest;
 
+use crate::audio::AudioChannel;
 use crate::display::DisplayChannel;
 use crate::error::VmmError;
 use crate::protocol::{GdbFeedOutput, IdlePolicy, VmId, VmOptions, VmTelemetry, VmmEvent};
@@ -153,6 +154,7 @@ struct VmWorker {
     id: VmId,
     machine: Box<dyn Machine>,
     display: Option<DisplayChannel>,
+    audio: Option<AudioChannel>,
     state: VmState,
     options: VmOptions,
     trace: TraceChannel,
@@ -178,6 +180,7 @@ impl VmWorker {
         id: VmId,
         machine: Box<dyn Machine>,
         display: Option<DisplayChannel>,
+        audio: Option<AudioChannel>,
         trace: TraceChannel,
         options: VmOptions,
         event_tx: Sender<VmmEvent>,
@@ -188,6 +191,7 @@ impl VmWorker {
             id,
             machine,
             display,
+            audio,
             state: VmState::Stopped,
             options,
             trace,
@@ -274,6 +278,9 @@ impl VmWorker {
                 self.reset_rate_window(false);
             } else {
                 self.reset_rate_window(true);
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
             }
             self.trace.record_text(
                 self.machine.now(),
@@ -815,12 +822,13 @@ pub(crate) fn spawn_worker(
     id: VmId,
     machine: Box<dyn Machine>,
     display: Option<DisplayChannel>,
+    audio: Option<AudioChannel>,
     trace: TraceChannel,
     options: VmOptions,
 ) -> (Sender<WorkerCommand>, Receiver<VmmEvent>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
-    let worker = VmWorker::new(id, machine, display, trace, options, event_tx);
+    let worker = VmWorker::new(id, machine, display, audio, trace, options, event_tx);
     let join = thread::Builder::new()
         .name(format!("rustyppc-{id}"))
         .spawn(move || worker.run(cmd_rx))

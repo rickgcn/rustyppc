@@ -2,6 +2,7 @@
 //!
 //! All VM orchestration is board-agnostic and instance-owned with zero global state.
 
+pub mod audio;
 pub mod display;
 pub mod error;
 pub mod handle;
