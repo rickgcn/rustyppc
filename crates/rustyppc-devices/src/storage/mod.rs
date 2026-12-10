@@ -8,6 +8,7 @@ pub mod ata;
 pub mod atapi;
 pub mod mesh;
 pub mod scsi;
+pub mod swim3;
 
 use std::fmt;
 
