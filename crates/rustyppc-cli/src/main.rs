@@ -113,6 +113,7 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
     let rom_len = rom_bytes.len();
 
     let mut spec = MachineSpec::new(desc.id.0, cpu_model);
+    spec.cpu_clock_mhz = args.cpu_mhz;
     spec.dimm_mib = dimm_mib;
     spec.rom_size_bytes = Some(rom_len);
     if let Some(path) = &args.hda {
@@ -157,6 +158,33 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
             SlotAttachment::new(floppy_slot.id, FLOPPY_DRIVE_ID.0)
                 .with_param("image", ParamValue::String(path.display().to_string())),
         );
+    }
+    if let Some(personality_slot) = desc.slots.iter().find(|s| s.bus == BusKind::PERSONALITY) {
+        match args.personality.as_deref() {
+            Some(v) if v.eq_ignore_ascii_case("none") => {}
+            Some(device_id) => {
+                spec.slots
+                    .push(SlotAttachment::new(personality_slot.id, device_id));
+            }
+            None => {
+                if let Some(default_card) = vmm
+                    .device_catalog()
+                    .compatible_for_slot(personality_slot.bus, personality_slot.allowed_categories)
+                    .into_iter()
+                    .next()
+                {
+                    spec.slots
+                        .push(SlotAttachment::new(personality_slot.id, default_card.id.0));
+                }
+            }
+        }
+    } else if let Some(ref card) = args.personality
+        && !card.eq_ignore_ascii_case("none")
+    {
+        return Err(format!(
+            "machine '{}' has no personality card slot",
+            desc.id
+        ));
     }
     if args.vram.is_some() || args.monitor.is_some() {
         let video_slot = desc

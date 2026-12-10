@@ -42,6 +42,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub cpu: Option<String>,
 
+    /// Optional nominal CPU clock speed in MHz (for example `233`, `266`, `300`, or `333`).
+    #[arg(long)]
+    pub cpu_mhz: Option<u32>,
+
+    /// Optional personality card device ID (or `none` to leave the personality slot empty).
+    #[arg(long)]
+    pub personality: Option<String>,
+
     /// Path to the firmware ROM image file.
     #[arg(long)]
     pub rom: PathBuf,
@@ -327,6 +335,10 @@ mod tests {
             "fw.rom",
             "--ram",
             "256",
+            "--cpu-mhz",
+            "333",
+            "--personality",
+            "none",
             "--vram",
             "4",
             "--monitor",
@@ -360,6 +372,8 @@ mod tests {
             Command::Run(args) => {
                 assert_eq!(args.machine, "apple.gossamer-rev-bc");
                 assert_eq!(args.ram, 256);
+                assert_eq!(args.cpu_mhz, Some(333));
+                assert_eq!(args.personality.as_deref(), Some("none"));
                 assert_eq!(args.vram, Some(4));
                 assert_eq!(args.monitor.as_deref(), Some("apple-ms17"));
                 assert_eq!(args.hda, Some(PathBuf::from("disk0.img")));
