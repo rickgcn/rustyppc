@@ -16,10 +16,11 @@
 //!
 //! # Unimplemented Hardware Scope
 //!
-//! - **Full 2D/3D Mach64 draw engine**: Only solid-color rectangle fill and screen-to-screen
-//!   `BitBLT` with scissor clipping and basic ROPs are executed on `DST_HEIGHT_WIDTH`; lines,
-//!   monochrome host expansion, trajectory polygons, and 3D texture/Z-buffer pipelines are not
-//!   emulated.
+//! - **3D & polygon/trapezoid Mach64 draw engine**: 2D rectangle fills, Bresenham lines, fixed
+//!   monochrome/color patterns, rotated general-pattern and screen-to-screen `BitBLT`s,
+//!   monochrome/color `HOST_DATA` blits, `DP_SET_GUI_ENGINE`/`DP_SET_GUI_ENGINE2`/`GUI_TRAJ_CNTL`,
+//!   scissor clipping, color-compare keying, and all 16 ROPs are implemented; trapezoid/polygon
+//!   fills and 3D texture/Z-buffer pipelines are not emulated.
 //! - **Legacy VGA I/O & planar modes**: Non-extended VGA CRTC/Sequencer/Attribute registers and
 //!   planar memory modes are not implemented; Apple Open Firmware and Mac OS operate in linear
 //!   extended accelerator mode (`CRTC_EXT_DISP_EN = 1`).
@@ -106,7 +107,14 @@ mod reg0 {
     pub const DST_WIDTH: usize = 0x44;
     pub const DST_HEIGHT: usize = 0x45;
     pub const DST_HEIGHT_WIDTH: usize = 0x46;
+    pub const DST_X_WIDTH: usize = 0x47;
+    pub const DST_BRES_LNTH: usize = 0x48;
+    pub const DST_BRES_ERR: usize = 0x49;
+    pub const DST_BRES_INC: usize = 0x4A;
+    pub const DST_BRES_DEC: usize = 0x4B;
     pub const DST_CNTL: usize = 0x4C;
+    pub const DST_Y_X_ALT: usize = 0x4D;
+    pub const LEAD_BRES_LNTH_ALT: usize = 0x51;
     pub const SRC_OFF_PITCH: usize = 0x60;
     pub const SRC_X: usize = 0x61;
     pub const SRC_Y: usize = 0x62;
@@ -114,25 +122,50 @@ mod reg0 {
     pub const SRC_WIDTH1: usize = 0x64;
     pub const SRC_HEIGHT1: usize = 0x65;
     pub const SRC_HEIGHT1_WIDTH1: usize = 0x66;
+    pub const SRC_X_START: usize = 0x67;
+    pub const SRC_Y_START: usize = 0x68;
+    pub const SRC_Y_X_START: usize = 0x69;
+    pub const SRC_WIDTH2: usize = 0x6A;
+    pub const SRC_HEIGHT2: usize = 0x6B;
+    pub const SRC_HEIGHT2_WIDTH2: usize = 0x6C;
+    pub const SRC_CNTL: usize = 0x6D;
+    pub const HOST_DATA0: usize = 0x80;
+    pub const HOST_DATA15: usize = 0x8F;
+    pub const HOST_CNTL: usize = 0x90;
+    pub const PAT_REG0: usize = 0xA0;
+    pub const PAT_REG1: usize = 0xA1;
+    pub const PAT_CNTL: usize = 0xA2;
     pub const SC_LEFT: usize = 0xA8;
     pub const SC_RIGHT: usize = 0xA9;
     pub const SC_LEFT_RIGHT: usize = 0xAA;
     pub const SC_TOP: usize = 0xAB;
     pub const SC_BOTTOM: usize = 0xAC;
     pub const SC_TOP_BOTTOM: usize = 0xAD;
+    pub const USR1_DST_OFF_PITCH: usize = 0xAE;
+    pub const USR2_DST_OFF_PITCH: usize = 0xAF;
     pub const DP_BKGD_CLR: usize = 0xB0;
     pub const DP_FRGD_CLR: usize = 0xB1;
     pub const DP_WRITE_MASK: usize = 0xB2;
     pub const DP_PIX_WIDTH: usize = 0xB4;
     pub const DP_MIX: usize = 0xB5;
     pub const DP_SRC: usize = 0xB6;
+    pub const DP_FRGD_CLR_MIX: usize = 0xB7;
+    pub const DP_FRGD_BKGD_CLR: usize = 0xB8;
+    pub const DST_X_Y: usize = 0xBA;
+    pub const DST_WIDTH_HEIGHT: usize = 0xBB;
+    pub const USR_DST_PITCH: usize = 0xBC;
+    pub const DP_SET_GUI_ENGINE2: usize = 0xBE;
+    pub const DP_SET_GUI_ENGINE: usize = 0xBF;
+    pub const CLR_CMP_CLR: usize = 0xC0;
+    pub const CLR_CMP_MSK: usize = 0xC1;
+    pub const CLR_CMP_CNTL: usize = 0xC2;
     pub const FIFO_STAT: usize = 0xC4;
+    pub const GUI_TRAJ_CNTL: usize = 0xCC;
     pub const GUI_STAT: usize = 0xCE;
 }
 
-// Mach64 Block 1 DWORD register indices (relative to Block 1 base, `0x000..=0x3FF`).
+// Block 1 DWORD register indices (`RRG-G03300 Chapter 3`).
 mod reg1 {
-    /// GUI command FIFO depth configuration (`RRG-G03300 p.5-63`): `0=192`, `1=128` (reset), `2=64`.
     pub const GUI_CNTL: usize = 0x5E;
 }
 
@@ -228,6 +261,17 @@ impl Default for AtiRageProConfig {
     }
 }
 
+/// Active `HOST_DATA` streaming state for an in-flight 2D rectangle operation.
+#[derive(Debug, Clone, Copy)]
+struct HostBlitState {
+    dst_x0: i32,
+    dst_y0: i32,
+    width: i32,
+    height: i32,
+    col: i32,
+    row: i32,
+}
+
 /// ATI 3D RAGE PRO (`0x1002:0x4750`) PCI display controller.
 pub struct AtiRagePro {
     config: PciConfigSpace,
@@ -252,6 +296,7 @@ pub struct AtiRagePro {
     now: VirtTime,
     frame_start: VirtTime,
     next_vblank: Option<VirtTime>,
+    host_blit: Option<HostBlitState>,
     trace: Arc<dyn TraceSink>,
     last_traced_mode: Option<(u32, u32, u32)>,
 }
@@ -315,6 +360,7 @@ impl AtiRagePro {
             now: VirtTime::ZERO,
             frame_start: VirtTime::ZERO,
             next_vblank: None,
+            host_blit: None,
             trace: cfg.trace,
             last_traced_mode: None,
         };
@@ -407,11 +453,13 @@ impl AtiRagePro {
         self.regs0[reg0::DAC_CNTL] = DAC_TYPE_24BIT_GAMMA | DAC_8BIT_EN;
         self.regs0[reg0::DP_WRITE_MASK] = 0xFFFF_FFFF;
         self.regs0[reg0::DST_CNTL] = 0x0000_0003; // left-to-right, top-to-bottom
+        self.regs0[reg0::GUI_TRAJ_CNTL] = 0x0000_0003;
         self.regs0[reg0::SC_RIGHT] = 0x1FFF;
         self.regs0[reg0::SC_BOTTOM] = 0x3FFF;
         self.regs0[reg0::SC_LEFT_RIGHT] = 0x1FFF_0000;
         self.regs0[reg0::SC_TOP_BOTTOM] = 0x3FFF_0000;
-        self.regs1[reg1::GUI_CNTL] = 0x0000_0001; // 128-entry FIFO reset default (`RRG-G03300 p.5-63`)
+        self.regs1[reg1::GUI_CNTL] = 0x0000_0001; // CMDFIFO_SIZE_MODE = 01 (128 entries)
+        self.host_blit = None;
 
         // Standard PLL power-on defaults (`RRG-G03300 pp.128-132`).
         self.pll_regs[pll::REF_DIV] = 0x2D;
@@ -540,6 +588,12 @@ impl AtiRagePro {
             reg0::CONFIG_CHIP_ID => {
                 (u32::from(ATI_RAGE_PRO_REVISION_ID) << 24) | u32::from(ATI_RAGE_PRO_DEVICE_ID)
             }
+            reg0::GUI_TRAJ_CNTL => {
+                (self.regs0[reg0::DST_CNTL] & 0xFFFF)
+                    | ((self.regs0[reg0::SRC_CNTL] & 0xFF) << 16)
+                    | ((self.regs0[reg0::PAT_CNTL] & 0x07) << 24)
+                    | ((self.regs0[reg0::HOST_CNTL] & 0x03) << 28)
+            }
             reg0::FIFO_STAT => 0,
             reg0::GUI_STAT => {
                 // `GUI_FIFO` bits [23:16] report free command FIFO DWORD entries (`RRG-G03300 p.5-66`).
@@ -556,6 +610,11 @@ impl AtiRagePro {
     }
 
     fn write_reg0_dword(&mut self, idx: usize, val: u32, byte_mask: u32) {
+        // Any FIFO-queued 2D register write other than `HOST_DATA[0..=15]` cancels an incomplete
+        // host-data rectangle (`RRG-G03300 p.5-33`).
+        if idx >= 0x40 && !(reg0::HOST_DATA0..=reg0::HOST_DATA15).contains(&idx) {
+            self.host_blit = None;
+        }
         match idx {
             reg0::CONFIG_CHIP_ID | reg0::FIFO_STAT | reg0::GUI_STAT => {}
             reg0::CRTC_INT_CNTL => {
@@ -618,31 +677,80 @@ impl AtiRagePro {
                 self.regs0[reg0::DST_Y_X] =
                     (self.regs0[reg0::DST_Y_X] & 0xFFFF_0000) | (next & 0xFFFF);
             }
-            reg0::DST_Y_X => {
-                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
-                self.regs0[idx] = next;
+            reg0::DST_Y_X | reg0::DST_Y_X_ALT => {
+                let next = (self.regs0[reg0::DST_Y_X] & !byte_mask) | (val & byte_mask);
+                self.regs0[reg0::DST_Y_X] = next;
+                self.regs0[reg0::DST_Y_X_ALT] = next;
                 self.regs0[reg0::DST_X] = (next >> 16) & 0xFFFF;
                 self.regs0[reg0::DST_Y] = next & 0xFFFF;
             }
-            reg0::DST_WIDTH => {
+            reg0::DST_X_Y => {
                 let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
                 self.regs0[idx] = next;
+                let dst_x = next & 0xFFFF;
+                let dst_y = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::DST_X] = dst_x;
+                self.regs0[reg0::DST_Y] = dst_y;
+                self.regs0[reg0::DST_Y_X] = (dst_x << 16) | dst_y;
+                self.regs0[reg0::DST_Y_X_ALT] = (dst_x << 16) | dst_y;
+            }
+            reg0::DST_WIDTH => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                let fill_dis = (next & 0x8000_0000) != 0;
+                let stored = next & 0x7FFF_FFFF;
+                self.regs0[idx] = stored;
                 self.regs0[reg0::DST_HEIGHT_WIDTH] =
-                    (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+                    (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0x0000_FFFF) | ((stored & 0xFFFF) << 16);
+                if !fill_dis {
+                    self.start_2d_rect();
+                }
             }
             reg0::DST_HEIGHT => {
                 let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
                 self.regs0[idx] = next;
                 self.regs0[reg0::DST_HEIGHT_WIDTH] =
                     (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0xFFFF_0000) | (next & 0xFFFF);
-                self.execute_2d_rect();
             }
             reg0::DST_HEIGHT_WIDTH => {
                 let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
                 self.regs0[idx] = next;
                 self.regs0[reg0::DST_WIDTH] = (next >> 16) & 0xFFFF;
                 self.regs0[reg0::DST_HEIGHT] = next & 0xFFFF;
-                self.execute_2d_rect();
+                self.start_2d_rect();
+            }
+            reg0::DST_X_WIDTH => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                let dst_x = next & 0xFFFF;
+                let dst_w = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::DST_X] = dst_x;
+                self.regs0[reg0::DST_Y_X] =
+                    (self.regs0[reg0::DST_Y_X] & 0x0000_FFFF) | (dst_x << 16);
+                self.regs0[reg0::DST_Y_X_ALT] = self.regs0[reg0::DST_Y_X];
+                self.regs0[reg0::DST_WIDTH] = dst_w;
+                self.regs0[reg0::DST_HEIGHT_WIDTH] =
+                    (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0x0000_FFFF) | (dst_w << 16);
+                self.start_2d_rect();
+            }
+            reg0::DST_BRES_LNTH | reg0::LEAD_BRES_LNTH_ALT => {
+                let next = (self.regs0[reg0::DST_BRES_LNTH] & !byte_mask) | (val & byte_mask);
+                self.regs0[reg0::DST_BRES_LNTH] = next;
+                self.regs0[reg0::LEAD_BRES_LNTH_ALT] = next;
+                self.regs0[reg0::DST_WIDTH] = next & 0xFFFF;
+                // Bit 31 disables line/trap initiation; bit 15 selects trapezoid (`RRG-G03300 p.5-4`).
+                if (next & 0x8000_8000) == 0 {
+                    self.execute_2d_bresenham_line();
+                }
+            }
+            reg0::DST_WIDTH_HEIGHT => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                let dst_w = next & 0xFFFF;
+                let dst_h = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::DST_WIDTH] = dst_w;
+                self.regs0[reg0::DST_HEIGHT] = dst_h;
+                self.regs0[reg0::DST_HEIGHT_WIDTH] = (dst_w << 16) | dst_h;
+                self.start_2d_rect();
             }
             reg0::SRC_X => {
                 let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
@@ -662,11 +770,101 @@ impl AtiRagePro {
                 self.regs0[reg0::SRC_X] = (next >> 16) & 0xFFFF;
                 self.regs0[reg0::SRC_Y] = next & 0xFFFF;
             }
+            reg0::SRC_WIDTH1 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_HEIGHT1_WIDTH1] =
+                    (self.regs0[reg0::SRC_HEIGHT1_WIDTH1] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::SRC_HEIGHT1 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_HEIGHT1_WIDTH1] =
+                    (self.regs0[reg0::SRC_HEIGHT1_WIDTH1] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
             reg0::SRC_HEIGHT1_WIDTH1 => {
                 let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
                 self.regs0[idx] = next;
                 self.regs0[reg0::SRC_WIDTH1] = (next >> 16) & 0xFFFF;
                 self.regs0[reg0::SRC_HEIGHT1] = next & 0xFFFF;
+            }
+            reg0::SRC_X_START => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_Y_X_START] =
+                    (self.regs0[reg0::SRC_Y_X_START] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::SRC_Y_START => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_Y_X_START] =
+                    (self.regs0[reg0::SRC_Y_X_START] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
+            reg0::SRC_Y_X_START => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_X_START] = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::SRC_Y_START] = next & 0xFFFF;
+            }
+            reg0::SRC_WIDTH2 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_HEIGHT2_WIDTH2] =
+                    (self.regs0[reg0::SRC_HEIGHT2_WIDTH2] & 0x0000_FFFF) | ((next & 0xFFFF) << 16);
+            }
+            reg0::SRC_HEIGHT2 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_HEIGHT2_WIDTH2] =
+                    (self.regs0[reg0::SRC_HEIGHT2_WIDTH2] & 0xFFFF_0000) | (next & 0xFFFF);
+            }
+            reg0::SRC_HEIGHT2_WIDTH2 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::SRC_WIDTH2] = (next >> 16) & 0xFFFF;
+                self.regs0[reg0::SRC_HEIGHT2] = next & 0xFFFF;
+            }
+            reg0::HOST_DATA0..=reg0::HOST_DATA15 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.feed_host_data(next);
+            }
+            reg0::DP_FRGD_CLR_MIX => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DP_FRGD_CLR] = next & 0xFFFF;
+                let frgd_mix = (next >> 16) & 0x1F;
+                let bkgd_mix = (next >> 24) & 0x1F;
+                self.regs0[reg0::DP_MIX] = (frgd_mix << 16) | bkgd_mix;
+            }
+            reg0::DP_FRGD_BKGD_CLR => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DP_FRGD_CLR] = next & 0xFFFF;
+                self.regs0[reg0::DP_BKGD_CLR] = (next >> 16) & 0xFFFF;
+            }
+            reg0::DP_SET_GUI_ENGINE2 => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.apply_set_gui_engine2(next);
+            }
+            reg0::DP_SET_GUI_ENGINE => {
+                let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.apply_set_gui_engine(next);
+            }
+            reg0::GUI_TRAJ_CNTL => {
+                let cur = self.read_reg0_dword(reg0::GUI_TRAJ_CNTL);
+                let next = (cur & !byte_mask) | (val & byte_mask);
+                self.regs0[idx] = next;
+                self.regs0[reg0::DST_CNTL] =
+                    (self.regs0[reg0::DST_CNTL] & !0xFFFF) | (next & 0xFFFF);
+                self.regs0[reg0::SRC_CNTL] =
+                    (self.regs0[reg0::SRC_CNTL] & !0xFF) | ((next >> 16) & 0xFF);
+                self.regs0[reg0::PAT_CNTL] =
+                    (self.regs0[reg0::PAT_CNTL] & !0x07) | ((next >> 24) & 0x07);
+                self.regs0[reg0::HOST_CNTL] =
+                    (self.regs0[reg0::HOST_CNTL] & !0x03) | ((next >> 28) & 0x03);
             }
             reg0::SC_LEFT => {
                 let next = (self.regs0[idx] & !byte_mask) | (val & byte_mask);
@@ -819,107 +1017,615 @@ impl AtiRagePro {
         Ok(())
     }
 
-    /// Minimal 2D GUI engine execution triggered by `DST_HEIGHT_WIDTH` / `DST_HEIGHT` writes:
-    /// supports solid-color rectangle fills (`DP_SRC = 0/1`) and screen-to-screen `BitBLT`
-    /// (`DP_SRC = 3`) with scissor clipping, trajectory direction, and standard ROPs.
-    fn execute_2d_rect(&mut self) {
+    fn apply_set_gui_engine2(&mut self, val: u32) {
+        let bkgd_mix = val & 0x0F;
+        let frgd_mix = (val >> 4) & 0x0F;
+        self.regs0[reg0::DP_MIX] = (frgd_mix << 16) | bkgd_mix;
+
+        let bkgd_src = (val >> 8) & 0x07;
+        let frgd_src = (val >> 11) & 0x07;
+        let mono_src = (val >> 14) & 0x03;
+        self.regs0[reg0::DP_SRC] = (mono_src << 16) | (frgd_src << 8) | bkgd_src;
+
+        let dst_x_dir = (val >> 16) & 0x01;
+        let dst_y_dir = (val >> 17) & 0x01;
+        let pat_mono_en = (val >> 18) & 0x01;
+        let src_patt_rot_en = (val >> 19) & 0x01;
+        let fast_fill_en = (val >> 20) & 0x01;
+        let block_write_en = (val >> 21) & 0x01;
+
+        self.regs0[reg0::DST_CNTL] = dst_x_dir | (dst_y_dir << 1);
+        self.regs0[reg0::PAT_CNTL] = pat_mono_en;
+        let src_patt_bits = if src_patt_rot_en != 0 { 0x03 } else { 0x00 };
+        self.regs0[reg0::SRC_CNTL] = src_patt_bits | (fast_fill_en << 6) | (block_write_en << 14);
+
+        if ((val >> 22) & 0x01) != 0 {
+            self.regs0[reg0::DP_WRITE_MASK] = 0xFFFF_FFFF;
+        }
+
+        let dst_pw = (val >> 23) & 0x07;
+        let src_pw = if ((val >> 26) & 0x01) != 0 { dst_pw } else { 0 };
+        // Table 5-13: clears DP_HOST_PIX_WIDTH and DP_BYTE_PIX_ORDER.
+        let mut pix_w =
+            self.regs0[reg0::DP_PIX_WIDTH] & !((0x0F << 16) | (1 << 24) | 0x0F | (0x0F << 8));
+        pix_w |= dst_pw | (src_pw << 8);
+        self.regs0[reg0::DP_PIX_WIDTH] = pix_w;
+
+        let pitch_code = ((val >> 27) & 0x0F) as usize;
+        if let Some(pitch8) = self.decode_gui_engine_pitch(pitch_code, false) {
+            self.regs0[reg0::DST_OFF_PITCH] =
+                (self.regs0[reg0::DST_OFF_PITCH] & 0x003F_FFFF) | ((pitch8 & 0x03FF) << 22);
+        }
+        if ((val >> 31) & 0x01) != 0 {
+            self.regs0[reg0::SRC_OFF_PITCH] = self.regs0[reg0::DST_OFF_PITCH];
+        } else {
+            self.regs0[reg0::SRC_OFF_PITCH] = 0;
+        }
+
+        // Table 5-13 fixed register resets.
+        self.regs0[reg0::DST_X] = 0;
+        self.regs0[reg0::DST_Y] = 0;
+        self.regs0[reg0::DST_Y_X] = 0;
+        self.regs0[reg0::DST_Y_X_ALT] = 0;
+        self.regs0[reg0::DST_WIDTH] = 0;
+        self.regs0[reg0::DST_HEIGHT] = 0;
+        self.regs0[reg0::DST_HEIGHT_WIDTH] = 0;
+        self.regs0[reg0::SRC_X] = 0;
+        self.regs0[reg0::SRC_Y] = 0;
+        self.regs0[reg0::SRC_Y_X] = 0;
+        self.regs0[reg0::CLR_CMP_CNTL] = 0;
+    }
+
+    fn apply_set_gui_engine(&mut self, val: u32) {
+        let dst_pw = val & 0x07;
+        let src_pw = if ((val >> 3) & 0x01) != 0 { dst_pw } else { 0 };
+        let host_triple = (val >> 23) & 0x01;
+        // Table 5-11 clears DP_HOST_PIX_WIDTH, DP_BYTE_PIX_ORDER, and auxiliary pixel widths.
+        self.regs0[reg0::DP_PIX_WIDTH] = dst_pw | (src_pw << 8) | (host_triple << 13);
+
+        let dst_offset = match (val >> 4) & 0x07 {
+            0 => 0,
+            1 => (256 * 1024) / 8,
+            2 => (512 * 1024) / 8,
+            3 => (768 * 1024) / 8,
+            4 => (1024 * 1024) / 8,
+            6 => self.regs0[reg0::USR1_DST_OFF_PITCH] & 0x003F_FFFF,
+            7 => self.regs0[reg0::USR2_DST_OFF_PITCH] & 0x003F_FFFF,
+            _ => self.regs0[reg0::DST_OFF_PITCH] & 0x003F_FFFF,
+        };
+        let pitch_code = ((val >> 7) & 0x0F) as usize;
+        let pitch_by_2 = ((val >> 11) & 0x01) != 0;
+        let pitch8 = self
+            .decode_gui_engine_pitch(pitch_code, pitch_by_2)
+            .unwrap_or((self.regs0[reg0::DST_OFF_PITCH] >> 22) & 0x03FF);
+        self.regs0[reg0::DST_OFF_PITCH] = (dst_offset & 0x003F_FFFF) | ((pitch8 & 0x03FF) << 22);
+        if ((val >> 12) & 0x01) != 0 {
+            self.regs0[reg0::SRC_OFF_PITCH] = self.regs0[reg0::DST_OFF_PITCH];
+        } else {
+            self.regs0[reg0::SRC_OFF_PITCH] = 0;
+        }
+
+        let (sw, sh) = match (val >> 13) & 0x03 {
+            0 => (8u32, 8u32),
+            1 => (32u32, 1u32),
+            2 => (24u32, 8u32),
+            _ => (8u32, 8u32),
+        };
+        let hw = (sw << 16) | sh;
+        self.regs0[reg0::SRC_WIDTH1] = sw;
+        self.regs0[reg0::SRC_HEIGHT1] = sh;
+        self.regs0[reg0::SRC_HEIGHT1_WIDTH1] = hw;
+        self.regs0[reg0::SRC_WIDTH2] = sw;
+        self.regs0[reg0::SRC_HEIGHT2] = sh;
+        self.regs0[reg0::SRC_HEIGHT2_WIDTH2] = hw;
+
+        // Table 5-12 DRAWING_COMBO presets (`RRG-G03300 pp. 5-55..5-56`).
+        let (dp_src, dp_mix, traj) = match (val >> 15) & 0x0F {
+            0x1 => (0x0000_0100, 0x0007_0003, 0x0000_0023),
+            0x2 => (0x0000_0200, 0x0007_0007, 0x0000_0003),
+            0x3 => (0x0002_0100, 0x0007_0007, 0x0000_0003),
+            0x4 => (0x0000_0100, 0x0007_0007, 0x0000_0023),
+            0x5 => (0x0001_0100, 0x0007_0007, 0x0100_0003),
+            0x6 => (0x0000_0100, 0x0007_0007, 0x0000_0003),
+            0x7 => (0x0000_0300, 0x0007_0007, 0x0003_0003),
+            0x8 => (0x0000_0300, 0x0007_0007, 0x0000_0000),
+            0x9 => (0x0000_0300, 0x0007_0007, 0x0000_0001),
+            0xA => (0x0000_0300, 0x0007_0007, 0x0000_0002),
+            0xB => (0x0000_0300, 0x0007_0007, 0x0000_0003),
+            0xC => (0x0002_0100, 0x0007_0003, 0x1004_001B),
+            0xD => (0x0002_0100, 0x0007_0003, 0x0004_001B),
+            0xF => (0x0000_0300, 0x0007_0007, 0x0004_001B),
+            _ => (
+                self.regs0[reg0::DP_SRC],
+                self.regs0[reg0::DP_MIX],
+                self.read_reg0_dword(reg0::GUI_TRAJ_CNTL),
+            ),
+        };
+        self.regs0[reg0::DP_SRC] = dp_src;
+        self.regs0[reg0::DP_MIX] = dp_mix;
+        self.regs0[reg0::DST_CNTL] = traj & 0xFFFF;
+        let fast_fill = (val >> 24) & 0x01;
+        let block_write = (val >> 25) & 0x01;
+        self.regs0[reg0::SRC_CNTL] = ((traj >> 16) & 0xFF) | (fast_fill << 6) | (block_write << 14);
+        self.regs0[reg0::PAT_CNTL] = (traj >> 24) & 0x07;
+        self.regs0[reg0::HOST_CNTL] = (traj >> 28) & 0x03;
+
+        // Table 5-11 fixed resets.
+        self.regs0[reg0::DST_X] = 0;
+        self.regs0[reg0::DST_Y] = 0;
+        self.regs0[reg0::DST_Y_X] = 0;
+        self.regs0[reg0::DST_Y_X_ALT] = 0;
+        self.regs0[reg0::DST_WIDTH] = 0;
+        self.regs0[reg0::DST_HEIGHT] = 0;
+        self.regs0[reg0::DST_HEIGHT_WIDTH] = 0;
+        self.regs0[reg0::SRC_X] = 0;
+        self.regs0[reg0::SRC_Y] = 0;
+        self.regs0[reg0::SRC_Y_X] = 0;
+        self.regs0[reg0::SRC_X_START] = 0;
+        self.regs0[reg0::SRC_Y_START] = 0;
+        self.regs0[reg0::SRC_Y_X_START] = 0;
+        self.regs0[reg0::SC_LEFT] = 0;
+        self.regs0[reg0::SC_RIGHT] = 0x1FFF;
+        self.regs0[reg0::SC_LEFT_RIGHT] = 0x1FFF_0000;
+        self.regs0[reg0::SC_TOP] = 0;
+        self.regs0[reg0::SC_BOTTOM] = 0x3FFF;
+        self.regs0[reg0::SC_TOP_BOTTOM] = 0x3FFF_0000;
+        self.regs0[reg0::DP_WRITE_MASK] = 0xFFFF_FFFF;
+        self.regs0[reg0::CLR_CMP_CNTL] = 0;
+    }
+
+    fn decode_gui_engine_pitch(&self, code: usize, by_2: bool) -> Option<u32> {
+        const PITCH_TABLE_PX: [u32; 16] = [
+            0, 320, 352, 384, 640, 800, 896, 512, 1024, 1152, 1280, 400, 832, 1600, 448, 2048,
+        ];
+        if code == 0 {
+            let usr = if by_2 {
+                (self.regs0[reg0::USR2_DST_OFF_PITCH] >> 22) & 0x03FF
+            } else {
+                let u1 = (self.regs0[reg0::USR1_DST_OFF_PITCH] >> 22) & 0x03FF;
+                if u1 != 0 {
+                    u1
+                } else {
+                    self.regs0[reg0::USR_DST_PITCH] & 0x03FF
+                }
+            };
+            return (usr != 0).then_some(usr);
+        }
+        let mut pitch8 = PITCH_TABLE_PX[code] / 8;
+        if by_2 {
+            pitch8 = pitch8.saturating_mul(2);
+        }
+        Some(pitch8)
+    }
+
+    fn dst_bpp_bytes(&self) -> Option<usize> {
+        match self.regs0[reg0::DP_PIX_WIDTH] & 0x0F {
+            2 | 7 | 8 | 9 => Some(1), // 8bpp pseudocolor / RGB332 / Y8
+            3 | 4 => Some(2),         // 15/16bpp
+            5 => Some(3),             // 24bpp
+            6 => Some(4),             // 32bpp
+            _ => None,
+        }
+    }
+
+    fn host_bpp_bytes(&self, dst_bpp: usize) -> usize {
+        match (self.regs0[reg0::DP_PIX_WIDTH] >> 16) & 0x0F {
+            2 | 7 | 8 | 9 => 1,
+            3 | 4 => 2,
+            5 => 3,
+            6 => 4,
+            _ => dst_bpp,
+        }
+    }
+
+    fn rect_needs_host_data(&self) -> bool {
+        let dp_src = self.regs0[reg0::DP_SRC];
+        let mono_src = (dp_src >> 16) & 0x03;
+        let frgd_src = (dp_src >> 8) & 0x07;
+        let bkgd_src = dp_src & 0x07;
+        mono_src == 2 || frgd_src == 2 || (mono_src != 0 && bkgd_src == 2)
+    }
+
+    fn apply_tile_side_effects(&mut self, dst_x0: i32, dst_y0: i32, width: i32, height: i32) {
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let x_dir = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
+        let y_dir = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+        if (dst_cntl & 0x08) != 0 {
+            let next_x = ((dst_x0 + width * x_dir) & 0x3FFF) as u32;
+            self.regs0[reg0::DST_X] = next_x;
+            self.regs0[reg0::DST_Y_X] = (self.regs0[reg0::DST_Y_X] & 0x0000_FFFF) | (next_x << 16);
+            self.regs0[reg0::DST_Y_X_ALT] = self.regs0[reg0::DST_Y_X];
+        }
+        if (dst_cntl & 0x10) != 0 {
+            let next_y = ((dst_y0 + height * y_dir) & 0x7FFF) as u32;
+            self.regs0[reg0::DST_Y] = next_y;
+            self.regs0[reg0::DST_Y_X] = (self.regs0[reg0::DST_Y_X] & 0xFFFF_0000) | next_y;
+            self.regs0[reg0::DST_Y_X_ALT] = self.regs0[reg0::DST_Y_X];
+        }
+    }
+
+    /// Executes a 2D Bresenham line initiated by `DST_BRES_LNTH` (`RRG-G03300 pp.5-1..5-5`).
+    fn execute_2d_bresenham_line(&mut self) {
+        let Some(dst_bpp) = self.dst_bpp_bytes() else {
+            return;
+        };
+        let dst_base = ((self.regs0[reg0::DST_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
+        let dst_pitch = (((self.regs0[reg0::DST_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
+        if dst_pitch <= 0 {
+            return;
+        }
+
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let x_dir: i32 = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
+        let y_dir: i32 = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+        let y_major = (dst_cntl & 0x04) != 0;
+        let last_pel = (dst_cntl & 0x20) != 0;
+        let zero_is_neg = (dst_cntl & 0x0800) != 0;
+
+        let raw_len = (self.regs0[reg0::DST_BRES_LNTH] & 0x7FFF) as i32;
+        let count = if last_pel { raw_len } else { raw_len - 1 };
+        if count <= 0 {
+            return;
+        }
+
+        let mut dx = sign_extend_14(self.regs0[reg0::DST_Y_X] >> 16);
+        let mut dy = sign_extend_15(self.regs0[reg0::DST_Y_X]);
+        let mut err = sign_extend_18(self.regs0[reg0::DST_BRES_ERR]);
+        let inc = sign_extend_18(self.regs0[reg0::DST_BRES_INC]);
+        let dec = sign_extend_18(self.regs0[reg0::DST_BRES_DEC]);
+        let mono_src = (self.regs0[reg0::DP_SRC] >> 16) & 0x03;
+
+        for step in 0..count {
+            let mono_bit = match mono_src {
+                0 => true,
+                1 => self.sample_mono_pattern_bit(dx, dy),
+                _ => true,
+            };
+            self.write_2d_pixel(
+                dx, dy, step, 0, count, dst_bpp, dst_base, dst_pitch, mono_bit, None,
+            );
+            let is_neg = if zero_is_neg { err <= 0 } else { err < 0 };
+            if y_major {
+                dy += y_dir;
+                if is_neg {
+                    err = err.wrapping_add(inc);
+                } else {
+                    dx += x_dir;
+                    err = err.wrapping_add(dec);
+                }
+            } else {
+                dx += x_dir;
+                if is_neg {
+                    err = err.wrapping_add(inc);
+                } else {
+                    dy += y_dir;
+                    err = err.wrapping_add(dec);
+                }
+            }
+        }
+        let end_x = (dx & 0x3FFF) as u32;
+        let end_y = (dy & 0x7FFF) as u32;
+        self.regs0[reg0::DST_X] = end_x;
+        self.regs0[reg0::DST_Y] = end_y;
+        self.regs0[reg0::DST_Y_X] = (end_x << 16) | end_y;
+        self.regs0[reg0::DST_Y_X_ALT] = self.regs0[reg0::DST_Y_X];
+        self.regs0[reg0::DST_BRES_ERR] = (err as u32) & 0x0003_FFFF;
+        self.dirty = true;
+    }
+
+    /// Initiates a 2D rectangular draw operation triggered by `DST_HEIGHT_WIDTH`,
+    /// `DST_WIDTH_HEIGHT`, `DST_WIDTH` (`bit 31 == 0`), or `DST_X_WIDTH`.
+    fn start_2d_rect(&mut self) {
         let width = ((self.regs0[reg0::DST_HEIGHT_WIDTH] >> 16) & 0x1FFF) as i32;
         let height = (self.regs0[reg0::DST_HEIGHT_WIDTH] & 0x3FFF) as i32;
         if width <= 0 || height <= 0 {
             return;
         }
-
-        let dst_bpp = match self.regs0[reg0::DP_PIX_WIDTH] & 0x0F {
-            1 => 1usize,     // 4bpp -> treat conservatively if ever hit; skip below
-            2 => 1usize,     // 8bpp
-            3 | 4 => 2usize, // 15/16bpp
-            5 => 3usize,     // 24bpp
-            6 => 4usize,     // 32bpp
-            _ => return,
-        };
-        if (self.regs0[reg0::DP_PIX_WIDTH] & 0x0F) == 1 {
+        if self.dst_bpp_bytes().is_none() {
             return;
         }
-
-        let dst_base = ((self.regs0[reg0::DST_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
         let dst_pitch = (((self.regs0[reg0::DST_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
-        let src_base = ((self.regs0[reg0::SRC_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
-        let src_pitch = (((self.regs0[reg0::SRC_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
         if dst_pitch <= 0 {
             return;
         }
 
         let dst_x0 = sign_extend_14(self.regs0[reg0::DST_Y_X] >> 16);
         let dst_y0 = sign_extend_15(self.regs0[reg0::DST_Y_X]);
-        let src_x0 = sign_extend_14(self.regs0[reg0::SRC_Y_X] >> 16);
-        let src_y0 = sign_extend_15(self.regs0[reg0::SRC_Y_X]);
 
-        let dst_cntl = self.regs0[reg0::DST_CNTL];
-        let x_dir: i32 = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
-        let y_dir: i32 = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+        if self.rect_needs_host_data() {
+            self.host_blit = Some(HostBlitState {
+                dst_x0,
+                dst_y0,
+                width,
+                height,
+                col: 0,
+                row: 0,
+            });
+            return;
+        }
 
+        self.execute_2d_rect(dst_x0, dst_y0, width, height);
+    }
+
+    /// Evaluates one pixel through the Mach64 2D data path (mono select, color source,
+    /// color-compare keying, ALU mix, and write mask) and writes it into VRAM.
+    #[allow(clippy::too_many_arguments)]
+    fn write_2d_pixel(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        col: i32,
+        row: i32,
+        width: i32,
+        dst_bpp: usize,
+        dst_base: usize,
+        dst_pitch: i32,
+        mono_bit: bool,
+        host_color: Option<u32>,
+    ) {
         let sc_left = sign_extend_14(self.regs0[reg0::SC_LEFT]);
         let sc_right = sign_extend_14(self.regs0[reg0::SC_RIGHT]);
         let sc_top = sign_extend_15(self.regs0[reg0::SC_TOP]);
         let sc_bottom = sign_extend_15(self.regs0[reg0::SC_BOTTOM]);
+        if dx < sc_left || dx > sc_right || dy < sc_top || dy > sc_bottom || dx < 0 || dy < 0 {
+            return;
+        }
 
-        let frgd_src = (self.regs0[reg0::DP_SRC] >> 8) & 0x07;
-        let frgd_mix = ((self.regs0[reg0::DP_MIX] >> 16) & 0x1F) as u8;
-        let frgd_clr = self.regs0[reg0::DP_FRGD_CLR];
-        let bkgd_clr = self.regs0[reg0::DP_BKGD_CLR];
+        let dst_addr = dst_base + (dy as usize * dst_pitch as usize + dx as usize) * dst_bpp;
+        if dst_addr + dst_bpp > self.vram.len() {
+            return;
+        }
+
+        let dp_src = self.regs0[reg0::DP_SRC];
+        let dp_mix = self.regs0[reg0::DP_MIX];
+        let (src_sel, mix) = if mono_bit {
+            ((dp_src >> 8) & 0x07, ((dp_mix >> 16) & 0x1F) as u8)
+        } else {
+            (dp_src & 0x07, (dp_mix & 0x1F) as u8)
+        };
+
+        // Fast skip for NOP mix (`3` = leave destination unchanged) when color compare is off.
+        let cmp_cntl = self.regs0[reg0::CLR_CMP_CNTL];
+        let cmp_fcn = cmp_cntl & 0x07;
+        if mix == 0x03 && cmp_fcn == 0 {
+            return;
+        }
+
+        let src_pixel = match src_sel {
+            0 => self.regs0[reg0::DP_BKGD_CLR],
+            1 => self.regs0[reg0::DP_FRGD_CLR],
+            2 => host_color.unwrap_or(0),
+            3 => match self.sample_blit_source_pixel(dx, dy, col, row, width, dst_bpp) {
+                Some(px) => px,
+                None => return,
+            },
+            4 => self.sample_color_pattern_pixel(dx, dy),
+            _ => return,
+        };
+
+        let dst_pixel = read_vram_pixel(&self.vram, dst_addr, dst_bpp);
+
+        // Color compare keying (`RRG-G03300 p.5-61`): true result inhibits overwriting DST.
+        if cmp_fcn != 0 {
+            let px_mask = match dst_bpp {
+                1 => 0x0000_00FF,
+                2 => 0x0000_FFFF,
+                3 => 0x00FF_FFFF,
+                _ => 0xFFFF_FFFF,
+            };
+            let cmp_mask = self.regs0[reg0::CLR_CMP_MSK] & px_mask;
+            let cmp_clr = self.regs0[reg0::CLR_CMP_CLR] & cmp_mask;
+            let cmp_val = if ((cmp_cntl >> 24) & 0x03) == 1 {
+                src_pixel & cmp_mask
+            } else {
+                dst_pixel & cmp_mask
+            };
+            let inhibit = match cmp_fcn {
+                1 => true,
+                4 => cmp_val != cmp_clr,
+                5 => cmp_val == cmp_clr,
+                _ => false,
+            };
+            if inhibit {
+                return;
+            }
+        }
+
+        let mixed = apply_mach64_rop(mix, src_pixel, dst_pixel);
         let write_mask = self.regs0[reg0::DP_WRITE_MASK];
+        let final_pixel = (dst_pixel & !write_mask) | (mixed & write_mask);
+        write_vram_pixel(&mut self.vram, dst_addr, dst_bpp, final_pixel);
+    }
 
-        if !matches!(frgd_src, 0 | 1 | 3) {
-            return;
+    fn sample_mono_pattern_bit(&self, dx: i32, dy: i32) -> bool {
+        let row = (dy & 7) as u32;
+        let word = if row < 4 {
+            self.regs0[reg0::PAT_REG0]
+        } else {
+            self.regs0[reg0::PAT_REG1]
+        };
+        let byte = (word >> ((row & 3) * 8)) & 0xFF;
+        let x_bit = (dx & 7) as u32;
+        let bit_pos = if ((self.regs0[reg0::DP_PIX_WIDTH] >> 24) & 1) != 0 {
+            x_bit
+        } else {
+            7 - x_bit
+        };
+        ((byte >> bit_pos) & 1) != 0
+    }
+
+    fn sample_color_pattern_pixel(&self, dx: i32, dy: i32) -> u32 {
+        let pat_cntl = self.regs0[reg0::PAT_CNTL];
+        if (pat_cntl & 0x04) != 0 {
+            // Color 8x1x8 (`RRG-G03300 Table 5-5`)
+            let word = if (dx & 4) == 0 {
+                self.regs0[reg0::PAT_REG0]
+            } else {
+                self.regs0[reg0::PAT_REG1]
+            };
+            (word >> (((dx & 3) as u32) * 8)) & 0xFF
+        } else {
+            // Color 4x2x8 (`RRG-G03300 Table 5-4`)
+            let word = if (dy & 1) == 0 {
+                self.regs0[reg0::PAT_REG0]
+            } else {
+                self.regs0[reg0::PAT_REG1]
+            };
+            (word >> (((dx & 3) as u32) * 8)) & 0xFF
         }
-        if frgd_src == 3 && src_pitch <= 0 {
-            return;
+    }
+
+    fn sample_blit_source_pixel(
+        &self,
+        dx: i32,
+        dy: i32,
+        col: i32,
+        row: i32,
+        width: i32,
+        dst_bpp: usize,
+    ) -> Option<u32> {
+        let src_off_pitch = self.regs0[reg0::SRC_OFF_PITCH];
+        let src_base = ((src_off_pitch & 0x000F_FFFF) as usize) * 8;
+        let src_cntl = self.regs0[reg0::SRC_CNTL];
+        let src_linear = (src_cntl & 0x04) != 0;
+        let src_8x8_brush = (src_cntl & 0x20) != 0;
+
+        if src_linear && src_8x8_brush {
+            let idx = ((dy & 7) as usize) * 8 + ((dx & 7) as usize);
+            let addr = src_base + idx * dst_bpp;
+            return (addr + dst_bpp <= self.vram.len())
+                .then(|| read_vram_pixel(&self.vram, addr, dst_bpp));
         }
+        if src_linear {
+            let idx = row as usize * width as usize + col as usize;
+            let addr = src_base + idx * dst_bpp;
+            return (addr + dst_bpp <= self.vram.len())
+                .then(|| read_vram_pixel(&self.vram, addr, dst_bpp));
+        }
+
+        let src_pitch = (((src_off_pitch >> 22) & 0x03FF) as i32) * 8;
+        if src_pitch <= 0 {
+            return None;
+        }
+        let (sx, sy) = self.compute_blit_source_xy(col, row);
+        if sx < 0 || sy < 0 {
+            return None;
+        }
+        let src_addr = src_base + (sy as usize * src_pitch as usize + sx as usize) * dst_bpp;
+        (src_addr + dst_bpp <= self.vram.len())
+            .then(|| read_vram_pixel(&self.vram, src_addr, dst_bpp))
+    }
+
+    fn sample_blit_mono_bit(&self, col: i32, row: i32, width: i32) -> bool {
+        let src_off_pitch = self.regs0[reg0::SRC_OFF_PITCH];
+        let src_base = ((src_off_pitch & 0x000F_FFFF) as usize) * 8;
+        let src_cntl = self.regs0[reg0::SRC_CNTL];
+        let byte_pix_order = ((self.regs0[reg0::DP_PIX_WIDTH] >> 24) & 1) != 0;
+
+        let (byte_addr, bit_in_byte) = if (src_cntl & 0x04) != 0 {
+            // Strictly linear monochrome source
+            let bit_idx = if (src_cntl & 0x08) != 0 {
+                let row_bytes = (width as usize).div_ceil(8);
+                row as usize * row_bytes * 8 + col as usize
+            } else {
+                row as usize * width as usize + col as usize
+            };
+            (src_base + (bit_idx >> 3), (bit_idx & 7) as u32)
+        } else {
+            let src_pitch = (((src_off_pitch >> 22) & 0x03FF) as i32) * 8;
+            if src_pitch <= 0 {
+                return false;
+            }
+            let (sx, sy) = self.compute_blit_source_xy(col, row);
+            if sx < 0 || sy < 0 {
+                return false;
+            }
+            let bit_idx = sy as usize * src_pitch as usize + sx as usize;
+            (src_base + (bit_idx >> 3), (bit_idx & 7) as u32)
+        };
+        let byte = self.vram.get(byte_addr).copied().unwrap_or(0);
+        let bit_pos = if byte_pix_order {
+            bit_in_byte
+        } else {
+            7 - bit_in_byte
+        };
+        ((byte >> bit_pos) & 1) != 0
+    }
+
+    /// Computes source `(sx, sy)` across Unbounded Y, General Pattern, and General Pattern with
+    /// Rotation trajectories (`RAGE PRO Programmer's Guide §6.2.3.4–6.2.3.6`).
+    fn compute_blit_source_xy(&self, col: i32, row: i32) -> (i32, i32) {
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let x_dir: i32 = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
+        let y_dir: i32 = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+        let src_x0 = sign_extend_14(self.regs0[reg0::SRC_Y_X] >> 16);
+        let src_y0 = sign_extend_15(self.regs0[reg0::SRC_Y_X]);
+        let src_cntl = self.regs0[reg0::SRC_CNTL];
+        let patt_en = (src_cntl & 0x01) != 0;
+        let patt_rot_en = (src_cntl & 0x02) != 0;
+
+        if !patt_en && !patt_rot_en {
+            return (src_x0 + col * x_dir, src_y0 + row * y_dir);
+        }
+
+        let w1 = ((self.regs0[reg0::SRC_WIDTH1] & 0x3FFF) as i32).max(1);
+        let h1 = ((self.regs0[reg0::SRC_HEIGHT1] & 0x7FFF) as i32).max(1);
+        if !patt_rot_en {
+            return (src_x0 + (col % w1) * x_dir, src_y0 + (row % h1) * y_dir);
+        }
+
+        let src_x_start = sign_extend_14(self.regs0[reg0::SRC_Y_X_START] >> 16);
+        let src_y_start = sign_extend_15(self.regs0[reg0::SRC_Y_X_START]);
+        let w2 = ((self.regs0[reg0::SRC_WIDTH2] & 0x3FFF) as i32).max(1);
+        let h2 = ((self.regs0[reg0::SRC_HEIGHT2] & 0x7FFF) as i32).max(1);
+
+        let sx = if col < w1 {
+            src_x0 + col * x_dir
+        } else {
+            src_x_start + ((col - w1) % w2) * x_dir
+        };
+        let sy = if row < h1 {
+            src_y0 + row * y_dir
+        } else {
+            src_y_start + ((row - h1) % h2) * y_dir
+        };
+        (sx, sy)
+    }
+
+    fn execute_2d_rect(&mut self, dst_x0: i32, dst_y0: i32, width: i32, height: i32) {
+        let Some(dst_bpp) = self.dst_bpp_bytes() else {
+            return;
+        };
+        let dst_base = ((self.regs0[reg0::DST_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
+        let dst_pitch = (((self.regs0[reg0::DST_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let x_dir: i32 = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
+        let y_dir: i32 = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+        let mono_src = (self.regs0[reg0::DP_SRC] >> 16) & 0x03;
 
         for row in 0..height {
             let dy = dst_y0 + row * y_dir;
-            if dy < sc_top || dy > sc_bottom || dy < 0 {
-                continue;
-            }
-            let sy = src_y0 + row * y_dir;
             for col in 0..width {
                 let dx = dst_x0 + col * x_dir;
-                if dx < sc_left || dx > sc_right || dx < 0 {
-                    continue;
-                }
-                let dst_addr =
-                    dst_base + (dy as usize * dst_pitch as usize + dx as usize) * dst_bpp;
-                if dst_addr + dst_bpp > self.vram.len() {
-                    continue;
-                }
-                let src_pixel = match frgd_src {
-                    0 => bkgd_clr,
-                    1 => frgd_clr,
-                    3 => {
-                        let sx = src_x0 + col * x_dir;
-                        if sx < 0 || sy < 0 {
-                            continue;
-                        }
-                        let src_addr =
-                            src_base + (sy as usize * src_pitch as usize + sx as usize) * dst_bpp;
-                        if src_addr + dst_bpp > self.vram.len() {
-                            continue;
-                        }
-                        read_vram_pixel(&self.vram, src_addr, dst_bpp)
-                    }
-                    _ => continue,
+                let mono_bit = match mono_src {
+                    0 => true,
+                    1 => self.sample_mono_pattern_bit(dx, dy),
+                    3 => self.sample_blit_mono_bit(col, row, width),
+                    _ => true,
                 };
-                let dst_pixel = read_vram_pixel(&self.vram, dst_addr, dst_bpp);
-                let mixed = apply_mach64_rop(frgd_mix, src_pixel, dst_pixel);
-                let final_pixel = (dst_pixel & !write_mask) | (mixed & write_mask);
-                write_vram_pixel(&mut self.vram, dst_addr, dst_bpp, final_pixel);
+                self.write_2d_pixel(
+                    dx, dy, col, row, width, dst_bpp, dst_base, dst_pitch, mono_bit, None,
+                );
             }
         }
+        self.apply_tile_side_effects(dst_x0, dst_y0, width, height);
         self.dirty = true;
         if self
             .trace
             .is_enabled(TraceSubsystem::VIDEO, TraceLevel::Debug)
         {
+            let frgd_src = (self.regs0[reg0::DP_SRC] >> 8) & 0x07;
+            let frgd_mix = ((self.regs0[reg0::DP_MIX] >> 16) & 0x1F) as u8;
             let op = if frgd_src == 3 { "BitBLT" } else { "Fill" };
             self.trace.record(
                 self.now,
@@ -931,6 +1637,137 @@ impl AtiRagePro {
                     dst_bpp * 8
                 )),
             );
+        }
+    }
+
+    fn feed_host_data(&mut self, word: u32) {
+        let Some(mut st) = self.host_blit else {
+            return;
+        };
+        let Some(dst_bpp) = self.dst_bpp_bytes() else {
+            self.host_blit = None;
+            return;
+        };
+        let dst_base = ((self.regs0[reg0::DST_OFF_PITCH] & 0x000F_FFFF) as usize) * 8;
+        let dst_pitch = (((self.regs0[reg0::DST_OFF_PITCH] >> 22) & 0x03FF) as i32) * 8;
+        if dst_pitch <= 0 {
+            self.host_blit = None;
+            return;
+        }
+
+        let dst_cntl = self.regs0[reg0::DST_CNTL];
+        let x_dir: i32 = if (dst_cntl & 0x01) != 0 { 1 } else { -1 };
+        let y_dir: i32 = if (dst_cntl & 0x02) != 0 { 1 } else { -1 };
+        let mono_src = (self.regs0[reg0::DP_SRC] >> 16) & 0x03;
+        let host_cntl = self.regs0[reg0::HOST_CNTL];
+        let byte_align = (host_cntl & 0x01) != 0;
+        let big_endian = (host_cntl & 0x02) != 0;
+        let byte_pix_order = ((self.regs0[reg0::DP_PIX_WIDTH] >> 24) & 1) != 0;
+
+        if mono_src == 2 {
+            // Monochrome 1bpp host expansion (`RAGE PRO Programmer's Guide p.6-7`).
+            let msb_first = (x_dir == 1) ^ byte_pix_order;
+            'dword_mono: for byte_step in 0..4u32 {
+                let shift = if x_dir == 1 {
+                    byte_step * 8
+                } else {
+                    (3 - byte_step) * 8
+                };
+                let byte = (word >> shift) & 0xFF;
+                for bit_step in 0..8u32 {
+                    let bit_pos = if msb_first { 7 - bit_step } else { bit_step };
+                    let mono_bit = ((byte >> bit_pos) & 1) != 0;
+                    let dx = st.dst_x0 + st.col * x_dir;
+                    let dy = st.dst_y0 + st.row * y_dir;
+                    self.write_2d_pixel(
+                        dx, dy, st.col, st.row, st.width, dst_bpp, dst_base, dst_pitch, mono_bit,
+                        None,
+                    );
+                    st.col += 1;
+                    if st.col >= st.width {
+                        st.col = 0;
+                        st.row += 1;
+                        if st.row >= st.height {
+                            break 'dword_mono;
+                        }
+                        if byte_align {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Color host blit (`RAGE PRO Programmer's Guide p.6-8`).
+            let host_bpp = self.host_bpp_bytes(dst_bpp);
+            let pixels_per_dword: u32 = match host_bpp {
+                1 => 4,
+                2 => 2,
+                _ => 1,
+            };
+            for px_step in 0..pixels_per_dword {
+                let raw_px = match host_bpp {
+                    1 => {
+                        let shift = if x_dir == 1 {
+                            px_step * 8
+                        } else {
+                            (3 - px_step) * 8
+                        };
+                        (word >> shift) & 0xFF
+                    }
+                    2 => {
+                        let shift = if x_dir == 1 {
+                            px_step * 16
+                        } else {
+                            (1 - px_step) * 16
+                        };
+                        let half = ((word >> shift) & 0xFFFF) as u16;
+                        u32::from(if big_endian { half.swap_bytes() } else { half })
+                    }
+                    _ => {
+                        if big_endian {
+                            word.swap_bytes()
+                        } else {
+                            word
+                        }
+                    }
+                };
+                let dx = st.dst_x0 + st.col * x_dir;
+                let dy = st.dst_y0 + st.row * y_dir;
+                let mono_bit = match mono_src {
+                    0 => true,
+                    1 => self.sample_mono_pattern_bit(dx, dy),
+                    3 => self.sample_blit_mono_bit(st.col, st.row, st.width),
+                    _ => true,
+                };
+                self.write_2d_pixel(
+                    dx,
+                    dy,
+                    st.col,
+                    st.row,
+                    st.width,
+                    dst_bpp,
+                    dst_base,
+                    dst_pitch,
+                    mono_bit,
+                    Some(raw_px),
+                );
+                st.col += 1;
+                if st.col >= st.width {
+                    st.col = 0;
+                    st.row += 1;
+                    if st.row >= st.height {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.dirty = true;
+        if st.row >= st.height {
+            self.host_blit = None;
+            self.apply_tile_side_effects(st.dst_x0, st.dst_y0, st.width, st.height);
+        } else {
+            self.host_blit = Some(st);
         }
     }
 
@@ -1416,6 +2253,7 @@ impl Snapshotable for AtiRagePro {
         } else {
             None
         };
+        self.host_blit = None;
         self.irq_asserted = !irq_was;
         self.update_irq_line();
         self.dirty = true;
@@ -1501,24 +2339,35 @@ fn sign_extend_15(v: u32) -> i32 {
 }
 
 #[inline]
+fn sign_extend_18(v: u32) -> i32 {
+    let raw = (v & 0x0003_FFFF) as i32;
+    if (raw & 0x0002_0000) != 0 {
+        raw | !0x0003_FFFF
+    } else {
+        raw
+    }
+}
+
+#[inline]
 fn apply_mach64_rop(mix: u8, src: u32, dst: u32) -> u32 {
+    // `RRG-G03300 Table 5-10` (p.5-51)
     match mix {
         0x00 => !dst,
         0x01 => 0,
         0x02 => 0xFFFF_FFFF,
         0x03 => dst,
         0x04 => !src,
-        0x05 => src ^ dst,
-        0x06 => !(src ^ dst),
+        0x05 => dst ^ src,
+        0x06 => (!dst) ^ src,
         0x07 => src,
-        0x08 => !(src | dst),
-        0x09 => !dst | src,
-        0x0A => !src | dst,
-        0x0B => src | dst,
-        0x0C => src & dst,
-        0x0D => !src & dst,
-        0x0E => src & !dst,
-        0x0F => !(src & dst),
+        0x08 => (!dst) | (!src),
+        0x09 => dst | (!src),
+        0x0A => (!dst) | src,
+        0x0B => dst | src,
+        0x0C => dst & src,
+        0x0D => (!dst) & src,
+        0x0E => dst & (!src),
+        0x0F => (!dst) & (!src),
         _ => src,
     }
 }
@@ -1832,6 +2681,141 @@ mod tests {
         assert_eq!(
             (gpu.read_bar(0, gui_stat_off, AccessSize::U32).unwrap() >> 16) & 0xFF,
             64
+        );
+    }
+
+    #[test]
+    fn mach64_2d_host_data_patterns_span_bresenham_and_color_compare_work() {
+        let mut gpu = AtiRagePro::new(AtiRageProConfig::default());
+        let pitch: usize = 64; // 8 * 8 pixels
+
+        // Base 8bpp 64-pixel stride destination, full scissor, solid foreground copy.
+        gpu.write_bar(0, mmio0(reg0::DST_OFF_PITCH), AccessSize::U32, 8 << 22)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_PIX_WIDTH), AccessSize::U32, 2)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_SRC), AccessSize::U32, 1 << 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_MIX), AccessSize::U32, 0x07 << 16)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_FRGD_CLR), AccessSize::U32, 0x33)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_CNTL), AccessSize::U32, 0x03)
+            .unwrap();
+
+        // 1. DST_HEIGHT is setup-only (does not draw); DST_X_WIDTH initiates the horizontal span.
+        gpu.write_bar(0, mmio0(reg0::DST_Y), AccessSize::U32, 1)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_HEIGHT), AccessSize::U32, 1)
+            .unwrap();
+        assert_eq!(gpu.vram()[pitch + 4], 0x00);
+        gpu.write_bar(0, mmio0(reg0::DST_X_WIDTH), AccessSize::U32, (6 << 16) | 4)
+            .unwrap();
+        assert_eq!(&gpu.vram()[pitch + 4..pitch + 10], &[0x33; 6]);
+        assert_eq!(gpu.vram()[pitch + 10], 0x00);
+
+        // 2. Color HOST_DATA blit (8x1 at (0, 2)) streamed via mirrored BAR2 + 0xE00..0xE04.
+        gpu.write_bar(0, mmio0(reg0::DP_PIX_WIDTH), AccessSize::U32, (2 << 16) | 2)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_SRC), AccessSize::U32, 2 << 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_Y_X), AccessSize::U32, 2)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DST_HEIGHT_WIDTH),
+            AccessSize::U32,
+            (8 << 16) | 1,
+        )
+        .unwrap();
+        let host0_mirror = 0x800 + BLOCK1_SIZE + (reg0::HOST_DATA0 as u64) * 4;
+        gpu.write_bar(2, host0_mirror, AccessSize::U32, 0x1413_1211)
+            .unwrap();
+        gpu.write_bar(2, host0_mirror + 4, AccessSize::U32, 0x1817_1615)
+            .unwrap();
+        assert_eq!(
+            &gpu.vram()[2 * pitch..2 * pitch + 8],
+            &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+        );
+
+        // 3. Monochrome 1bpp HOST_DATA expansion (8x1 at (0, 3), bit pattern 0b1010_0101).
+        gpu.write_bar(0, mmio0(reg0::DP_FRGD_CLR), AccessSize::U32, 0xF1)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_BKGD_CLR), AccessSize::U32, 0xB0)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DP_SRC),
+            AccessSize::U32,
+            (2 << 16) | (1 << 8),
+        )
+        .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_MIX), AccessSize::U32, (0x07 << 16) | 0x07)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_Y_X), AccessSize::U32, 3)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DST_HEIGHT_WIDTH),
+            AccessSize::U32,
+            (8 << 16) | 1,
+        )
+        .unwrap();
+        gpu.write_bar(2, host0_mirror, AccessSize::U32, 0x0000_00A5)
+            .unwrap();
+        assert_eq!(
+            &gpu.vram()[3 * pitch..3 * pitch + 8],
+            &[0xF1, 0xB0, 0xF1, 0xB0, 0xB0, 0xF1, 0xB0, 0xF1]
+        );
+
+        // 4. Bresenham 45-degree diagonal line from (0, 4) of length 5 pixels.
+        gpu.write_bar(0, mmio0(reg0::DP_SRC), AccessSize::U32, 1 << 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_FRGD_CLR), AccessSize::U32, 0x77)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_CNTL), AccessSize::U32, 0x23) // X+, Y+, X major, DST_LAST_PEL
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_Y_X), AccessSize::U32, 4)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_BRES_INC), AccessSize::U32, 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_BRES_DEC), AccessSize::U32, 0)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_BRES_ERR), AccessSize::U32, 4)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_BRES_LNTH), AccessSize::U32, 5)
+            .unwrap();
+        for i in 0..5 {
+            assert_eq!(gpu.vram()[(4 + i) * pitch + i], 0x77);
+        }
+
+        // 5. Color-compare source keying skips pixels matching CLR_CMP_CLR (0x12).
+        gpu.write_bar(0, mmio0(reg0::SRC_OFF_PITCH), AccessSize::U32, 8 << 22)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DP_SRC), AccessSize::U32, 3 << 8)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CLR_CMP_CLR), AccessSize::U32, 0x12)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CLR_CMP_MSK), AccessSize::U32, 0xFF)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::CLR_CMP_CNTL), AccessSize::U32, (1 << 24) | 5) // src == clr -> skip
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::SRC_Y_X), AccessSize::U32, 2)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::SRC_WIDTH1), AccessSize::U32, 4)
+            .unwrap();
+        gpu.write_bar(0, mmio0(reg0::DST_Y_X), AccessSize::U32, 10)
+            .unwrap();
+        gpu.write_bar(
+            0,
+            mmio0(reg0::DST_HEIGHT_WIDTH),
+            AccessSize::U32,
+            (4 << 16) | 1,
+        )
+        .unwrap();
+        assert_eq!(
+            &gpu.vram()[10 * pitch..10 * pitch + 4],
+            &[0x11, 0x00, 0x13, 0x14]
         );
     }
 }
