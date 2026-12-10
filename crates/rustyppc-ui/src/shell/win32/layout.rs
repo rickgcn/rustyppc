@@ -731,7 +731,7 @@ fn render_summary_pane(
     let mut y = rect.y + 20.0;
 
     // ── Header: VM Title, Board Family, Status Pill & Settings Action ──
-    let settings_w = 104.0;
+    let settings_w = 118.0;
     let pill_w = 98.0;
     let right_controls_w = settings_w + 10.0 + pill_w;
     let title_w = (content_w - right_controls_w - 16.0).max(160.0);
@@ -765,8 +765,8 @@ fn render_summary_pane(
         pointer,
         settings_rect,
         "\u{E713}",
-        "Settings",
-        CommandId::OpenSettings,
+        "VM Settings",
+        CommandId::OpenVmSettings,
         false,
         true,
         layout,
@@ -1003,7 +1003,7 @@ fn render_storage_card(
         pointer,
         RectF::new(card.right() - 92.0, card.y + 11.0, 76.0, 20.0),
         "Configure...",
-        CommandId::OpenSettings,
+        CommandId::OpenVmSettings,
         true,
         "Configure IDE drives and disk images",
         layout,
@@ -2562,7 +2562,7 @@ fn command_icon(cmd: CommandId) -> &'static str {
         CommandId::Pause => "\u{E769}",                       // Pause
         CommandId::SoftReset | CommandId::HardReset | CommandId::ResetToOpenFirmware => "\u{E72C}", // Refresh
         CommandId::PowerOff | CommandId::TapPowerKey => "\u{E7E8}", // PowerButton
-        CommandId::OpenSettings => "\u{E713}",                      // Settings gear
+        CommandId::OpenAppSettings | CommandId::OpenVmSettings => "\u{E713}", // Settings gear
         CommandId::OpenSnapshots => "\u{E81C}",                     // History / Snapshots
         CommandId::SaveSnapshot => "\u{E74E}",                      // Save
         CommandId::Screenshot => "\u{E722}",                        // Camera
@@ -2577,7 +2577,8 @@ fn command_icon(cmd: CommandId) -> &'static str {
 fn command_tooltip(cmd: CommandId, fallback: &'static str) -> String {
     match cmd {
         CommandId::NewMachine => "New Virtual Machine (Ctrl+N)".to_owned(),
-        CommandId::OpenSettings => "Settings (Ctrl+,)".to_owned(),
+        CommandId::OpenAppSettings => "Settings (Ctrl+,)".to_owned(),
+        CommandId::OpenVmSettings => "VM Settings (Ctrl+D)".to_owned(),
         CommandId::OpenSnapshots => "Snapshot Manager".to_owned(),
         CommandId::DuplicateMachine => "Clone Virtual Machine".to_owned(),
         CommandId::DeleteMachine => "Delete Virtual Machine".to_owned(),

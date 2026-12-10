@@ -6,7 +6,9 @@ use std::sync::Once;
 use rustyppc_ui::core::controller::{
     AppAction, AppController, DialogAnswer, Effect, FieldValue, SubWindow,
 };
-use rustyppc_ui::core::forms::{FieldId, SettingsCategory, StatusTone, WizardStep};
+use rustyppc_ui::core::forms::{
+    AppSettingsCategory, FieldId, SettingsCategory, StatusTone, WizardStep,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FONT_CHARSET,
@@ -33,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::shell::win32::effects::show_alert;
+use crate::shell::win32::effects::{reveal_path, show_alert};
 use crate::shell::win32::file_dialog::{pick_open_file, pick_save_file};
 use crate::shell::win32::form_view::{
     EditPool, FormFrame, FormHitTarget, ctrl_id_to_field, render_form_sections, show_popup_choices,
@@ -52,6 +54,7 @@ const SETTINGS_RAIL_W: f32 = 196.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogMode {
     Wizard,
+    AppSettings,
     Settings,
 }
 
@@ -61,6 +64,9 @@ enum ChromeTarget {
     WizardNext,
     WizardFinish,
     WizardCancel,
+    AppSettingsCategory(AppSettingsCategory),
+    AppSettingsSave,
+    AppSettingsCancel,
     SettingsCategory(SettingsCategory),
     SettingsSave,
     SettingsCancel,
@@ -213,6 +219,7 @@ impl ModalState {
                         .apply(AppAction::DialogResult(id, DialogAnswer::Path(picked)));
                     queue.extend(next);
                 }
+                Effect::RevealPath(path) => reveal_path(self.hwnd, &path),
                 Effect::Alert {
                     title,
                     body,
@@ -220,6 +227,11 @@ impl ModalState {
                 } => show_alert(self.hwnd, &title, &body, is_error),
                 Effect::CloseSubWindow(SubWindow::NewMachineWizard)
                     if self.mode == DialogMode::Wizard =>
+                {
+                    self.closed = true;
+                }
+                Effect::CloseSubWindow(SubWindow::AppSettings)
+                    if self.mode == DialogMode::AppSettings =>
                 {
                     self.closed = true;
                 }
@@ -262,6 +274,9 @@ impl ModalState {
         match self.mode {
             DialogMode::Wizard => {
                 self.render_wizard(w, h, hovered_form.as_ref(), pressed_form.as_ref());
+            }
+            DialogMode::AppSettings => {
+                self.render_app_settings(w, h, hovered_form.as_ref(), pressed_form.as_ref());
             }
             DialogMode::Settings => {
                 self.render_settings(w, h, hovered_form.as_ref(), pressed_form.as_ref());
@@ -437,6 +452,130 @@ impl ModalState {
         if let Some(val) = validation {
             self.draw_validation_status(footer, right, val.tone, &val.message);
         }
+    }
+
+    fn render_app_settings(
+        &mut self,
+        w: f32,
+        h: f32,
+        hovered_form: Option<&FormHitTarget>,
+        pressed_form: Option<&FormHitTarget>,
+    ) {
+        let active_cat = self
+            .ctrl()
+            .app_settings_category()
+            .unwrap_or(AppSettingsCategory::General);
+        let sections = self.ctrl().app_settings_sections();
+        let body_h = (h - FOOTER_H).max(0.0);
+
+        // 1. Left category navigation rail.
+        let rail = RectF::new(0.0, 0.0, SETTINGS_RAIL_W, body_h);
+        self.canvas.fill_rect(rail, self.palette.bg_sidebar.d2d());
+        self.canvas.draw_line(
+            rail.right() - 0.5,
+            0.0,
+            rail.right() - 0.5,
+            body_h,
+            1.0,
+            self.palette.border.d2d(),
+        );
+
+        let mut ry = 12.0;
+        for &cat in &AppSettingsCategory::ALL {
+            let row = RectF::new(8.0, ry, SETTINGS_RAIL_W - 17.0, 34.0);
+            let target = ChromeTarget::AppSettingsCategory(cat);
+            let selected = cat == active_cat;
+            let hot = self.hovered.as_ref() == Some(&target);
+
+            if selected {
+                self.canvas
+                    .fill_rounded_rect(row, 5.0, self.palette.bg_selected.d2d());
+                self.canvas.fill_rounded_rect(
+                    RectF::new(row.x + 1.0, row.y + 8.0, 3.0, 18.0),
+                    1.5,
+                    self.palette.accent.d2d(),
+                );
+            } else if hot {
+                self.canvas
+                    .fill_rounded_rect(row, 5.0, self.palette.bg_hover.d2d());
+            }
+
+            self.canvas.draw_text(
+                app_category_icon(cat),
+                RectF::new(row.x + 10.0, row.y, 20.0, row.h),
+                TextStyle::Icon,
+                TextAlign::Center,
+                true,
+                if selected {
+                    self.palette.accent.d2d()
+                } else {
+                    self.palette.text_secondary.d2d()
+                },
+            );
+            self.canvas.draw_text(
+                cat.label(),
+                RectF::new(row.x + 36.0, row.y, (row.w - 42.0).max(20.0), row.h),
+                if selected {
+                    TextStyle::BodyMedium
+                } else {
+                    TextStyle::Body
+                },
+                TextAlign::Left,
+                true,
+                if selected {
+                    self.palette.text_primary.d2d()
+                } else {
+                    self.palette.text_secondary.d2d()
+                },
+            );
+
+            self.chrome_hits.push(ChromeHit {
+                rect: row,
+                target,
+                enabled: true,
+            });
+            ry += 38.0;
+        }
+
+        // 2. Right scrollable form pane.
+        let right_x = SETTINGS_RAIL_W;
+        let right_w = (w - SETTINGS_RAIL_W).max(0.0);
+        let viewport = RectF::new(right_x, 0.0, right_w, body_h);
+        self.form_frame = render_form_sections(
+            &self.canvas,
+            &self.palette,
+            &sections,
+            viewport,
+            self.scroll_y,
+            hovered_form,
+            pressed_form,
+            &self.edits,
+        );
+
+        // 3. Footer bar with Cancel / Save.
+        let footer = RectF::new(0.0, body_h, w, FOOTER_H);
+        self.canvas.fill_rect(footer, self.palette.bg_sidebar.d2d());
+        self.canvas.draw_line(
+            0.0,
+            footer.y + 0.5,
+            w,
+            footer.y + 0.5,
+            1.0,
+            self.palette.border.d2d(),
+        );
+
+        let btn_h = 30.0;
+        let btn_y = footer.y + (footer.h - btn_h) * 0.5;
+        let save_rect = RectF::new(w - 104.0, btn_y, 88.0, btn_h);
+        self.draw_footer_button(save_rect, "Save", ChromeTarget::AppSettingsSave, true, true);
+        let cancel_rect = RectF::new(w - 196.0, btn_y, 84.0, btn_h);
+        self.draw_footer_button(
+            cancel_rect,
+            "Cancel",
+            ChromeTarget::AppSettingsCancel,
+            false,
+            true,
+        );
     }
 
     fn render_settings(
@@ -704,6 +843,12 @@ impl ModalState {
             }
             ChromeTarget::WizardFinish => self.dispatch(AppAction::WizardFinish),
             ChromeTarget::WizardCancel => self.dispatch(AppAction::WizardCancel),
+            ChromeTarget::AppSettingsCategory(cat) => {
+                self.scroll_y = 0.0;
+                self.dispatch(AppAction::AppSettingsSelectCategory(cat));
+            }
+            ChromeTarget::AppSettingsSave => self.dispatch(AppAction::AppSettingsSave),
+            ChromeTarget::AppSettingsCancel => self.dispatch(AppAction::AppSettingsCancel),
             ChromeTarget::SettingsCategory(cat) => {
                 self.scroll_y = 0.0;
                 self.dispatch(AppAction::SettingsSelectCategory(cat));
@@ -718,12 +863,17 @@ impl ModalState {
                 FormHitTarget::Browse(id) => {
                     let act = match self.mode {
                         DialogMode::Wizard => AppAction::WizardBrowseRom,
+                        DialogMode::AppSettings => return,
                         DialogMode::Settings => AppAction::SettingsBrowseField(id),
                     };
                     self.dispatch(act);
                 }
                 FormHitTarget::FieldAction(act_id) => {
-                    self.dispatch(AppAction::SettingsFieldAction(act_id));
+                    let act = match self.mode {
+                        DialogMode::AppSettings => AppAction::AppSettingsFieldAction(act_id),
+                        _ => AppAction::SettingsFieldAction(act_id),
+                    };
+                    self.dispatch(act);
                 }
                 FormHitTarget::Select {
                     id,
@@ -780,6 +930,7 @@ impl ModalState {
     fn field_changed_action(&self, id: FieldId, val: FieldValue) -> AppAction {
         match self.mode {
             DialogMode::Wizard => AppAction::WizardFieldChanged(id, val),
+            DialogMode::AppSettings => AppAction::AppSettingsFieldChanged(id, val),
             DialogMode::Settings => AppAction::SettingsFieldChanged(id, val),
         }
     }
@@ -821,11 +972,24 @@ pub fn run_wizard_modal(owner: HWND, ctrl: &mut AppController, palette: WinPalet
     );
 }
 
-/// Runs the owned modal `Machine Settings` window until saved or canceled.
+/// Runs the owned modal global `Settings` window until saved or canceled.
+pub fn run_app_settings_modal(owner: HWND, ctrl: &mut AppController, palette: WinPalette) {
+    run_modal(
+        owner,
+        DialogMode::AppSettings,
+        "Settings",
+        680.0,
+        440.0,
+        ctrl,
+        palette,
+    );
+}
+
+/// Runs the owned modal `VM Settings` window until saved or canceled.
 pub fn run_settings_modal(owner: HWND, ctrl: &mut AppController, palette: WinPalette) {
     let title = ctrl.settings_vm_name().map_or_else(
-        || "Machine Settings".to_owned(),
-        |n| format!("Settings — {n}"),
+        || "VM Settings".to_owned(),
+        |n| format!("VM Settings — {n}"),
     );
     run_modal(
         owner,
@@ -1175,6 +1339,7 @@ unsafe extern "system" fn dialog_wnd_proc(
             if (wparam.0 & 0xFFFF) as u16 == VK_ESCAPE.0 {
                 let cancel = match st.mode {
                     DialogMode::Wizard => AppAction::WizardCancel,
+                    DialogMode::AppSettings => AppAction::AppSettingsCancel,
                     DialogMode::Settings => AppAction::SettingsCancel,
                 };
                 st.dispatch(cancel);
@@ -1186,6 +1351,7 @@ unsafe extern "system" fn dialog_wnd_proc(
         WM_CLOSE => {
             let cancel = match st.mode {
                 DialogMode::Wizard => AppAction::WizardCancel,
+                DialogMode::AppSettings => AppAction::AppSettingsCancel,
                 DialogMode::Settings => AppAction::SettingsCancel,
             };
             st.dispatch(cancel);
@@ -1204,6 +1370,13 @@ unsafe extern "system" fn dialog_wnd_proc(
             // SAFETY: Default Win32 message handling.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+    }
+}
+
+fn app_category_icon(cat: AppSettingsCategory) -> &'static str {
+    match cat {
+        AppSettingsCategory::General => "\u{E713}", // Settings
+        AppSettingsCategory::Display => "\u{E7F4}", // Monitor
     }
 }
 

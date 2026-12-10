@@ -13,8 +13,9 @@ use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::validate::validate_spec;
 
 use crate::core::store::{
-    RomCheck, SerialBackendKind, VmLibrary, VmProfile, default_storage_slots, format_bytes,
-    resolve_profile_path, split_dimms_for_ram, validate_rom_path,
+    FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, ThemeMode, VmLibrary,
+    VmProfile, default_storage_slots, format_bytes, resolve_profile_path, split_dimms_for_ram,
+    validate_rom_path,
 };
 
 /// Availability state of a command, menu item, toolbar button, or form field.
@@ -55,6 +56,8 @@ pub enum FieldId {
     GdbPort,
     NvramState,
     PramState,
+    AppTheme,
+    LibraryLocation,
     StorageDevice(u8),
     StorageImage(u8),
     StorageReadOnly(u8),
@@ -70,6 +73,7 @@ pub enum FieldActionId {
     ResetPram,
     ImportPram,
     ExportPram,
+    OpenLibraryFolder,
     CreateDiskImage { slot: u8, size_mib: u32 },
     ClearStorageImage(u8),
     InsertDiscImage(u8),
@@ -167,7 +171,25 @@ pub struct FormSection {
     pub fields: Vec<FormField>,
 }
 
-/// Settings sidebar categories for the Machine Settings window.
+/// Sidebar categories for the global Application Settings window (`File -> Settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppSettingsCategory {
+    General,
+    Display,
+}
+
+impl AppSettingsCategory {
+    pub const ALL: [Self; 2] = [Self::General, Self::Display];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Display => "Display",
+        }
+    }
+}
+
+/// Settings sidebar categories for the per-VM Settings window (`Machine -> VM Settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
     General,
@@ -351,6 +373,103 @@ pub fn validate_profile_draft(
                 message: msg,
             }
         }
+    }
+}
+
+/// Builds declarative form sections for the active global [`AppSettingsCategory`].
+pub fn build_app_settings_sections(
+    draft: &LibraryPrefs,
+    category: AppSettingsCategory,
+    library_root: &Path,
+) -> Vec<FormSection> {
+    match category {
+        AppSettingsCategory::General => vec![
+            FormSection {
+                title: "Appearance",
+                fields: vec![FormField {
+                    id: FieldId::AppTheme,
+                    label: "Theme",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Select {
+                        options: ThemeMode::ALL
+                            .iter()
+                            .map(|m| SelectOption {
+                                value: format!("{m:?}"),
+                                label: m.label().to_owned(),
+                                subtitle: None,
+                            })
+                            .collect(),
+                        selected: ThemeMode::ALL
+                            .iter()
+                            .position(|&m| m == draft.theme)
+                            .unwrap_or(0),
+                    },
+                }],
+            },
+            FormSection {
+                title: "Library",
+                fields: vec![FormField {
+                    id: FieldId::LibraryLocation,
+                    label: "VM Library Location",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::ActionRow {
+                        status: library_root.display().to_string(),
+                        actions: vec![FieldAction {
+                            id: FieldActionId::OpenLibraryFolder,
+                            label: "Open Folder",
+                            enabled: Enabled::Yes,
+                        }],
+                    },
+                }],
+            },
+        ],
+        AppSettingsCategory::Display => vec![FormSection {
+            title: "Viewport & Scaling",
+            fields: vec![
+                FormField {
+                    id: FieldId::ScaleMode,
+                    label: "Scaling Mode",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Select {
+                        options: ScaleMode::ALL
+                            .iter()
+                            .map(|m| SelectOption {
+                                value: format!("{m:?}"),
+                                label: m.label().to_owned(),
+                                subtitle: None,
+                            })
+                            .collect(),
+                        selected: ScaleMode::ALL
+                            .iter()
+                            .position(|&m| m == draft.scale_mode)
+                            .unwrap_or(0),
+                    },
+                },
+                FormField {
+                    id: FieldId::FilterMode,
+                    label: "Sampling Filter",
+                    help: "",
+                    enabled: Enabled::Yes,
+                    kind: FieldKind::Select {
+                        options: FilterMode::ALL
+                            .iter()
+                            .map(|m| SelectOption {
+                                value: format!("{m:?}"),
+                                label: m.label().to_owned(),
+                                subtitle: None,
+                            })
+                            .collect(),
+                        selected: FilterMode::ALL
+                            .iter()
+                            .position(|&m| m == draft.filter_mode)
+                            .unwrap_or(0),
+                    },
+                },
+            ],
+        }],
     }
 }
 

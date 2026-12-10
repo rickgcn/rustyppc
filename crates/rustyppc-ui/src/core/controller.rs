@@ -19,8 +19,8 @@ use rustyppc_vmm::storage::create_raw_disk_image;
 
 use crate::core::dock::{DockDropTarget, DockLayoutState, DockPanelId, DockSide};
 use crate::core::forms::{
-    self, Enabled, FieldActionId, FieldId, FormSection, FormValidation, SettingsCategory,
-    StatusTone, WizardDraft, WizardStep,
+    self, AppSettingsCategory, Enabled, FieldActionId, FieldId, FormSection, FormValidation,
+    SettingsCategory, StatusTone, WizardDraft, WizardStep,
 };
 use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
 use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
@@ -33,14 +33,12 @@ use crate::core::store::{
 /// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
-    // File
+    // File (global / library)
     NewMachine,
-    DuplicateMachine,
-    DeleteMachine,
-    OpenSettings,
-    RevealMachineFolder,
+    OpenLibraryFolder,
+    OpenAppSettings,
     Quit,
-    // Machine
+    // Machine (selected VM)
     PowerOn,
     BootToOpenFirmware,
     Pause,
@@ -57,6 +55,10 @@ pub enum CommandId {
     Screenshot,
     InsertCdImage,
     EjectCd,
+    OpenVmSettings,
+    DuplicateMachine,
+    RevealMachineFolder,
+    DeleteMachine,
     // View
     ScaleFit,
     ScaleActual,
@@ -88,6 +90,7 @@ pub struct CommandState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubWindow {
     NewMachineWizard,
+    AppSettings,
     MachineSettings,
     Snapshots,
     SerialConsole,
@@ -201,7 +204,13 @@ pub enum AppAction {
     WizardNext,
     WizardFinish,
     WizardCancel,
-    // Settings sub-window
+    // Global Application Settings sub-window
+    AppSettingsSelectCategory(AppSettingsCategory),
+    AppSettingsFieldChanged(FieldId, FieldValue),
+    AppSettingsFieldAction(FieldActionId),
+    AppSettingsSave,
+    AppSettingsCancel,
+    // Per-VM Settings sub-window
     SettingsSelectCategory(SettingsCategory),
     SettingsFieldChanged(FieldId, FieldValue),
     SettingsBrowseField(FieldId),
@@ -357,6 +366,11 @@ struct SettingsDraftState {
     category: SettingsCategory,
 }
 
+struct AppSettingsDraftState {
+    prefs: LibraryPrefs,
+    category: AppSettingsCategory,
+}
+
 /// Root toolkit-agnostic VM Manager controller.
 pub struct AppController {
     library: VmLibrary,
@@ -367,6 +381,7 @@ pub struct AppController {
     fullscreen: bool,
     status_message: String,
     wizard: Option<WizardDraft>,
+    app_settings: Option<AppSettingsDraftState>,
     settings: Option<SettingsDraftState>,
 }
 
@@ -391,6 +406,7 @@ impl AppController {
             fullscreen: false,
             status_message: "Ready.".to_owned(),
             wizard: None,
+            app_settings: None,
             settings: None,
         })
     }
@@ -489,6 +505,17 @@ impl AppController {
             self.runtime.vmm().machine_catalog(),
             self.runtime.vmm().device_catalog(),
         ))
+    }
+
+    pub fn app_settings_category(&self) -> Option<AppSettingsCategory> {
+        self.app_settings.as_ref().map(|s| s.category)
+    }
+
+    pub fn app_settings_sections(&self) -> Vec<FormSection> {
+        let Some(ref st) = self.app_settings else {
+            return Vec::new();
+        };
+        forms::build_app_settings_sections(&st.prefs, st.category, self.library.root())
     }
 
     pub fn settings_category(&self) -> Option<SettingsCategory> {
@@ -597,6 +624,8 @@ impl AppController {
 
         let enabled = match cmd {
             CommandId::NewMachine
+            | CommandId::OpenLibraryFolder
+            | CommandId::OpenAppSettings
             | CommandId::Quit
             | CommandId::ScaleFit
             | CommandId::ScaleActual
@@ -612,7 +641,7 @@ impl AppController {
 
             CommandId::DuplicateMachine
             | CommandId::DeleteMachine
-            | CommandId::OpenSettings
+            | CommandId::OpenVmSettings
             | CommandId::RevealMachineFolder
             | CommandId::OpenSnapshots => need_sel,
 
@@ -792,12 +821,12 @@ impl AppController {
                     state: self.command_state(CommandId::PowerOn),
                 },
                 ToolbarItem {
-                    command: CommandId::OpenSettings,
-                    label: "Settings",
+                    command: CommandId::OpenVmSettings,
+                    label: "VM Settings",
                     primary: false,
                     destructive: false,
                     dropdown: Vec::new(),
-                    state: self.command_state(CommandId::OpenSettings),
+                    state: self.command_state(CommandId::OpenVmSettings),
                 },
                 ToolbarItem {
                     command: CommandId::OpenSnapshots,
@@ -1099,7 +1128,7 @@ impl AppController {
                 on_click: if has_cdrom {
                     Some(CommandId::InsertCdImage)
                 } else {
-                    Some(CommandId::OpenSettings)
+                    Some(CommandId::OpenVmSettings)
                 },
             },
             StatusLed {
@@ -1212,6 +1241,23 @@ impl AppController {
             AppAction::WizardCancel => {
                 self.wizard = None;
                 effects.push(Effect::CloseSubWindow(SubWindow::NewMachineWizard));
+            }
+            AppAction::AppSettingsSelectCategory(cat) => {
+                if let Some(ref mut st) = self.app_settings {
+                    st.category = cat;
+                }
+            }
+            AppAction::AppSettingsFieldChanged(id, val) => {
+                self.apply_app_settings_field(id, val);
+            }
+            AppAction::AppSettingsFieldAction(FieldActionId::OpenLibraryFolder) => {
+                effects.push(Effect::RevealPath(self.library.root().to_path_buf()));
+            }
+            AppAction::AppSettingsFieldAction(_) => {}
+            AppAction::AppSettingsSave => self.save_app_settings(&mut effects),
+            AppAction::AppSettingsCancel => {
+                self.app_settings = None;
+                effects.push(Effect::CloseSubWindow(SubWindow::AppSettings));
             }
             AppAction::SettingsSelectCategory(cat) => {
                 if let Some(ref mut st) = self.settings {
@@ -1469,7 +1515,17 @@ impl AppController {
                     });
                 }
             }
-            CommandId::OpenSettings => {
+            CommandId::OpenLibraryFolder => {
+                effects.push(Effect::RevealPath(self.library.root().to_path_buf()));
+            }
+            CommandId::OpenAppSettings => {
+                self.app_settings = Some(AppSettingsDraftState {
+                    prefs: self.library.prefs().clone(),
+                    category: AppSettingsCategory::General,
+                });
+                effects.push(Effect::OpenSubWindow(SubWindow::AppSettings));
+            }
+            CommandId::OpenVmSettings => {
                 if let Some(slug) = self.selected_slug.as_deref()
                     && let Some(profile) = self.library.get(slug).cloned()
                 {
@@ -1729,6 +1785,56 @@ impl AppController {
     fn update_display_prefs(&mut self, mutate: impl FnOnce(&mut LibraryPrefs)) {
         mutate(self.library.prefs_mut());
         let _ = self.library.save_prefs();
+    }
+
+    fn apply_app_settings_field(&mut self, id: FieldId, val: FieldValue) {
+        let Some(ref mut st) = self.app_settings else {
+            return;
+        };
+        match (id, val) {
+            (FieldId::AppTheme, FieldValue::Index(idx)) => {
+                if let Some(&mode) = ThemeMode::ALL.get(idx) {
+                    st.prefs.theme = mode;
+                }
+            }
+            (FieldId::ScaleMode, FieldValue::Index(idx)) => {
+                if let Some(&mode) = ScaleMode::ALL.get(idx) {
+                    st.prefs.scale_mode = mode;
+                }
+            }
+            (FieldId::FilterMode, FieldValue::Index(idx)) => {
+                if let Some(&mode) = FilterMode::ALL.get(idx) {
+                    st.prefs.filter_mode = mode;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn save_app_settings(&mut self, effects: &mut Vec<Effect>) {
+        let Some(st) = self.app_settings.take() else {
+            return;
+        };
+        let prev_theme = self.library.prefs().theme;
+        {
+            let prefs = self.library.prefs_mut();
+            prefs.theme = st.prefs.theme;
+            prefs.scale_mode = st.prefs.scale_mode;
+            prefs.filter_mode = st.prefs.filter_mode;
+        }
+        match self.library.save_prefs() {
+            Ok(()) => {
+                if st.prefs.theme != prev_theme {
+                    effects.push(Effect::ThemeChanged(st.prefs.theme));
+                }
+                self.status_message = "Saved application settings.".to_owned();
+                effects.push(Effect::CloseSubWindow(SubWindow::AppSettings));
+            }
+            Err(err) => {
+                self.app_settings = Some(st);
+                self.emit_error("Save Settings Failed", err, effects);
+            }
+        }
     }
 
     fn apply_wizard_field(&mut self, id: FieldId, val: FieldValue) {
@@ -2005,6 +2111,9 @@ impl AppController {
                         self.eject_cd_slot(&slug, &slot_id, effects);
                     }
                 }
+            }
+            FieldActionId::OpenLibraryFolder => {
+                effects.push(Effect::RevealPath(self.library.root().to_path_buf()));
             }
         }
     }
@@ -2502,8 +2611,49 @@ mod tests {
         );
         assert!(!ctrl.command_state(CommandId::EjectCd).enabled.is_enabled());
 
+        // Global App Settings works with or without a selected VM and persists theme/display prefs.
+        assert!(
+            ctrl.command_state(CommandId::OpenAppSettings)
+                .enabled
+                .is_enabled()
+        );
+        assert!(
+            ctrl.command_state(CommandId::OpenLibraryFolder)
+                .enabled
+                .is_enabled()
+        );
+        assert!(
+            ctrl.command_state(CommandId::ScaleDouble)
+                .enabled
+                .is_enabled()
+        );
+        let eff = ctrl.apply(AppAction::Command(CommandId::OpenAppSettings));
+        assert!(eff.contains(&Effect::OpenSubWindow(SubWindow::AppSettings)));
+        assert_eq!(ctrl.app_settings_sections().len(), 2);
+        let _ = ctrl.apply(AppAction::AppSettingsFieldChanged(
+            FieldId::AppTheme,
+            FieldValue::Index(2), // Dark
+        ));
+        let _ = ctrl.apply(AppAction::AppSettingsSelectCategory(
+            AppSettingsCategory::Display,
+        ));
+        let _ = ctrl.apply(AppAction::AppSettingsFieldChanged(
+            FieldId::ScaleMode,
+            FieldValue::Index(2), // Double
+        ));
+        let _ = ctrl.apply(AppAction::AppSettingsFieldChanged(
+            FieldId::FilterMode,
+            FieldValue::Index(1), // Nearest
+        ));
+        let eff = ctrl.apply(AppAction::AppSettingsSave);
+        assert!(eff.contains(&Effect::ThemeChanged(ThemeMode::Dark)));
+        assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::AppSettings)));
+        assert_eq!(ctrl.theme_mode(), ThemeMode::Dark);
+        assert!(ctrl.command_state(CommandId::ScaleDouble).checked);
+        assert!(ctrl.command_state(CommandId::FilterNearest).checked);
+
         // Settings editor updates Storage (create sparse disk) and Debug.fast_idle and persists.
-        let _ = ctrl.apply(AppAction::Command(CommandId::OpenSettings));
+        let _ = ctrl.apply(AppAction::Command(CommandId::OpenVmSettings));
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Storage));
         assert_eq!(ctrl.settings_sections().len(), 4);
         let new_disk = root.join("test-hdd.img");
@@ -2541,7 +2691,7 @@ mod tests {
             ctrl.selected_profile().unwrap().debug.trace_filter(),
             custom_filter
         );
-        let _ = ctrl.apply(AppAction::Command(CommandId::OpenSettings));
+        let _ = ctrl.apply(AppAction::Command(CommandId::OpenVmSettings));
         let _ = ctrl.apply(AppAction::SettingsSave);
         assert_eq!(
             ctrl.selected_profile().unwrap().debug.trace_filter(),

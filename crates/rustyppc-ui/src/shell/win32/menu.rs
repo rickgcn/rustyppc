@@ -63,10 +63,8 @@ struct UahDrawMenuItem {
 pub const fn cmd_to_id(cmd: CommandId) -> usize {
     match cmd {
         CommandId::NewMachine => 1001,
-        CommandId::DuplicateMachine => 1002,
-        CommandId::DeleteMachine => 1003,
-        CommandId::OpenSettings => 1004,
-        CommandId::RevealMachineFolder => 1005,
+        CommandId::OpenLibraryFolder => 1002,
+        CommandId::OpenAppSettings => 1003,
         CommandId::Quit => 1006,
 
         CommandId::PowerOn => 2001,
@@ -85,6 +83,10 @@ pub const fn cmd_to_id(cmd: CommandId) -> usize {
         CommandId::Screenshot => 2014,
         CommandId::InsertCdImage => 2015,
         CommandId::EjectCd => 2016,
+        CommandId::OpenVmSettings => 2017,
+        CommandId::DuplicateMachine => 2018,
+        CommandId::RevealMachineFolder => 2019,
+        CommandId::DeleteMachine => 2020,
 
         CommandId::ScaleFit => 3001,
         CommandId::ScaleActual => 3002,
@@ -110,10 +112,8 @@ pub const fn cmd_to_id(cmd: CommandId) -> usize {
 pub const fn id_to_cmd(id: u32) -> Option<CommandId> {
     match id {
         1001 => Some(CommandId::NewMachine),
-        1002 => Some(CommandId::DuplicateMachine),
-        1003 => Some(CommandId::DeleteMachine),
-        1004 => Some(CommandId::OpenSettings),
-        1005 => Some(CommandId::RevealMachineFolder),
+        1002 => Some(CommandId::OpenLibraryFolder),
+        1003 => Some(CommandId::OpenAppSettings),
         1006 => Some(CommandId::Quit),
 
         2001 => Some(CommandId::PowerOn),
@@ -132,6 +132,10 @@ pub const fn id_to_cmd(id: u32) -> Option<CommandId> {
         2014 => Some(CommandId::Screenshot),
         2015 => Some(CommandId::InsertCdImage),
         2016 => Some(CommandId::EjectCd),
+        2017 => Some(CommandId::OpenVmSettings),
+        2018 => Some(CommandId::DuplicateMachine),
+        2019 => Some(CommandId::RevealMachineFolder),
+        2020 => Some(CommandId::DeleteMachine),
 
         3001 => Some(CommandId::ScaleFit),
         3002 => Some(CommandId::ScaleActual),
@@ -158,11 +162,13 @@ pub const fn id_to_cmd(id: u32) -> Option<CommandId> {
 pub const fn command_label(cmd: CommandId) -> &'static str {
     match cmd {
         CommandId::NewMachine => "New Virtual Machine...\tCtrl+N",
+        CommandId::OpenLibraryFolder => "Open Library Folder",
+        CommandId::OpenAppSettings => "Settings...\tCtrl+,",
+        CommandId::Quit => "Exit\tAlt+F4",
         CommandId::DuplicateMachine => "Clone Virtual Machine",
         CommandId::DeleteMachine => "Delete Virtual Machine...",
-        CommandId::OpenSettings => "Settings...\tCtrl+,",
+        CommandId::OpenVmSettings => "VM Settings...\tCtrl+D",
         CommandId::RevealMachineFolder => "Open VM Folder",
-        CommandId::Quit => "Exit\tAlt+F4",
         CommandId::PowerOn => "Power On",
         CommandId::BootToOpenFirmware => "Boot to Open Firmware (Cmd+Opt+O+F)",
         CommandId::Pause => "Pause",
@@ -209,11 +215,9 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
             CommandId::NewMachine,
             "&New Virtual Machine...\tCtrl+N",
         );
-        add_cmd(file, CommandId::DuplicateMachine, "&Clone Virtual Machine");
-        add_cmd(file, CommandId::OpenSettings, "&Settings...\tCtrl+,");
-        add_cmd(file, CommandId::RevealMachineFolder, "Open VM &Folder");
+        add_cmd(file, CommandId::OpenLibraryFolder, "Open &Library Folder");
         add_sep(file);
-        add_cmd(file, CommandId::DeleteMachine, "&Delete Virtual Machine...");
+        add_cmd(file, CommandId::OpenAppSettings, "&Settings...\tCtrl+,");
         add_sep(file);
         add_cmd(file, CommandId::Quit, "E&xit\tAlt+F4");
         add_submenu(bar, file, "&File");
@@ -255,6 +259,24 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
         add_cmd(machine, CommandId::SaveSnapshot, "Save &Snapshot");
         add_cmd(machine, CommandId::OpenSnapshots, "Snapshot &Manager...");
         add_cmd(machine, CommandId::Screenshot, "Save S&creenshot...");
+        add_sep(machine);
+        add_cmd(
+            machine,
+            CommandId::OpenVmSettings,
+            "&VM Settings...\tCtrl+D",
+        );
+        add_cmd(
+            machine,
+            CommandId::DuplicateMachine,
+            "&Clone Virtual Machine",
+        );
+        add_cmd(machine, CommandId::RevealMachineFolder, "Open VM &Folder");
+        add_sep(machine);
+        add_cmd(
+            machine,
+            CommandId::DeleteMachine,
+            "&Delete Virtual Machine...",
+        );
         add_submenu(bar, machine, "&Machine");
 
         let view = CreatePopupMenu()?;

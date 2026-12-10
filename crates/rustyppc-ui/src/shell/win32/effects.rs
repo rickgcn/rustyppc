@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::shell::win32::dialogs::{run_settings_modal, run_wizard_modal};
+use crate::shell::win32::dialogs::{run_app_settings_modal, run_settings_modal, run_wizard_modal};
 use crate::shell::win32::file_dialog::{pick_open_file, pick_save_file};
 use crate::shell::win32::menu::to_wide;
 use crate::shell::win32::snapshots::run_snapshots_modal;
@@ -103,6 +103,13 @@ pub fn execute_effects(
             Effect::SetFullscreen(on) => (hooks.on_fullscreen_changed)(on),
             Effect::OpenSubWindow(SubWindow::NewMachineWizard) => {
                 run_wizard_modal(hwnd, ctrl, hooks.palette);
+            }
+            Effect::OpenSubWindow(SubWindow::AppSettings) => {
+                let prev_theme = ctrl.theme_mode();
+                run_app_settings_modal(hwnd, ctrl, hooks.palette);
+                if ctrl.theme_mode() != prev_theme {
+                    (hooks.on_theme_changed)();
+                }
             }
             Effect::OpenSubWindow(SubWindow::MachineSettings) => {
                 run_settings_modal(hwnd, ctrl, hooks.palette);
@@ -214,7 +221,7 @@ pub fn show_confirm(
 }
 
 /// Opens a directory or file in Windows File Explorer.
-fn reveal_path(hwnd: HWND, path: &Path) {
+pub fn reveal_path(hwnd: HWND, path: &Path) {
     let path_w = to_wide(&path.display().to_string());
     // SAFETY: Standard `ShellExecuteW` call with NUL-terminated UTF-16 strings.
     unsafe {

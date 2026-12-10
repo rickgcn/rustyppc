@@ -1366,7 +1366,7 @@ unsafe extern "system" fn wnd_proc(
                             Some(CommandId::Resume),
                             Some(CommandId::PowerOff),
                             None,
-                            Some(CommandId::OpenSettings),
+                            Some(CommandId::OpenVmSettings),
                             Some(CommandId::OpenSnapshots),
                             Some(CommandId::DuplicateMachine),
                             Some(CommandId::RevealMachineFolder),
@@ -1460,7 +1460,11 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 if ctrl_down && vk == VK_OEM_COMMA.0 {
-                    st.dispatch(AppAction::Command(CommandId::OpenSettings));
+                    st.dispatch(AppAction::Command(CommandId::OpenAppSettings));
+                    return LRESULT(0);
+                }
+                if ctrl_down && vk == b'D' as u16 {
+                    st.dispatch(AppAction::Command(CommandId::OpenVmSettings));
                     return LRESULT(0);
                 }
             }
