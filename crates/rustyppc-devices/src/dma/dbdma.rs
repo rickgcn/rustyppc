@@ -798,6 +798,7 @@ impl DbdmaChannel {
                 if dma
                     .write_bytes(PhysAddr::from_u32(aligned_addr), &bytes[..size.byte_len()])
                     .is_err()
+                    && !target.reg_write(aligned_addr, size, desc.cmd_dep)
                 {
                     self.enter_dead(dma, 0, now, "STORE_QUAD system write fault");
                     return false;
@@ -834,12 +835,15 @@ impl DbdmaChannel {
                         PhysAddr::from_u32(aligned_addr),
                         &mut bytes[..size.byte_len()],
                     )
-                    .is_err()
+                    .is_ok()
                 {
+                    u32::from_le_bytes(bytes)
+                } else if let Some(val) = target.reg_read(aligned_addr, size) {
+                    val
+                } else {
                     self.enter_dead(dma, 0, now, "LOAD_QUAD system read fault");
                     return false;
                 }
-                u32::from_le_bytes(bytes)
             }
             key::REGS => {
                 let reg_off = u64::from(aligned_addr & 0xFF);
