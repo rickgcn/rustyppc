@@ -334,7 +334,7 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         ide1_drives: [None, None],
         scsi_targets: std::array::from_fn(|_| None),
         floppy_media: None,
-        audio_sink: None,
+        davbus_codec: None,
         net_backend: Box::new(rustyppc_devices::net::NullNet),
         mac_address: rustyppc_devices::net::bmac::DEFAULT_MAC_ADDRESS,
         trace: Arc::new(rustyppc_debug::trace::NullTrace),

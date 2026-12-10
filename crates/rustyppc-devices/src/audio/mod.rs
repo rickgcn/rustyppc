@@ -3,6 +3,7 @@
 //! Audio controllers decode guest PCM streams into interleaved stereo `i16` samples and submit
 //! them through [`AudioSink`] without depending on any host audio backend crate.
 
+pub mod davbus;
 pub mod screamer;
 
 /// Host-side consumer for interleaved stereo `i16` PCM audio emitted by a sound controller.

@@ -12,7 +12,7 @@
 //!   `+4` B data, `+6` A data)
 //! - `0x13000..=0x13FFF`: `Z85C30` ESCC `MacRISC` 16-byte stride (`+0x00` B ctrl, `+0x10` B data,
 //!   `+0x20` A ctrl, `+0x30` A data)
-//! - `0x14000..=0x14FFF`: `Screamer` / `AWACS` audio codec ([`ScreamerAudio`], `IRQ 17`, `DBDMA` Ch 8/9)
+//! - `0x14000..=0x14FFF`: `DAVBus` serial audio interface ([`DavBusController`], `IRQ 17`, `DBDMA` Ch 8/9)
 //! - `0x15000..=0x15FFF`: `SWIM3` 1.44 MB MFM floppy controller ([`Swim3`], `IRQ 19`, `DBDMA` Ch 1)
 //! - `0x16000..=0x17FFF`: `VIA1` + Apple `Cuda` ([`ViaCuda`]) with 512-byte register stride
 //! - `0x19000..=0x19FFF`: `ENET_ROM` 16-byte-strided bit-reversed station MAC address ROM
@@ -37,8 +37,7 @@ use rustyppc_core::time::VirtTime;
 use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::adb::AdbBus;
-use crate::audio::AudioSink;
-use crate::audio::screamer::{AUDIO_CHUNK_BYTES, ScreamerAudio};
+use crate::audio::davbus::{AUDIO_CHUNK_BYTES, DavBusCodec, DavBusController, DavBusMmioWindow};
 use crate::dma::dbdma::{DbdmaChannel, DbdmaController, NullDbdmaTarget, status as dma_status};
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
@@ -159,7 +158,7 @@ pub struct HeathrowConfig {
     pub ide1_drives: [Option<IdeDevice>; 2],
     pub scsi_targets: [Option<ScsiDevice>; SCSI_MAX_TARGETS],
     pub floppy_media: Option<Box<dyn BlockBackend>>,
-    pub audio_sink: Option<Arc<dyn AudioSink>>,
+    pub davbus_codec: Option<Box<dyn DavBusCodec>>,
     pub net_backend: Box<dyn NetBackend>,
     pub mac_address: [u8; 6],
     pub trace: Arc<dyn TraceSink>,
@@ -183,7 +182,7 @@ impl HeathrowConfig {
             ide1_drives: [None, None],
             scsi_targets: std::array::from_fn(|_| None),
             floppy_media: None,
-            audio_sink: None,
+            davbus_codec: None,
             net_backend: Box::new(NullNet),
             mac_address: DEFAULT_MAC_ADDRESS,
             trace: Arc::new(NullTrace),
@@ -206,7 +205,7 @@ pub struct Heathrow {
     bmac: Arc<Mutex<BMac>>,
     bmac_tx_dma_deadline: Option<VirtTime>,
     scc: Z8530,
-    audio: ScreamerAudio,
+    audio: DavBusController,
     audio_dma_deadline: [Option<VirtTime>; 2],
     swim3: Arc<Mutex<Swim3>>,
     swim3_dma_deadline: Option<VirtTime>,
@@ -283,7 +282,7 @@ impl Heathrow {
             trace: Arc::clone(&cfg.trace),
         })));
         let mut audio =
-            ScreamerAudio::new(Some(Arc::clone(&irq_sink)), line::AUDIO, cfg.audio_sink);
+            DavBusController::new(Some(Arc::clone(&irq_sink)), line::AUDIO, cfg.davbus_codec);
         audio.set_trace(Arc::clone(&cfg.trace));
         let swim3 = Arc::new(Mutex::new(Swim3::new(
             cfg.floppy_media,
@@ -417,12 +416,24 @@ impl Heathrow {
                 Vec::new()
             }
             dbdma_channel::AUDIO_OUT => {
-                let mut target = self.audio.playback_target(AUDIO_CHUNK_BYTES, bar0_base);
+                let window = DavBusMmioWindow {
+                    macio_base: bar0_base,
+                    macio_len: HEATHROW_BAR0_SIZE,
+                    davbus_offset: offset::AUDIO_START as u32,
+                    davbus_len: (offset::AUDIO_END - offset::AUDIO_START + 1) as u32,
+                };
+                let mut target = self.audio.playback_target(AUDIO_CHUNK_BYTES, window);
                 ch.step(dma.as_ref(), &mut target, self.now);
                 target.finish()
             }
             dbdma_channel::AUDIO_IN => {
-                let mut target = self.audio.capture_target(AUDIO_CHUNK_BYTES, bar0_base);
+                let window = DavBusMmioWindow {
+                    macio_base: bar0_base,
+                    macio_len: HEATHROW_BAR0_SIZE,
+                    davbus_offset: offset::AUDIO_START as u32,
+                    davbus_len: (offset::AUDIO_END - offset::AUDIO_START + 1) as u32,
+                };
+                let mut target = self.audio.capture_target(AUDIO_CHUNK_BYTES, window);
                 ch.step(dma.as_ref(), &mut target, self.now);
                 target.finish()
             }
@@ -1171,6 +1182,9 @@ mod tests {
 
     #[test]
     fn screamer_audio_out_dbdma_paces_and_streams_pcm_over_virtual_time() {
+        use crate::audio::AudioSink;
+        use crate::audio::screamer::ScreamerCodec;
+
         #[derive(Default)]
         struct CaptureAudio(Mutex<Vec<(u32, Vec<i16>)>>);
         impl AudioSink for CaptureAudio {
@@ -1187,7 +1201,7 @@ mod tests {
         let sink = Arc::new(CaptureAudio::default());
         let mut cfg = HeathrowConfig::minimal(irq.clone());
         cfg.dma = Some(ram.clone());
-        cfg.audio_sink = Some(sink.clone());
+        cfg.davbus_codec = Some(Box::new(ScreamerCodec::new(Some(sink.clone()))));
         let mut heathrow = Heathrow::new(cfg);
 
         // Write 512 stereo big-endian frames (2048 bytes = 2 paced chunks) at PA 0x1000.
@@ -1266,7 +1280,7 @@ mod tests {
         #[derive(Default)]
         struct CaptureFrames(Mutex<Vec<i16>>);
 
-        impl AudioSink for CaptureFrames {
+        impl crate::audio::AudioSink for CaptureFrames {
             fn push_samples(&self, _sample_rate_hz: u32, interleaved_stereo: &[i16]) {
                 self.0.lock().unwrap().extend_from_slice(interleaved_stereo);
             }
@@ -1277,7 +1291,9 @@ mod tests {
         let sink = Arc::new(CaptureFrames::default());
         let mut cfg = HeathrowConfig::minimal(irq.clone());
         cfg.dma = Some(ram.clone());
-        cfg.audio_sink = Some(sink.clone());
+        cfg.davbus_codec = Some(Box::new(crate::audio::screamer::ScreamerCodec::new(Some(
+            sink.clone(),
+        ))));
         let mut heathrow = Heathrow::new(cfg);
 
         // Program Heathrow BAR0 at 0xF300_0000 and seed Screamer FRAME_COUNT (+0x50).
@@ -1394,7 +1410,7 @@ mod tests {
         #[derive(Default)]
         struct CaptureFrames(Mutex<Vec<i16>>);
 
-        impl AudioSink for CaptureFrames {
+        impl crate::audio::AudioSink for CaptureFrames {
             fn push_samples(&self, _sample_rate_hz: u32, interleaved_stereo: &[i16]) {
                 self.0.lock().unwrap().extend_from_slice(interleaved_stereo);
             }
@@ -1405,7 +1421,9 @@ mod tests {
         let sink = Arc::new(CaptureFrames::default());
         let mut cfg = HeathrowConfig::minimal(irq.clone());
         cfg.dma = Some(ram.clone());
-        cfg.audio_sink = Some(sink.clone());
+        cfg.davbus_codec = Some(Box::new(crate::audio::screamer::ScreamerCodec::new(Some(
+            sink.clone(),
+        ))));
         let mut heathrow = Heathrow::new(cfg);
 
         heathrow
