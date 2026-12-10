@@ -548,6 +548,9 @@ impl AppController {
                 st.profile.set_storage_image(&slot_id, String::new());
             }
         }
+        if self.capture.is_captured() && !self.selected_is_active_display() {
+            self.release_capture_into(&mut effects);
+        }
         if let Some(faulted) = summary.faulted_slug
             && self.selected_slug.as_deref() == Some(faulted.as_str())
         {

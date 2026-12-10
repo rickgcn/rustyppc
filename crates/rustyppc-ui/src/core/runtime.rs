@@ -592,17 +592,22 @@ impl VmRuntime {
         boot_mode: BootMode,
     ) -> Result<(), String> {
         if let Some(vm) = self.live.get(&profile.slug) {
-            if let Some(handle) = self.vmm.vm(vm.vm_id) {
-                match vm.telemetry.state {
-                    VmState::Paused => handle.resume().map_err(|e| format!("{e}"))?,
-                    VmState::Stopped => handle.start().map_err(|e| format!("{e}"))?,
-                    VmState::Running => {}
-                    other => {
-                        return Err(format!("Cannot start VM while in state {other}"));
+            match vm.telemetry.state {
+                VmState::Paused => {
+                    if let Some(handle) = self.vmm.vm(vm.vm_id) {
+                        handle.resume().map_err(|e| format!("{e}"))?;
                     }
+                    return Ok(());
+                }
+                VmState::Running => return Ok(()),
+                VmState::Stopped => {
+                    // Tear down any stopped worker before cold-booting so SDRAM and devices start clean.
+                    let _ = self.power_off(&profile.slug, lib);
+                }
+                other => {
+                    return Err(format!("Cannot start VM while in state {other}"));
                 }
             }
-            return Ok(());
         }
 
         self.instantiate_vm(profile, lib, true, boot_mode)
@@ -984,6 +989,7 @@ impl VmRuntime {
         let now = Instant::now();
         let slugs: Vec<String> = self.live.keys().cloned().collect();
         let mut to_persist = Vec::new();
+        let mut to_power_off = Vec::new();
 
         for slug in slugs {
             let mut release_chord_vm_id = None;
@@ -1033,7 +1039,7 @@ impl VmRuntime {
                     VmmEvent::PowerOff { .. } => {
                         vm.telemetry.state = VmState::Stopped;
                         summary.status_message = Some(format!("'{slug}' powered off."));
-                        to_persist.push(slug.clone());
+                        to_power_off.push(slug.clone());
                     }
                     VmmEvent::BreakpointHit { cpu, pc, .. } => {
                         summary.status_message =
@@ -1079,6 +1085,9 @@ impl VmRuntime {
 
         for slug in to_persist {
             self.persist_vm_state(&slug, lib);
+        }
+        for slug in to_power_off {
+            let _ = self.power_off(&slug, lib);
         }
 
         summary

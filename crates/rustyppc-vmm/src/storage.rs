@@ -150,6 +150,14 @@ impl BlockBackend for RawFileBackend {
     }
 }
 
+impl Drop for RawFileBackend {
+    fn drop(&mut self) {
+        if !self.read_only {
+            let _ = self.file.sync_data();
+        }
+    }
+}
+
 /// Creates a new zero-filled raw disk image of `size_bytes` bytes (using sparse allocation where supported).
 ///
 /// Fails if `path` already exists or `size_bytes` is zero or not a multiple of 512 bytes.
