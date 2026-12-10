@@ -130,6 +130,12 @@ mod reg0 {
     pub const GUI_STAT: usize = 0xCE;
 }
 
+// Mach64 Block 1 DWORD register indices (relative to Block 1 base, `0x000..=0x3FF`).
+mod reg1 {
+    /// GUI command FIFO depth configuration (`RRG-G03300 p.5-63`): `0=192`, `1=128` (reset), `2=64`.
+    pub const GUI_CNTL: usize = 0x5E;
+}
+
 // Internal PLL register addresses accessed indirectly via `CLOCK_CNTL` (`RRG-G03300 §4.2.5`).
 mod pll {
     pub const REF_DIV: usize = 2;
@@ -405,6 +411,7 @@ impl AtiRagePro {
         self.regs0[reg0::SC_BOTTOM] = 0x3FFF;
         self.regs0[reg0::SC_LEFT_RIGHT] = 0x1FFF_0000;
         self.regs0[reg0::SC_TOP_BOTTOM] = 0x3FFF_0000;
+        self.regs1[reg1::GUI_CNTL] = 0x0000_0001; // 128-entry FIFO reset default (`RRG-G03300 p.5-63`)
 
         // Standard PLL power-on defaults (`RRG-G03300 pp.128-132`).
         self.pll_regs[pll::REF_DIV] = 0x2D;
@@ -533,7 +540,17 @@ impl AtiRagePro {
             reg0::CONFIG_CHIP_ID => {
                 (u32::from(ATI_RAGE_PRO_REVISION_ID) << 24) | u32::from(ATI_RAGE_PRO_DEVICE_ID)
             }
-            reg0::FIFO_STAT | reg0::GUI_STAT => 0,
+            reg0::FIFO_STAT => 0,
+            reg0::GUI_STAT => {
+                // `GUI_FIFO` bits [23:16] report free command FIFO DWORD entries (`RRG-G03300 p.5-66`).
+                let fifo_free: u32 = match self.regs1[reg1::GUI_CNTL] & 0x03 {
+                    0 => 192,
+                    1 => 128,
+                    2 => 64,
+                    _ => 128,
+                };
+                fifo_free << 16
+            }
             _ => self.regs0[idx],
         }
     }
@@ -1789,6 +1806,32 @@ mod tests {
             gpu.read_bar(2, BLOCK1_SIZE + scratch_off, AccessSize::U32)
                 .unwrap(),
             0xCAFE_BABE
+        );
+    }
+
+    #[test]
+    fn gui_stat_reports_fifo_free_depth_from_gui_cntl() {
+        let mut gpu = AtiRagePro::new(AtiRageProConfig::default());
+        let gui_cntl_off = (reg1::GUI_CNTL as u64) * 4;
+        let gui_stat_off = mmio0(reg0::GUI_STAT);
+
+        // Reset default GUI_CNTL[1:0] = 1 -> 128 free FIFO entries in GUI_STAT[23:16].
+        assert_eq!(
+            (gpu.read_bar(0, gui_stat_off, AccessSize::U32).unwrap() >> 16) & 0xFF,
+            128
+        );
+
+        // GUI_CNTL = 0 -> 192 entries; GUI_CNTL = 2 -> 64 entries.
+        gpu.write_bar(2, gui_cntl_off, AccessSize::U32, 0).unwrap();
+        assert_eq!(
+            (gpu.read_bar(0, gui_stat_off, AccessSize::U32).unwrap() >> 16) & 0xFF,
+            192
+        );
+        gpu.write_bar(2, 0x800 + gui_cntl_off, AccessSize::U32, 2)
+            .unwrap();
+        assert_eq!(
+            (gpu.read_bar(0, gui_stat_off, AccessSize::U32).unwrap() >> 16) & 0xFF,
+            64
         );
     }
 }
