@@ -12,6 +12,7 @@
 //!   host transaction without simulating `SCL` hold delays.
 
 pub mod spd;
+pub mod tda7433;
 
 use std::collections::BTreeMap;
 

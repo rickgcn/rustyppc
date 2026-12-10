@@ -736,21 +736,42 @@ impl Cuda {
                 };
                 let addr7 = addr_8bit >> 1;
                 let is_read = (addr_8bit & 1) != 0;
-                if is_read {
+                let ok = if is_read {
                     let mut byte = [0u8; 1];
                     if self.i2c_bus.read(addr7, &mut byte) {
                         self.i2c_stream_addr7 = Some(addr7);
                         self.out_buf
                             .extend_from_slice(&[PKT_CUDA, 0x00, cmd, byte[0]]);
+                        true
                     } else {
                         self.out_buf
                             .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
+                        false
                     }
                 } else if self.i2c_bus.write(addr7, &args[1..]) {
                     self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
+                    true
                 } else {
                     self.out_buf
                         .extend_from_slice(&[PKT_ERROR, ERR_IIC_NACK, PKT_CUDA, cmd]);
+                    false
+                };
+                if self
+                    .trace
+                    .is_enabled(TraceSubsystem::PMU, TraceLevel::Debug)
+                {
+                    self.trace.record(
+                        now,
+                        None,
+                        TraceSubsystem::PMU,
+                        TraceLevel::Debug,
+                        TraceKind::Text(format!(
+                            "Cuda IIC {} addr7={addr7:#04X} (8b={addr_8bit:#04X}) len={} -> {}",
+                            if is_read { "R" } else { "W" },
+                            args.len().saturating_sub(1),
+                            if ok { "ACK" } else { "NACK" }
+                        )),
+                    );
                 }
             }
             CMD_COMBINED_FORMAT_IIC => {
