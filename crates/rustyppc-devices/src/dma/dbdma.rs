@@ -329,13 +329,16 @@ impl DbdmaChannel {
             reg::CHANNEL_CONTROL => self.apply_channel_control(val),
             reg::CHANNEL_STATUS => {} // Read-only per CHRPIO Table 322.
             reg::COMMAND_PTR_HI => {
-                if (self.status & (status::RUN | status::ACTIVE)) == 0 {
+                if (self.status & status::ACTIVE) == 0 {
                     self.command_ptr_hi = val;
                 }
             }
             reg::COMMAND_PTR_LO => {
-                // CHRPIO §15.4.4: writes ignored unless both RUN and ACTIVE are 0; 16-byte aligned.
-                if (self.status & (status::RUN | status::ACTIVE)) == 0 {
+                // While `CHRPIO §15.4.4` states writes require `RUN=0` and `ACTIVE=0`, Apple
+                // Heathrow DBDMA accepts `CommandPtrLo` updates whenever the channel is idle
+                // (`ACTIVE=0`, including after `STOP`); Gossamer's `heathrow-ata` driver relies
+                // on this to reload its descriptor ring between multi-batch (>512 KiB) transfers.
+                if (self.status & status::ACTIVE) == 0 {
                     self.command_ptr_lo = val & !0x0F;
                     self.cur_offset = 0;
                     self.waiting = false;
@@ -1631,5 +1634,87 @@ mod tests {
                 .unwrap(),
             0x00AA_0055
         );
+    }
+
+    #[test]
+    fn command_ptr_reload_allowed_when_stopped_but_blocked_while_active() {
+        let ram = TestRam::new(0x4000);
+        let mut ch = DbdmaChannel::new(11, None, IrqId(2));
+
+        // Ring 1 at 0x0100: INPUT_LAST (4 bytes -> 0x1000) then STOP.
+        ram.write_desc(
+            0x0100,
+            cmd::INPUT_LAST,
+            key::STREAM0,
+            cond::NEVER,
+            cond::NEVER,
+            cond::NEVER,
+            4,
+            0x1000,
+            0,
+        );
+        ram.write_desc(0x0110, cmd::STOP, 0, 0, 0, 0, 0, 0, 0);
+
+        // Ring 2 at 0x0200: INPUT_LAST (4 bytes -> 0x1100) then STOP.
+        ram.write_desc(
+            0x0200,
+            cmd::INPUT_LAST,
+            key::STREAM0,
+            cond::NEVER,
+            cond::NEVER,
+            cond::NEVER,
+            4,
+            0x1100,
+            0,
+        );
+        ram.write_desc(0x0210, cmd::STOP, 0, 0, 0, 0, 0, 0, 0);
+
+        let mut target = FifoTarget::default();
+        // Provide only 2 of 4 bytes initially so the channel stays ACTIVE=1 mid-descriptor.
+        target.rx.extend([0x11, 0x22]);
+
+        ch.write_reg(reg::COMMAND_PTR_LO, AccessSize::U32, 0x0100)
+            .unwrap();
+        let set_run = (u32::from(status::RUN) << 16) | u32::from(status::RUN);
+        ch.write_reg(reg::CHANNEL_CONTROL, AccessSize::U32, u64::from(set_run))
+            .unwrap();
+
+        // While ACTIVE=1 (mid-transfer stall), CommandPtrLo writes are ignored.
+        ch.step(&ram, &mut target, VirtTime::ZERO);
+        assert_ne!(ch.status() & status::ACTIVE, 0);
+        ch.write_reg(reg::COMMAND_PTR_LO, AccessSize::U32, 0x0200)
+            .unwrap();
+        assert_eq!(
+            ch.read_reg(reg::COMMAND_PTR_LO, AccessSize::U32).unwrap(),
+            0x0100
+        );
+
+        // Feed remaining 2 bytes for Ring 1 -> STOP leaves RUN=1, ACTIVE=0.
+        target.rx.extend([0x33, 0x44]);
+        ch.step(&ram, &mut target, VirtTime::ZERO);
+        assert_ne!(ch.status() & status::RUN, 0);
+        assert_eq!(ch.status() & status::ACTIVE, 0);
+
+        // Reload CommandPtrLo while RUN=1 and ACTIVE=0, then WAKE to execute Ring 2.
+        ch.write_reg(reg::COMMAND_PTR_LO, AccessSize::U32, 0x0200)
+            .unwrap();
+        assert_eq!(
+            ch.read_reg(reg::COMMAND_PTR_LO, AccessSize::U32).unwrap(),
+            0x0200
+        );
+        target.rx.extend([0x55, 0x66, 0x77, 0x88]);
+        let set_wake = (u32::from(status::WAKE) << 16) | u32::from(status::WAKE);
+        ch.write_reg(reg::CHANNEL_CONTROL, AccessSize::U32, u64::from(set_wake))
+            .unwrap();
+        ch.step(&ram, &mut target, VirtTime::ZERO);
+
+        let mut got1 = [0u8; 4];
+        let mut got2 = [0u8; 4];
+        ram.read_bytes(PhysAddr::from_u32(0x1000), &mut got1)
+            .unwrap();
+        ram.read_bytes(PhysAddr::from_u32(0x1100), &mut got2)
+            .unwrap();
+        assert_eq!(got1, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(got2, [0x55, 0x66, 0x77, 0x88]);
     }
 }
