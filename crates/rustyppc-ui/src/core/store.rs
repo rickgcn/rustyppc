@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
@@ -14,6 +16,11 @@ use rustyppc_machine::catalog::device::{BusKind, ParamValue};
 use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
+use rustyppc_vmm::net::nat::{
+    DEFAULT_DHCP_END, DEFAULT_DHCP_START, DEFAULT_GATEWAY_IP, DEFAULT_GATEWAY_MAC,
+    DEFAULT_PREFIX_LEN, NatConfig,
+};
+use rustyppc_vmm::net::switch::{SwitchConfig, SwitchMode};
 use serde::{Deserialize, Serialize};
 
 use crate::core::dock::DockLayoutState;
@@ -21,6 +28,13 @@ use crate::core::dock::DockLayoutState;
 const LIBRARY_SCHEMA_VERSION: u32 = 1;
 const PROFILE_SCHEMA_VERSION: u32 = 1;
 const SNAPSHOT_INDEX_SCHEMA_VERSION: u32 = 1;
+
+/// Built-in default NAT switch identifier pre-populated in fresh libraries.
+pub const DEFAULT_NAT_SWITCH_ID: &str = "default-nat";
+/// Built-in isolated VM-to-VM switch identifier pre-populated in fresh libraries.
+pub const INTERNAL_LAN_SWITCH_ID: &str = "internal-lan";
+
+static MAC_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// UI color theme preference persisted in `library.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -122,6 +136,167 @@ pub struct WindowGeometry {
     pub maximized: bool,
 }
 
+/// Operating mode of a persisted virtual switch in `library.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoredSwitchMode {
+    #[default]
+    Nat,
+    Internal,
+}
+
+impl StoredSwitchMode {
+    pub const ALL: [Self; 2] = [Self::Nat, Self::Internal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nat => "NAT (Shared Internet)",
+            Self::Internal => "Internal (VM-to-VM Only)",
+        }
+    }
+}
+
+/// Persisted virtual switch entry under `[[switches]]` in `library.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredVirtualSwitch {
+    pub id: String,
+    pub name: String,
+    pub mode: StoredSwitchMode,
+    pub gateway_ip: String,
+    pub prefix_len: u8,
+    pub dhcp_enabled: bool,
+    pub dhcp_start: String,
+    pub dhcp_end: String,
+}
+
+impl Default for StoredVirtualSwitch {
+    fn default() -> Self {
+        Self {
+            id: DEFAULT_NAT_SWITCH_ID.to_owned(),
+            name: "Default NAT".to_owned(),
+            mode: StoredSwitchMode::Nat,
+            gateway_ip: Ipv4Addr::from(DEFAULT_GATEWAY_IP).to_string(),
+            prefix_len: DEFAULT_PREFIX_LEN,
+            dhcp_enabled: true,
+            dhcp_start: Ipv4Addr::from(DEFAULT_DHCP_START).to_string(),
+            dhcp_end: Ipv4Addr::from(DEFAULT_DHCP_END).to_string(),
+        }
+    }
+}
+
+impl StoredVirtualSwitch {
+    /// Validates and lowers this persisted entry into a VMM [`SwitchConfig`].
+    pub fn to_switch_config(&self) -> Result<SwitchConfig, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("Switch name cannot be empty.".to_owned());
+        }
+        match self.mode {
+            StoredSwitchMode::Internal => Ok(SwitchConfig::internal(name)),
+            StoredSwitchMode::Nat => {
+                let gw = parse_ipv4(&self.gateway_ip)
+                    .map_err(|e| format!("Switch '{name}': invalid gateway IP ({e})."))?;
+                if !(8..=30).contains(&self.prefix_len) {
+                    return Err(format!(
+                        "Switch '{name}': prefix length {} must be in 8..=30.",
+                        self.prefix_len
+                    ));
+                }
+                let gw_u32 = u32::from_be_bytes(gw);
+                let mask = u32::MAX << (32 - self.prefix_len);
+                let net = gw_u32 & mask;
+                let bcast = net | !mask;
+                if gw_u32 == net || gw_u32 == bcast || gw[0] == 0 || gw[0] >= 224 {
+                    return Err(format!(
+                        "Switch '{name}': gateway IP '{}' is not a valid unicast host in /{}.",
+                        self.gateway_ip.trim(),
+                        self.prefix_len
+                    ));
+                }
+
+                let (dhcp_start, dhcp_end) = if self.dhcp_enabled {
+                    let start = parse_ipv4(&self.dhcp_start)
+                        .map_err(|e| format!("Switch '{name}': invalid DHCP start IP ({e})."))?;
+                    let end = parse_ipv4(&self.dhcp_end)
+                        .map_err(|e| format!("Switch '{name}': invalid DHCP end IP ({e})."))?;
+                    let s_u32 = u32::from_be_bytes(start);
+                    let e_u32 = u32::from_be_bytes(end);
+                    if (s_u32 & mask) != net || (e_u32 & mask) != net {
+                        return Err(format!(
+                            "Switch '{name}': DHCP range must lie within the gateway /{0} subnet.",
+                            self.prefix_len
+                        ));
+                    }
+                    if s_u32 <= net || e_u32 >= bcast || s_u32 > e_u32 {
+                        return Err(format!(
+                            "Switch '{name}': invalid DHCP lease range ({} - {}).",
+                            self.dhcp_start.trim(),
+                            self.dhcp_end.trim()
+                        ));
+                    }
+                    if s_u32 <= gw_u32 && gw_u32 <= e_u32 {
+                        return Err(format!(
+                            "Switch '{name}': DHCP lease range must not overlap gateway IP."
+                        ));
+                    }
+                    (start, end)
+                } else {
+                    (
+                        parse_ipv4(&self.dhcp_start).unwrap_or(DEFAULT_DHCP_START),
+                        parse_ipv4(&self.dhcp_end).unwrap_or(DEFAULT_DHCP_END),
+                    )
+                };
+
+                let gateway_mac = if self.id == DEFAULT_NAT_SWITCH_ID {
+                    DEFAULT_GATEWAY_MAC
+                } else {
+                    gateway_mac_for_switch_id(&self.id)
+                };
+
+                Ok(SwitchConfig {
+                    name: name.to_owned(),
+                    mode: SwitchMode::Nat(NatConfig {
+                        gateway_mac,
+                        gateway_ip: gw,
+                        prefix_len: self.prefix_len,
+                        dhcp_enabled: self.dhcp_enabled,
+                        dhcp_range_start: dhcp_start,
+                        dhcp_range_end: dhcp_end,
+                    }),
+                })
+            }
+        }
+    }
+
+    /// Short human-readable mode and subnet subtitle for dropdowns and summary cards.
+    pub fn subtitle(&self) -> String {
+        match self.mode {
+            StoredSwitchMode::Nat => {
+                format!("NAT · {}/{}", self.gateway_ip.trim(), self.prefix_len)
+            }
+            StoredSwitchMode::Internal => "Internal · L2 only".to_owned(),
+        }
+    }
+}
+
+/// Pre-populated virtual switches installed in every fresh library.
+pub fn default_virtual_switches() -> Vec<StoredVirtualSwitch> {
+    vec![
+        StoredVirtualSwitch::default(),
+        StoredVirtualSwitch {
+            id: INTERNAL_LAN_SWITCH_ID.to_owned(),
+            name: "Internal LAN".to_owned(),
+            mode: StoredSwitchMode::Internal,
+            gateway_ip: "10.0.3.1".to_owned(),
+            prefix_len: 24,
+            dhcp_enabled: false,
+            dhcp_start: "10.0.3.10".to_owned(),
+            dhcp_end: "10.0.3.200".to_owned(),
+        },
+    ]
+}
+
 /// Global desktop preferences persisted at `<library_root>/library.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,6 +309,7 @@ pub struct LibraryPrefs {
     pub recent_rom_dir: Option<String>,
     pub main_window: Option<WindowGeometry>,
     pub dock: DockLayoutState,
+    pub switches: Vec<StoredVirtualSwitch>,
 }
 
 impl Default for LibraryPrefs {
@@ -147,6 +323,7 @@ impl Default for LibraryPrefs {
             recent_rom_dir: None,
             main_window: None,
             dock: DockLayoutState::default(),
+            switches: default_virtual_switches(),
         }
     }
 }
@@ -266,11 +443,31 @@ impl Default for SerialPortConfig {
     }
 }
 
+/// Built-in Ethernet NIC configuration under `[devices.ethernet]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EthernetConfig {
+    pub switch_id: Option<String>,
+    pub connected: bool,
+    pub mac_address: String,
+}
+
+impl Default for EthernetConfig {
+    fn default() -> Self {
+        Self {
+            switch_id: Some(DEFAULT_NAT_SWITCH_ID.to_owned()),
+            connected: true,
+            mac_address: String::new(),
+        }
+    }
+}
+
 /// `[devices]` section of `machine.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DevicesSection {
     pub serial_a: SerialPortConfig,
+    pub ethernet: EthernetConfig,
 }
 
 const TRACE_SUBSYSTEM_NAMES: [(TraceSubsystem, &str); 16] = [
@@ -687,6 +884,9 @@ impl VmLibrary {
             Err(err) => return Err(format!("failed to read '{}': {err}", prefs_path.display())),
         };
         prefs.dock.normalize();
+        if prefs.switches.is_empty() {
+            prefs.switches = default_virtual_switches();
+        }
 
         let mut lib = Self {
             root,
@@ -770,6 +970,10 @@ impl VmLibrary {
                 && let Some(dir_name) = path.file_name().and_then(|s| s.to_str())
             {
                 profile.slug = dir_name.to_owned();
+                if profile.devices.ethernet.mac_address.trim().is_empty() {
+                    profile.devices.ethernet.mac_address =
+                        deterministic_mac_for_slug(&profile.slug);
+                }
                 loaded.push(profile);
             }
         }
@@ -790,6 +994,14 @@ impl VmLibrary {
         profile.slug = slug.clone();
         if profile.vm.created_at_unix == 0 {
             profile.vm.created_at_unix = now_unix_secs();
+        }
+        if profile.devices.ethernet.mac_address.trim().is_empty() {
+            let used: Vec<String> = self
+                .vms
+                .iter()
+                .map(|v| v.devices.ethernet.mac_address.clone())
+                .collect();
+            profile.devices.ethernet.mac_address = generate_unique_mac(&used);
         }
 
         let dir = self.vm_dir(&slug);
@@ -826,6 +1038,8 @@ impl VmLibrary {
         let mut cloned = src;
         cloned.vm.name = new_name;
         cloned.vm.created_at_unix = now_unix_secs();
+        // Always allocate a fresh station MAC on clone so both VMs can share a virtual switch.
+        cloned.devices.ethernet.mac_address.clear();
         let new_slug = self.create_vm(cloned)?;
         let dst_dir = self.vm_dir(&new_slug);
 
@@ -1210,6 +1424,114 @@ fn pack_slots(
     false
 }
 
+/// Parses an IPv4 dotted-quad string into big-endian octets.
+pub fn parse_ipv4(raw: &str) -> Result<[u8; 4], String> {
+    raw.trim()
+        .parse::<Ipv4Addr>()
+        .map(|ip| ip.octets())
+        .map_err(|_| format!("'{}' is not a valid IPv4 address", raw.trim()))
+}
+
+/// Parses a unicast Ethernet MAC address (`XX:XX:XX:XX:XX:XX` or `XX-XX-XX-XX-XX-XX`).
+pub fn parse_mac_address(raw: &str) -> Result<[u8; 6], String> {
+    let trimmed = raw.trim();
+    let sep = if trimmed.contains(':') {
+        ':'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return Err("MAC address must use XX:XX:XX:XX:XX:XX format.".to_owned());
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 6 {
+        return Err("MAC address must contain 6 hexadecimal octets.".to_owned());
+    }
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(parts) {
+        if part.len() != 2 {
+            return Err(format!("Invalid MAC octet '{part}'."));
+        }
+        *slot = u8::from_str_radix(part, 16)
+            .map_err(|_| format!("Invalid hexadecimal MAC octet '{part}'."))?;
+    }
+    if mac == [0; 6] || mac == [0xFF; 6] || (mac[0] & 0x01) != 0 {
+        return Err("MAC address must be a non-zero unicast address.".to_owned());
+    }
+    Ok(mac)
+}
+
+/// Formats a 6-byte Ethernet MAC address in canonical uppercase colon notation.
+pub fn format_mac_address(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Generates a unique Apple-OUI (`00:05:02:xx:xx:xx`) unicast MAC avoiding `existing`.
+pub fn generate_unique_mac(existing: &[String]) -> String {
+    let used: Vec<[u8; 6]> = existing
+        .iter()
+        .filter_map(|s| parse_mac_address(s).ok())
+        .collect();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+    for attempt in 0u64..1024 {
+        let seq = MAC_ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut h = nanos.wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ seq
+                .wrapping_add(attempt)
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        let mac = [
+            0x00,
+            0x05,
+            0x02,
+            ((h >> 16) & 0xFF) as u8,
+            ((h >> 8) & 0xFF) as u8,
+            (h & 0xFF) as u8,
+        ];
+        if (mac[3] != 0 || mac[4] != 0 || mac[5] != 0) && !used.contains(&mac) {
+            return format_mac_address(mac);
+        }
+    }
+    "00:05:02:01:02:03".to_owned()
+}
+
+/// Derives a deterministic Apple-OUI (`00:05:02:xx:xx:xx`) MAC from a VM directory slug.
+pub fn deterministic_mac_for_slug(slug: &str) -> String {
+    let mut hash: u32 = 0x811C_9DC5;
+    for b in slug.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let b3 = ((hash >> 16) & 0xFF) as u8;
+    let b4 = ((hash >> 8) & 0xFF) as u8;
+    let b5 = ((hash & 0xFF) as u8).max(1);
+    format_mac_address([0x00, 0x05, 0x02, b3, b4, b5])
+}
+
+fn gateway_mac_for_switch_id(id: &str) -> [u8; 6] {
+    let mut hash: u32 = 0x811C_9DC5;
+    for b in id.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    [
+        0x02,
+        0x52,
+        0x50,
+        ((hash >> 16) & 0xFF) as u8,
+        ((hash >> 8) & 0xFF) as u8,
+        ((hash & 0xFF) as u8).max(2),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,8 +1573,19 @@ mod tests {
         assert!(toml_text.contains("[firmware]"));
         assert!(!toml_text.contains("[display]"));
         assert!(toml_text.contains("[devices.serial_a]"));
+        assert!(toml_text.contains("[devices.ethernet]"));
         assert!(toml_text.contains("[debug]"));
         assert!(!toml_text.contains("[boot]"));
+
+        // Default library pre-populates Default NAT + Internal LAN switches.
+        assert_eq!(lib.prefs().switches.len(), 2);
+        assert_eq!(lib.prefs().switches[0].id, DEFAULT_NAT_SWITCH_ID);
+        assert_eq!(lib.prefs().switches[1].id, INTERNAL_LAN_SWITCH_ID);
+
+        // Fresh VM auto-assigns a valid Apple OUI station MAC.
+        let orig_mac = lib.get(&slug).unwrap().devices.ethernet.mac_address.clone();
+        assert!(orig_mac.starts_with("00:05:02:"));
+        assert!(parse_mac_address(&orig_mac).is_ok());
 
         // Global display preferences persist in library.toml across reopen.
         lib.prefs_mut().scale_mode = ScaleMode::Double;
@@ -1277,7 +1610,7 @@ mod tests {
         let (w, h, px) = decode_rgba_png(&lib.snapshot_preview_path(&slug, &snap.id)).unwrap();
         assert_eq!((w, h, px), (2, 1, rgba));
 
-        // Clone allocates a unique slug and keeps the external ROM reference intact.
+        // Clone allocates a unique slug, regenerates MAC, and keeps external ROM intact.
         let cloned = lib
             .clone_vm(&slug, "Beige G3 Workbench".to_owned())
             .expect("clone VM");
@@ -1285,6 +1618,10 @@ mod tests {
         assert_eq!(
             lib.get(&cloned).unwrap().firmware.rom_path,
             ext_rom.display().to_string()
+        );
+        assert_ne!(
+            lib.get(&cloned).unwrap().devices.ethernet.mac_address,
+            orig_mac
         );
 
         // Deleting external-ROM VM removes its bundle but leaves external ROM intact.
@@ -1331,5 +1668,22 @@ mod tests {
         let empty_text = toml::to_string_pretty(&custom).expect("serialize empty filter");
         let reloaded_empty: VmProfile = toml::from_str(&empty_text).expect("reload empty filter");
         assert_eq!(reloaded_empty.debug.trace_filter(), empty);
+    }
+
+    #[test]
+    fn virtual_switch_and_mac_validation_rejects_invalid_inputs() {
+        assert!(parse_mac_address("00:05:02:11:22:33").is_ok());
+        assert!(parse_mac_address("01:05:02:11:22:33").is_err()); // multicast
+        assert!(parse_mac_address("00:00:00:00:00:00").is_err());
+        assert!(parse_mac_address("not-a-mac").is_err());
+
+        let mut sw = StoredVirtualSwitch::default();
+        assert!(sw.to_switch_config().is_ok());
+        sw.dhcp_start = "10.0.2.1".to_owned(); // overlaps gateway
+        assert!(sw.to_switch_config().is_err());
+        sw.dhcp_start = "10.0.3.10".to_owned(); // outside /24
+        assert!(sw.to_switch_config().is_err());
+        sw.mode = StoredSwitchMode::Internal;
+        assert!(sw.to_switch_config().is_ok());
     }
 }

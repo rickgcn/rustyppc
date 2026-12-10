@@ -4,7 +4,7 @@
 //! `None`), optional non-blocking TCP GDB servers, one-shot Open Firmware boot chords, atomic
 //! NVRAM/PRAM persistence, and hardware activity LED pulses.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use rustyppc_debug::trace::{TraceChannel, TraceFilter};
 use rustyppc_devices::input::{HostInputEvent, HostKey};
+use rustyppc_devices::net::{NetBackend, NullNet};
 use rustyppc_devices::serial::SerialBackend;
 use rustyppc_machine::boards::register_default_boards;
 use rustyppc_machine::catalog::device::DeviceCatalog;
@@ -24,15 +25,20 @@ use rustyppc_machine::machine::{BuildResources, MachineFactory};
 use rustyppc_vmm::display::DisplayViewport;
 use rustyppc_vmm::handle::VmHandle;
 use rustyppc_vmm::manager::Vmm;
+use rustyppc_vmm::net::switch::{PortId, SwitchInfo};
 use rustyppc_vmm::protocol::{IdlePolicy, VmId, VmOptions, VmTelemetry, VmmEvent};
 use rustyppc_vmm::snapshot::SnapshotBlob;
 use rustyppc_vmm::state::VmState;
 
 use crate::core::audio::AudioMixer;
-use crate::core::store::{SerialBackendKind, SnapshotEntry, VmLibrary, VmProfile, write_atomic};
+use crate::core::store::{
+    EthernetConfig, SerialBackendKind, SnapshotEntry, StoredVirtualSwitch, VmLibrary, VmProfile,
+    deterministic_mac_for_slug, parse_mac_address, write_atomic,
+};
 
 const MAX_SERIAL_LOG_BYTES: usize = 64 * 1024;
 const LED_PULSE_DURATION: Duration = Duration::from_millis(180);
+const GOSSAMER_ETH_SLOT: &str = "ethernet0";
 
 /// Key chord held during early POST to enter Open Firmware on Old World PowerPC Macs.
 pub const OF_BOOT_CHORD: [HostKey; 4] = [
@@ -481,7 +487,10 @@ pub struct LiveVm {
     adb_activity_until: Option<Instant>,
     serial_activity_until: Option<Instant>,
     ide_activity_until: Option<Instant>,
+    net_activity_until: Option<Instant>,
     last_storage_io_ops: u64,
+    last_net_io_ops: u64,
+    net_port: Option<(String, PortId)>,
     persisted: bool,
     pub trace_channel: TraceChannel,
     trace_wake_armed: Arc<AtomicBool>,
@@ -500,6 +509,10 @@ impl LiveVm {
 
     pub fn ide_led_active(&self, now: Instant) -> bool {
         self.ide_activity_until.is_some_and(|until| now < until)
+    }
+
+    pub fn net_led_active(&self, now: Instant) -> bool {
+        self.net_activity_until.is_some_and(|until| now < until)
     }
 
     pub fn refresh_serial_cache(&mut self) -> bool {
@@ -582,6 +595,98 @@ impl VmRuntime {
 
     pub fn any_gdb_active(&self) -> bool {
         self.live.values().any(|vm| vm.gdb.is_some())
+    }
+
+    /// Reconciles live VMM [`rustyppc_vmm::net::switch::VirtualSwitch`] instances with persisted specs.
+    pub fn sync_switches(&mut self, specs: &[StoredVirtualSwitch]) {
+        let mut desired = BTreeSet::new();
+        for spec in specs {
+            let Ok(cfg) = spec.to_switch_config() else {
+                continue;
+            };
+            desired.insert(spec.id.clone());
+            if let Some(existing) = self.vmm.switch(&spec.id) {
+                existing.reconfigure(cfg);
+            } else {
+                let _ = self.vmm.create_switch(&spec.id, cfg);
+            }
+        }
+        for info in self.vmm.list_switches() {
+            if !desired.contains(&info.id.0) && info.ports.is_empty() {
+                let _ = self.vmm.delete_switch(&info.id.0);
+            }
+        }
+    }
+
+    pub fn switch_info(&self, id: &str) -> Option<SwitchInfo> {
+        self.vmm.switch(id).map(|sw| sw.info())
+    }
+
+    pub fn start_switch_pcap(&self, id: &str, path: &Path) -> Result<(), String> {
+        let sw = self
+            .vmm
+            .switch(id)
+            .ok_or_else(|| format!("Virtual switch '{id}' is not active."))?;
+        sw.start_pcap_capture(path)
+    }
+
+    pub fn stop_switch_pcap(&self, id: &str) -> Result<(), String> {
+        let sw = self
+            .vmm
+            .switch(id)
+            .ok_or_else(|| format!("Virtual switch '{id}' is not active."))?;
+        sw.stop_pcap_capture();
+        Ok(())
+    }
+
+    /// Hot-swaps the virtual switch or toggles link carrier state on a running/paused VM.
+    pub fn apply_live_ethernet(
+        &mut self,
+        slug: &str,
+        label: &str,
+        cfg: &EthernetConfig,
+    ) -> Result<(), String> {
+        let vm = self
+            .live
+            .get(slug)
+            .ok_or_else(|| "VM is not active.".to_owned())?;
+        let vm_id = vm.vm_id;
+        let current_port = vm.net_port.clone();
+
+        if let Some((ref cur_sw_id, port_id)) = current_port
+            && cfg.switch_id.as_deref() == Some(cur_sw_id.as_str())
+        {
+            if let Some(sw) = self.vmm.switch(cur_sw_id) {
+                sw.set_port_link(port_id, cfg.connected);
+            }
+            return Ok(());
+        }
+
+        let (backend, new_port): (Box<dyn NetBackend>, Option<(String, PortId)>) =
+            if let Some(ref sw_id) = cfg.switch_id {
+                let sw = self
+                    .vmm
+                    .switch(sw_id)
+                    .ok_or_else(|| format!("Virtual switch '{sw_id}' not found."))?;
+                let port = sw.attach_port(label);
+                port.set_link_up(cfg.connected);
+                let pid = port.port_id();
+                (Box::new(port), Some((sw_id.clone(), pid)))
+            } else {
+                (Box::new(NullNet), None)
+            };
+
+        let handle = self
+            .vmm
+            .vm(vm_id)
+            .ok_or_else(|| "VM handle not found.".to_owned())?;
+        handle
+            .replace_net_backend(GOSSAMER_ETH_SLOT, backend)
+            .map_err(|e| format!("{e}"))?;
+        if let Some(vm) = self.live.get_mut(slug) {
+            vm.net_port = new_port;
+        }
+        Ok(())
     }
 
     /// Starts (or resumes) the VM identified by `profile` using one-shot `boot_mode`.
@@ -680,6 +785,23 @@ impl VmRuntime {
             }
         };
 
+        let eth = &profile.devices.ethernet;
+        let mac = parse_mac_address(&eth.mac_address)
+            .or_else(|_| parse_mac_address(&deterministic_mac_for_slug(&profile.slug)))
+            .unwrap_or([0x00, 0x05, 0x02, 0x01, 0x02, 0x03]);
+        resources = resources.with_net_mac(GOSSAMER_ETH_SLOT, mac);
+
+        let mut net_port = None;
+        if let Some(ref sw_id) = eth.switch_id
+            && let Some(sw) = self.vmm.switch(sw_id)
+        {
+            let port = sw.attach_port(&profile.vm.name);
+            port.set_link_up(eth.connected);
+            let pid = port.port_id();
+            resources = resources.with_net_backend(GOSSAMER_ETH_SLOT, Box::new(port));
+            net_port = Some((sw_id.clone(), pid));
+        }
+
         let spec = profile.to_machine_spec_in_dir(rom_size, Some(&vm_dir));
         let options = VmOptions {
             idle_policy: if profile.debug.fast_idle {
@@ -756,7 +878,10 @@ impl VmRuntime {
                 adb_activity_until: None,
                 serial_activity_until: None,
                 ide_activity_until: None,
+                net_activity_until: None,
                 last_storage_io_ops: telemetry.storage_io_ops,
+                last_net_io_ops: telemetry.net_io_ops,
+                net_port,
                 persisted: false,
                 trace_channel,
                 trace_wake_armed,
@@ -1027,6 +1152,10 @@ impl VmRuntime {
                         if telemetry.storage_io_ops > vm.last_storage_io_ops {
                             vm.last_storage_io_ops = telemetry.storage_io_ops;
                             vm.ide_activity_until = Some(now + LED_PULSE_DURATION);
+                        }
+                        if telemetry.net_io_ops > vm.last_net_io_ops {
+                            vm.last_net_io_ops = telemetry.net_io_ops;
+                            vm.net_activity_until = Some(now + LED_PULSE_DURATION);
                         }
                         vm.telemetry = telemetry;
                         if let Some(target) = vm.boot_chord_release_after_frames
