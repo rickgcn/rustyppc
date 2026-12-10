@@ -20,7 +20,9 @@ use rustyppc_devices::serial::{NullSerial, SerialBackend};
 use rustyppc_machine::boards::register_default_boards;
 use rustyppc_machine::catalog::device::{BusKind, DeviceCatalog, DeviceCategory, ParamValue};
 use rustyppc_machine::catalog::register_default_devices;
-use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+use rustyppc_machine::catalog::storage::{
+    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+};
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
 use rustyppc_machine::spec::{MachineSpec, SlotAttachment};
 use rustyppc_vmm::manager::Vmm;
@@ -129,6 +131,19 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
         spec.slots.push(
             SlotAttachment::new("ide1-master", ATAPI_CDROM_ID.0)
                 .with_param("image", ParamValue::String(path.display().to_string()))
+                .with_param("read_only", ParamValue::Bool(true)),
+        );
+    }
+    for scsi in &args.scsi_disks {
+        spec.slots.push(
+            SlotAttachment::new(format!("scsi-{}", scsi.id), SCSI_DISK_ID.0)
+                .with_param("image", ParamValue::String(scsi.path.display().to_string())),
+        );
+    }
+    for scsi in &args.scsi_cdroms {
+        spec.slots.push(
+            SlotAttachment::new(format!("scsi-{}", scsi.id), SCSI_CDROM_ID.0)
+                .with_param("image", ParamValue::String(scsi.path.display().to_string()))
                 .with_param("read_only", ParamValue::Bool(true)),
         );
     }

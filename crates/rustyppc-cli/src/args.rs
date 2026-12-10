@@ -66,6 +66,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub cdrom: Option<PathBuf>,
 
+    /// Optional SCSI-2 hard disk (`<0..=6>:<path>`); may be passed multiple times.
+    #[arg(long = "scsi-disk")]
+    pub scsi_disks: Vec<ScsiAttachArg>,
+
+    /// Optional SCSI-2 CD-ROM (`<0..=6>:<path>`); may be passed multiple times.
+    #[arg(long = "scsi-cdrom")]
+    pub scsi_cdroms: Vec<ScsiAttachArg>,
+
     /// Total system RAM in MiB, distributed across the board's DIMM slots.
     #[arg(long, default_value_t = 128)]
     pub ram: u32,
@@ -109,6 +117,40 @@ pub struct RunArgs {
     /// Fast-forward idle periods immediately instead of real-time parking.
     #[arg(long, default_value_t = false)]
     pub fast_idle: bool,
+}
+
+/// Parsed `<id>:<path>` SCSI target attachment CLI argument (`id` in `0..=6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScsiAttachArg {
+    pub id: u8,
+    pub path: PathBuf,
+}
+
+impl FromStr for ScsiAttachArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some((id_str, path_str)) = s.split_once(':') else {
+            return Err(format!(
+                "invalid SCSI attachment '{s}'; expected '<0..=6>:<path>'"
+            ));
+        };
+        let id = id_str
+            .parse::<u8>()
+            .map_err(|_| format!("invalid SCSI target ID '{id_str}'; expected 0..=6"))?;
+        if id >= 7 {
+            return Err(format!(
+                "SCSI target ID {id} out of range; expected 0..=6 (ID 7 is host initiator)"
+            ));
+        }
+        if path_str.trim().is_empty() {
+            return Err(format!("missing image path in SCSI attachment '{s}'"));
+        }
+        Ok(Self {
+            id,
+            path: PathBuf::from(path_str),
+        })
+    }
 }
 
 /// Host attachment mode for a guest network interface.
@@ -291,6 +333,10 @@ mod tests {
             "disk1.img",
             "--cdrom",
             "macos9.iso",
+            "--scsi-disk",
+            "0:scsi0.img",
+            "--scsi-cdrom",
+            "3:scsi3.iso",
             "--serial",
             "tcp:127.0.0.1:4444",
             "--net",
@@ -313,6 +359,20 @@ mod tests {
                 assert_eq!(args.hda, Some(PathBuf::from("disk0.img")));
                 assert_eq!(args.hdb, Some(PathBuf::from("disk1.img")));
                 assert_eq!(args.cdrom, Some(PathBuf::from("macos9.iso")));
+                assert_eq!(
+                    args.scsi_disks,
+                    vec![ScsiAttachArg {
+                        id: 0,
+                        path: PathBuf::from("scsi0.img")
+                    }]
+                );
+                assert_eq!(
+                    args.scsi_cdroms,
+                    vec![ScsiAttachArg {
+                        id: 3,
+                        path: PathBuf::from("scsi3.iso")
+                    }]
+                );
                 assert_eq!(args.net, NetSpec::Nat);
                 assert_eq!(
                     args.mac,
