@@ -4,6 +4,7 @@
 //! aggregating sub-components along real hardware bus hierarchies.
 
 pub mod adb;
+pub mod audio;
 pub mod bridge;
 pub mod dma;
 pub mod i2c;
