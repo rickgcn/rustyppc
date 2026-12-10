@@ -15,7 +15,7 @@ use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
 use rustyppc_machine::catalog::device::{BusKind, ParamValue};
 use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
 use rustyppc_machine::catalog::storage::{
-    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+    ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
 use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
 use rustyppc_vmm::net::nat::{
@@ -737,6 +737,15 @@ impl VmProfile {
             .map(|s| s.slot_id.as_str())
     }
 
+    /// Returns the first configured floppy drive slot ID on this VM, if any.
+    pub fn first_floppy_slot(&self) -> Option<&str> {
+        self.hardware
+            .slots
+            .iter()
+            .find(|s| s.device_id == FLOPPY_DRIVE_ID.0)
+            .map(|s| s.slot_id.as_str())
+    }
+
     /// Returns the stored text parameter `key` on `slot_id`, if present.
     pub fn slot_text_param(&self, slot_id: &str, key: &str) -> Option<&str> {
         self.slot_attachment(slot_id)
@@ -775,9 +784,19 @@ impl VmProfile {
     }
 }
 
-/// Builds the default IDE storage layout for `desc` (`ide0-master` HDD + `ide1-master` CD-ROM).
+/// Builds the default storage layout for `desc` (`floppy-0` `SuperDrive`, `ide0-master` HDD, `ide1-master` CD-ROM).
 pub fn default_storage_slots(desc: &MachineDescriptor) -> Vec<StoredSlotAttachment> {
     let mut out = Vec::new();
+    if let Some(slot) = desc.slots.iter().find(|s| s.bus == BusKind::FLOPPY) {
+        let mut params = BTreeMap::new();
+        params.insert("image".to_owned(), StoredParamValue::Text(String::new()));
+        params.insert("read_only".to_owned(), StoredParamValue::Bool(false));
+        out.push(StoredSlotAttachment {
+            slot_id: slot.id.to_owned(),
+            device_id: FLOPPY_DRIVE_ID.0.to_owned(),
+            params,
+        });
+    }
     if let Some(slot) = desc.find_slot("ide0-master")
         && slot.bus == BusKind::IDE
     {

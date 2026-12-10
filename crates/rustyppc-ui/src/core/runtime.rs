@@ -1060,6 +1060,27 @@ impl VmRuntime {
             .map_err(|e| format!("{e}"))
     }
 
+    /// Inserts a raw floppy disk image into a running or paused VM's floppy drive slot.
+    pub fn insert_floppy_image(
+        &mut self,
+        slug: &str,
+        slot_id: &str,
+        path: &Path,
+        read_only: bool,
+    ) -> Result<(), String> {
+        let vm = self
+            .live
+            .get(slug)
+            .ok_or_else(|| "VM is not active.".to_owned())?;
+        let handle = self
+            .vmm
+            .vm(vm.vm_id)
+            .ok_or_else(|| "VM handle not found.".to_owned())?;
+        handle
+            .insert_floppy_image(slot_id, path, read_only)
+            .map_err(|e| format!("{e}"))
+    }
+
     /// Ejects removable media from a running or paused VM's storage slot.
     pub fn eject_media(&mut self, slug: &str, slot_id: &str) -> Result<(), String> {
         let vm = self

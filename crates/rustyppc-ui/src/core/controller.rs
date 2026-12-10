@@ -15,11 +15,11 @@ use rustyppc_devices::video::monitor::MonitorPreset;
 use rustyppc_machine::catalog::device::BusKind;
 use rustyppc_machine::catalog::machine::MachineFamily;
 use rustyppc_machine::catalog::storage::{
-    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+    ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
 use rustyppc_vmm::display::DisplayViewport;
 use rustyppc_vmm::state::VmState;
-use rustyppc_vmm::storage::create_raw_disk_image;
+use rustyppc_vmm::storage::{create_raw_disk_image, create_raw_floppy_image};
 
 use crate::core::dock::{DockDropTarget, DockLayoutState, DockPanelId, DockSide};
 use crate::core::forms::{
@@ -60,6 +60,7 @@ pub enum CommandId {
     Screenshot,
     InsertCdImage,
     EjectCd,
+    InsertFloppyImage,
     OpenVmSettings,
     DuplicateMachine,
     RevealMachineFolder,
@@ -116,9 +117,19 @@ pub enum DialogId {
     ImportPram(String),
     ExportPram(String),
     ExportTrace(String),
-    PickStorageImage { slot: u8, is_cdrom: bool },
+    PickStorageImage {
+        slot: u8,
+        kind: SummaryDriveKind,
+    },
     PickNewDiskPath,
-    HotInsertCdImage { slug: String, slot_id: String },
+    CreateFloppyImage {
+        slot: u8,
+    },
+    HotInsertMedia {
+        slug: String,
+        slot_id: String,
+        is_floppy: bool,
+    },
     StartSwitchPcap(String),
 }
 
@@ -294,12 +305,20 @@ pub struct ToolbarItem {
     pub state: CommandState,
 }
 
+/// Functional class of a configured storage drive shown in the Summary card and dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryDriveKind {
+    HardDisk,
+    Optical,
+    Floppy,
+}
+
 /// Single configured drive row displayed on the VM Summary card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryDrive {
     pub slot_id: String,
     pub slot_label: String,
-    pub is_cdrom: bool,
+    pub kind: SummaryDriveKind,
     pub media_name: String,
     pub detail: Option<String>,
     pub tone: StatusTone,
@@ -777,6 +796,15 @@ impl AppController {
                     Enabled::No("No CD-ROM drive configured on this VM.")
                 }
             }
+            CommandId::InsertFloppyImage => {
+                if sel_profile.and_then(VmProfile::first_floppy_slot).is_some() {
+                    Enabled::Yes
+                } else if !has_sel {
+                    Enabled::No("Select a virtual machine first.")
+                } else {
+                    Enabled::No("No floppy drive configured on this VM.")
+                }
+            }
             CommandId::EjectCd => {
                 let cd_has_media = sel_profile.is_some_and(|p| {
                     p.first_cdrom_slot()
@@ -1133,7 +1161,8 @@ impl AppController {
             .filter_map(|att| {
                 let is_optical =
                     att.device_id == ATAPI_CDROM_ID.0 || att.device_id == SCSI_CDROM_ID.0;
-                if !is_optical {
+                let is_floppy = att.device_id == FLOPPY_DRIVE_ID.0;
+                if !is_optical && !is_floppy {
                     return None;
                 }
                 let slot_display = machine_desc
@@ -1156,13 +1185,23 @@ impl AppController {
                             .to_owned(),
                     )
                 };
-                Some(RemovableDriveInfo {
-                    slot_id: att.slot_id.clone(),
-                    menu_label: format!("CD-ROM ({slot_display})"),
-                    media_name,
-                    insert_label: "Insert &Disc Image...",
-                    eject_label: "&Eject Disc",
-                })
+                if is_floppy {
+                    Some(RemovableDriveInfo {
+                        slot_id: att.slot_id.clone(),
+                        menu_label: format!("Floppy ({slot_display})"),
+                        media_name,
+                        insert_label: "Insert &Floppy Image...",
+                        eject_label: "&Eject Floppy",
+                    })
+                } else {
+                    Some(RemovableDriveInfo {
+                        slot_id: att.slot_id.clone(),
+                        menu_label: format!("CD-ROM ({slot_display})"),
+                        media_name,
+                        insert_label: "Insert &Disc Image...",
+                        eject_label: "&Eject Disc",
+                    })
+                }
             })
             .collect()
     }
@@ -1203,6 +1242,10 @@ impl AppController {
             .selected_profile()
             .and_then(VmProfile::first_cdrom_slot)
             .is_some();
+        let has_floppy = self
+            .selected_profile()
+            .and_then(VmProfile::first_floppy_slot)
+            .is_some();
 
         let leds = vec![
             StatusLed {
@@ -1218,7 +1261,7 @@ impl AppController {
                 } else {
                     "Hard disk drives (IDE / SCSI)".to_owned()
                 },
-                on_click: Some(CommandId::OpenVmSettings),
+                on_click: None,
             },
             StatusLed {
                 label: "CD",
@@ -1233,11 +1276,7 @@ impl AppController {
                 } else {
                     "Optical drive (ATAPI / SCSI)".to_owned()
                 },
-                on_click: if has_cdrom {
-                    Some(CommandId::InsertCdImage)
-                } else {
-                    Some(CommandId::OpenVmSettings)
-                },
+                on_click: has_cdrom.then_some(CommandId::InsertCdImage),
             },
             StatusLed {
                 label: "FDD",
@@ -1252,7 +1291,7 @@ impl AppController {
                 } else {
                     "Floppy disk drive".to_owned()
                 },
-                on_click: Some(CommandId::OpenVmSettings),
+                on_click: has_floppy.then_some(CommandId::InsertFloppyImage),
             },
             StatusLed {
                 label: "NET",
@@ -1843,6 +1882,17 @@ impl AppController {
                     self.open_insert_cd_dialog(slug, slot_id, effects);
                 }
             }
+            CommandId::InsertFloppyImage => {
+                if let Some(slug) = self.selected_slug.clone()
+                    && let Some(slot_id) = self
+                        .library
+                        .get(&slug)
+                        .and_then(VmProfile::first_floppy_slot)
+                        .map(str::to_owned)
+                {
+                    self.open_insert_cd_dialog(slug, slot_id, effects);
+                }
+            }
             CommandId::EjectCd => {
                 if let Some(slug) = self.selected_slug.clone()
                     && let Some(slot_id) = self
@@ -2352,30 +2402,61 @@ impl AppController {
                     .get(&st.profile.hardware.machine_id)
                     && let Some(slot_desc) = forms::storage_slots(desc).get(usize::from(slot))
                 {
-                    let (disk_id, cd_id) = if slot_desc.bus == BusKind::SCSI {
-                        (SCSI_DISK_ID.0, SCSI_CDROM_ID.0)
-                    } else {
-                        (ATA_DISK_ID.0, ATAPI_CDROM_ID.0)
-                    };
-                    match idx {
-                        0 => st
-                            .profile
-                            .set_storage_slot(slot_desc.id, None, String::new(), false),
-                        1 => {
-                            let existing = st.profile.storage_image_raw(slot_desc.id).to_owned();
-                            st.profile.set_storage_slot(
+                    if slot_desc.bus == BusKind::FLOPPY {
+                        match idx {
+                            0 => st.profile.set_storage_slot(
                                 slot_desc.id,
-                                Some(disk_id),
-                                existing,
+                                None,
+                                String::new(),
                                 false,
-                            );
+                            ),
+                            1 => {
+                                let existing =
+                                    st.profile.storage_image_raw(slot_desc.id).to_owned();
+                                st.profile.set_storage_slot(
+                                    slot_desc.id,
+                                    Some(FLOPPY_DRIVE_ID.0),
+                                    existing,
+                                    false,
+                                );
+                            }
+                            _ => {}
                         }
-                        2 => {
-                            let existing = st.profile.storage_image_raw(slot_desc.id).to_owned();
-                            st.profile
-                                .set_storage_slot(slot_desc.id, Some(cd_id), existing, true);
+                    } else {
+                        let (disk_id, cd_id) = if slot_desc.bus == BusKind::SCSI {
+                            (SCSI_DISK_ID.0, SCSI_CDROM_ID.0)
+                        } else {
+                            (ATA_DISK_ID.0, ATAPI_CDROM_ID.0)
+                        };
+                        match idx {
+                            0 => st.profile.set_storage_slot(
+                                slot_desc.id,
+                                None,
+                                String::new(),
+                                false,
+                            ),
+                            1 => {
+                                let existing =
+                                    st.profile.storage_image_raw(slot_desc.id).to_owned();
+                                st.profile.set_storage_slot(
+                                    slot_desc.id,
+                                    Some(disk_id),
+                                    existing,
+                                    false,
+                                );
+                            }
+                            2 => {
+                                let existing =
+                                    st.profile.storage_image_raw(slot_desc.id).to_owned();
+                                st.profile.set_storage_slot(
+                                    slot_desc.id,
+                                    Some(cd_id),
+                                    existing,
+                                    true,
+                                );
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -2468,6 +2549,15 @@ impl AppController {
                     effects.push(Effect::OpenSubWindow(SubWindow::NewDiskDialog));
                 }
             }
+            FieldActionId::NewFloppyImage(slot) => {
+                effects.push(Effect::SaveFile {
+                    id: DialogId::CreateFloppyImage { slot },
+                    title: "Create 1.44 MB Floppy Image".to_owned(),
+                    default_name: format!("{slug}-floppy.img"),
+                    filter_name: "Floppy Images",
+                    extensions: &["img", "dsk", "flp"],
+                });
+            }
             FieldActionId::EjectDiscImage(slot) => {
                 if let Some(slot_id) = self.settings_ide_slot_id(slot) {
                     if let Some(ref mut st) = self.settings {
@@ -2544,18 +2634,28 @@ impl AppController {
                 return;
             }
             for slot in &updated.hardware.slots {
-                if slot.device_id != ATAPI_CDROM_ID.0 && slot.device_id != SCSI_CDROM_ID.0 {
+                let is_optical =
+                    slot.device_id == ATAPI_CDROM_ID.0 || slot.device_id == SCSI_CDROM_ID.0;
+                let is_floppy = slot.device_id == FLOPPY_DRIVE_ID.0;
+                if !is_optical && !is_floppy {
                     continue;
                 }
                 let prev_raw = prev.storage_image_raw(&slot.slot_id).trim();
                 let next_raw = updated.storage_image_raw(&slot.slot_id).trim();
-                if prev_raw == next_raw {
+                let prev_ro = prev.storage_read_only(&slot.slot_id, is_optical);
+                let next_ro = updated.storage_read_only(&slot.slot_id, is_optical);
+                if prev_raw == next_raw && (!is_floppy || prev_ro == next_ro) {
                     continue;
                 }
                 let res = if next_raw.is_empty() {
                     self.runtime.eject_media(&slug, &slot.slot_id)
                 } else if let Some(path) = updated.resolved_slot_image(&slot.slot_id, &vm_dir) {
-                    self.runtime.insert_media_image(&slug, &slot.slot_id, &path)
+                    if is_floppy {
+                        self.runtime
+                            .insert_floppy_image(&slug, &slot.slot_id, &path, next_ro)
+                    } else {
+                        self.runtime.insert_media_image(&slug, &slot.slot_id, &path)
+                    }
                 } else {
                     Ok(())
                 };
@@ -2683,22 +2783,35 @@ impl AppController {
                     }
                 }
             }
-            (DialogId::PickStorageImage { slot, is_cdrom }, DialogAnswer::Path(Some(path))) => {
+            (DialogId::PickStorageImage { slot, kind }, DialogAnswer::Path(Some(path))) => {
                 if let Some(slot_id) = self.settings_ide_slot_id(slot) {
                     let slug = self.settings.as_ref().map(|s| s.profile.slug.clone());
-                    if is_cdrom
+                    let read_only = self
+                        .settings
+                        .as_ref()
+                        .is_some_and(|s| s.profile.storage_read_only(&slot_id, false));
+                    if kind != SummaryDriveKind::HardDisk
                         && let Some(ref slug) = slug
                         && self.runtime.is_live(slug)
                     {
-                        if let Err(err) = self.runtime.insert_media_image(slug, &slot_id, &path) {
-                            self.emit_error("Insert Disc Failed", err, effects);
+                        let res = match kind {
+                            SummaryDriveKind::Floppy => self
+                                .runtime
+                                .insert_floppy_image(slug, &slot_id, &path, read_only),
+                            SummaryDriveKind::Optical => {
+                                self.runtime.insert_media_image(slug, &slot_id, &path)
+                            }
+                            SummaryDriveKind::HardDisk => Ok(()),
+                        };
+                        if let Err(err) = res {
+                            self.emit_error("Insert Media Failed", err, effects);
                             return;
                         }
                         if let Some(mut saved) = self.library.get(slug).cloned() {
                             saved.set_storage_image(&slot_id, path.display().to_string());
                             let _ = self.library.save_profile(&saved);
                         }
-                        self.status_message = format!("Inserted disc '{}'.", path.display());
+                        self.status_message = format!("Inserted '{}'.", path.display());
                     }
                     if let Some(ref mut st) = self.settings {
                         st.profile
@@ -2706,17 +2819,68 @@ impl AppController {
                     }
                 }
             }
+            (DialogId::CreateFloppyImage { slot }, DialogAnswer::Path(Some(path))) => {
+                if let Some(slot_id) = self.settings_ide_slot_id(slot) {
+                    if let Err(err) = create_raw_floppy_image(&path) {
+                        self.emit_error("Create Floppy Failed", err.to_string(), effects);
+                        return;
+                    }
+                    let slug = self.settings.as_ref().map(|s| s.profile.slug.clone());
+                    if let Some(ref slug) = slug
+                        && self.runtime.is_live(slug)
+                    {
+                        let read_only = self
+                            .settings
+                            .as_ref()
+                            .is_some_and(|s| s.profile.storage_read_only(&slot_id, false));
+                        if let Err(err) = self
+                            .runtime
+                            .insert_floppy_image(slug, &slot_id, &path, read_only)
+                        {
+                            self.emit_error("Insert Floppy Failed", err, effects);
+                            return;
+                        }
+                        if let Some(mut saved) = self.library.get(slug).cloned() {
+                            saved.set_storage_image(&slot_id, path.display().to_string());
+                            let _ = self.library.save_profile(&saved);
+                        }
+                    }
+                    if let Some(ref mut st) = self.settings {
+                        st.profile
+                            .set_storage_image(&slot_id, path.display().to_string());
+                    }
+                    self.status_message =
+                        format!("Created 1.44 MB floppy image '{}'.", path.display());
+                }
+            }
             (DialogId::PickNewDiskPath, DialogAnswer::Path(Some(path))) => {
                 if let Some(ref mut nd) = self.new_disk {
                     nd.path = path.display().to_string();
                 }
             }
-            (DialogId::HotInsertCdImage { slug, slot_id }, DialogAnswer::Path(Some(path))) => {
-                if self.runtime.is_live(&slug)
-                    && let Err(err) = self.runtime.insert_media_image(&slug, &slot_id, &path)
-                {
-                    self.emit_error("Insert Disc Failed", err, effects);
-                    return;
+            (
+                DialogId::HotInsertMedia {
+                    slug,
+                    slot_id,
+                    is_floppy,
+                },
+                DialogAnswer::Path(Some(path)),
+            ) => {
+                if self.runtime.is_live(&slug) {
+                    let res = if is_floppy {
+                        let read_only = self
+                            .library
+                            .get(&slug)
+                            .is_some_and(|p| p.storage_read_only(&slot_id, false));
+                        self.runtime
+                            .insert_floppy_image(&slug, &slot_id, &path, read_only)
+                    } else {
+                        self.runtime.insert_media_image(&slug, &slot_id, &path)
+                    };
+                    if let Err(err) = res {
+                        self.emit_error("Insert Media Failed", err, effects);
+                        return;
+                    }
                 }
                 if let Some(mut profile) = self.library.get(&slug).cloned() {
                     profile.set_storage_image(&slot_id, path.display().to_string());
@@ -2731,7 +2895,11 @@ impl AppController {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("disc image");
+                    .unwrap_or(if is_floppy {
+                        "floppy image"
+                    } else {
+                        "disc image"
+                    });
                 self.status_message = format!("Inserted '{name}' into {slot_id}.");
             }
             (DialogId::StartSwitchPcap(sw_id), DialogAnswer::Path(Some(path))) => {
@@ -2855,62 +3023,98 @@ impl AppController {
         let Some(slot_id) = self.settings_ide_slot_id(slot) else {
             return;
         };
-        let is_cdrom = self
+        let kind = match self
             .settings
             .as_ref()
             .and_then(|st| st.profile.slot_attachment(&slot_id))
-            .is_some_and(|a| a.device_id == ATAPI_CDROM_ID.0 || a.device_id == SCSI_CDROM_ID.0);
+            .map(|a| a.device_id.as_str())
+        {
+            Some(id) if id == FLOPPY_DRIVE_ID.0 => SummaryDriveKind::Floppy,
+            Some(id) if id == ATAPI_CDROM_ID.0 || id == SCSI_CDROM_ID.0 => {
+                SummaryDriveKind::Optical
+            }
+            _ => SummaryDriveKind::HardDisk,
+        };
         let initial_dir = self
             .settings
             .as_ref()
             .map(|st| self.library.vm_dir(&st.profile.slug));
-        if is_cdrom {
-            effects.push(Effect::PickFile {
-                id: DialogId::PickStorageImage {
-                    slot,
-                    is_cdrom: true,
-                },
-                title: "Select Optical Disc Image".to_owned(),
-                initial_dir,
-                filter_name: "Disc Images",
-                extensions: &["iso", "toast", "dmg", "img", "cdr"],
-            });
-        } else {
-            effects.push(Effect::PickFile {
-                id: DialogId::PickStorageImage {
-                    slot,
-                    is_cdrom: false,
-                },
-                title: "Select Raw Disk Image".to_owned(),
-                initial_dir,
-                filter_name: "Disk Images",
-                extensions: &["img", "raw", "dsk", "hda"],
-            });
+        match kind {
+            SummaryDriveKind::Floppy => {
+                effects.push(Effect::PickFile {
+                    id: DialogId::PickStorageImage { slot, kind },
+                    title: "Select 1.44 MB Floppy Image".to_owned(),
+                    initial_dir,
+                    filter_name: "Floppy Images",
+                    extensions: &["img", "dsk", "flp", "image"],
+                });
+            }
+            SummaryDriveKind::Optical => {
+                effects.push(Effect::PickFile {
+                    id: DialogId::PickStorageImage { slot, kind },
+                    title: "Select Optical Disc Image".to_owned(),
+                    initial_dir,
+                    filter_name: "Disc Images",
+                    extensions: &["iso", "toast", "dmg", "img", "cdr"],
+                });
+            }
+            SummaryDriveKind::HardDisk => {
+                effects.push(Effect::PickFile {
+                    id: DialogId::PickStorageImage { slot, kind },
+                    title: "Select Raw Disk Image".to_owned(),
+                    initial_dir,
+                    filter_name: "Disk Images",
+                    extensions: &["img", "raw", "dsk", "hda"],
+                });
+            }
         }
     }
 
     fn open_insert_cd_dialog(&self, slug: String, slot_id: String, effects: &mut Vec<Effect>) {
-        effects.push(Effect::PickFile {
-            id: DialogId::HotInsertCdImage { slug, slot_id },
-            title: "Insert Optical Disc Image".to_owned(),
-            initial_dir: None,
-            filter_name: "Disc Images",
-            extensions: &["iso", "toast", "dmg", "img", "cdr"],
-        });
+        let is_floppy = self
+            .library
+            .get(&slug)
+            .and_then(|p| p.slot_attachment(&slot_id))
+            .is_some_and(|a| a.device_id == FLOPPY_DRIVE_ID.0);
+        if is_floppy {
+            effects.push(Effect::PickFile {
+                id: DialogId::HotInsertMedia {
+                    slug,
+                    slot_id,
+                    is_floppy: true,
+                },
+                title: "Insert 1.44 MB Floppy Image".to_owned(),
+                initial_dir: None,
+                filter_name: "Floppy Images",
+                extensions: &["img", "dsk", "flp", "image"],
+            });
+        } else {
+            effects.push(Effect::PickFile {
+                id: DialogId::HotInsertMedia {
+                    slug,
+                    slot_id,
+                    is_floppy: false,
+                },
+                title: "Insert Optical Disc Image".to_owned(),
+                initial_dir: None,
+                filter_name: "Disc Images",
+                extensions: &["iso", "toast", "dmg", "img", "cdr"],
+            });
+        }
     }
 
     fn eject_cd_slot(&mut self, slug: &str, slot_id: &str, effects: &mut Vec<Effect>) {
         if self.runtime.is_live(slug)
             && let Err(err) = self.runtime.eject_media(slug, slot_id)
         {
-            self.emit_error("Eject Disc Failed", err, effects);
+            self.emit_error("Eject Media Failed", err, effects);
             return;
         }
         if let Some(mut profile) = self.library.get(slug).cloned() {
             profile.set_storage_image(slot_id, String::new());
             let _ = self.library.save_profile(&profile);
         }
-        self.status_message = format!("Ejected disc from {slot_id}.");
+        self.status_message = format!("Ejected media from {slot_id}.");
     }
 
     fn format_display_summary(&self, profile: &VmProfile) -> String {
@@ -2983,15 +3187,18 @@ fn build_summary_drives(profile: &VmProfile, vm_dir: &Path) -> Vec<SummaryDrive>
         .hardware
         .slots
         .iter()
-        .filter(|s| {
-            s.device_id == ATA_DISK_ID.0
-                || s.device_id == ATAPI_CDROM_ID.0
-                || s.device_id == SCSI_DISK_ID.0
-                || s.device_id == SCSI_CDROM_ID.0
-        })
-        .map(|slot| {
-            let is_cdrom = slot.device_id == ATAPI_CDROM_ID.0 || slot.device_id == SCSI_CDROM_ID.0;
+        .filter_map(|slot| {
+            let kind = if slot.device_id == FLOPPY_DRIVE_ID.0 {
+                SummaryDriveKind::Floppy
+            } else if slot.device_id == ATAPI_CDROM_ID.0 || slot.device_id == SCSI_CDROM_ID.0 {
+                SummaryDriveKind::Optical
+            } else if slot.device_id == ATA_DISK_ID.0 || slot.device_id == SCSI_DISK_ID.0 {
+                SummaryDriveKind::HardDisk
+            } else {
+                return None;
+            };
             let slot_label = match slot.slot_id.as_str() {
+                "floppy-0" => "Floppy 0",
                 "ide0-master" => "IDE0 Master",
                 "ide0-slave" => "IDE0 Slave",
                 "ide1-master" => "IDE1 Master",
@@ -3008,19 +3215,19 @@ fn build_summary_drives(profile: &VmProfile, vm_dir: &Path) -> Vec<SummaryDrive>
             .to_owned();
             let raw = profile.storage_image_raw(&slot.slot_id).trim();
             if raw.is_empty() {
-                SummaryDrive {
+                Some(SummaryDrive {
                     slot_id: slot.slot_id.clone(),
                     slot_label,
-                    is_cdrom,
-                    media_name: if is_cdrom {
-                        "Empty tray".to_owned()
-                    } else {
-                        "Unassigned".to_owned()
+                    kind,
+                    media_name: match kind {
+                        SummaryDriveKind::Floppy => "No disk".to_owned(),
+                        SummaryDriveKind::Optical => "Empty tray".to_owned(),
+                        SummaryDriveKind::HardDisk => "Unassigned".to_owned(),
                     },
                     detail: None,
                     tone: StatusTone::Neutral,
                     has_media: false,
-                }
+                })
             } else {
                 let media_name = Path::new(raw)
                     .file_name()
@@ -3032,15 +3239,15 @@ fn build_summary_drives(profile: &VmProfile, vm_dir: &Path) -> Vec<SummaryDrive>
                     Some(m) if m.is_file() => (Some(format_bytes(m.len())), StatusTone::Ok),
                     _ => (Some("Missing".to_owned()), StatusTone::Error),
                 };
-                SummaryDrive {
+                Some(SummaryDrive {
                     slot_id: slot.slot_id.clone(),
                     slot_label,
-                    is_cdrom,
+                    kind,
                     media_name,
                     detail,
                     tone,
                     has_media: true,
-                }
+                })
             }
         })
         .collect()
@@ -3260,10 +3467,34 @@ mod tests {
             FieldValue::Index(2), // Apple Multiple Scan 17"
         ));
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Storage));
-        assert_eq!(ctrl.settings_sections().len(), 11);
+        assert_eq!(ctrl.settings_sections().len(), 12);
+        // Create a blank 1.44 MB floppy image on slot index 0 (floppy-0).
+        let new_floppy = root.join("test-floppy.img");
+        let eff = ctrl.apply(AppAction::SettingsFieldAction(
+            FieldActionId::NewFloppyImage(0),
+        ));
+        let floppy_save = eff
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::SaveFile { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("NewFloppyImage must open SaveFile dialog");
+        let _ = ctrl.apply(AppAction::DialogResult(
+            floppy_save,
+            DialogAnswer::Path(Some(new_floppy.clone())),
+        ));
+        assert_eq!(
+            fs::metadata(&new_floppy).unwrap().len(),
+            rustyppc_devices::storage::swim3::FLOPPY_HD_SIZE_BYTES
+        );
+        // Eject the floppy image before saving so the removable-drives test below starts empty.
+        let _ = ctrl.apply(AppAction::SettingsFieldAction(
+            FieldActionId::EjectDiscImage(0),
+        ));
         let new_disk = root.join("test-hdd.img");
         let eff = ctrl.apply(AppAction::SettingsFieldAction(FieldActionId::NewDiskImage(
-            0,
+            1,
         )));
         assert!(eff.contains(&Effect::OpenSubWindow(SubWindow::NewDiskDialog)));
         let _ = ctrl.apply(AppAction::NewDiskFieldChanged(
@@ -3277,14 +3508,14 @@ mod tests {
         let eff = ctrl.apply(AppAction::NewDiskCreate);
         assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::NewDiskDialog)));
         assert!(new_disk.is_file());
-        // Attach a SCSI-2 disk on slot index 4 (scsi-0) via New Disk dialog.
+        // Attach a SCSI-2 disk on slot index 5 (scsi-0) via New Disk dialog.
         let _ = ctrl.apply(AppAction::SettingsFieldChanged(
-            FieldId::StorageDevice(4),
+            FieldId::StorageDevice(5),
             FieldValue::Index(1),
         ));
         let scsi_disk = root.join("test-scsi0.img");
         let _ = ctrl.apply(AppAction::SettingsFieldAction(FieldActionId::NewDiskImage(
-            4,
+            5,
         )));
         let _ = ctrl.apply(AppAction::NewDiskFieldChanged(
             FieldId::NewDiskPath,
@@ -3319,12 +3550,25 @@ mod tests {
             ctrl.selected_profile().unwrap().storage_image_raw("scsi-0"),
             scsi_disk.display().to_string()
         );
-        let led_labels: Vec<&str> = ctrl.status_bar().leds.iter().map(|l| l.label).collect();
+        let status_leds = ctrl.status_bar().leds;
+        let led_labels: Vec<&str> = status_leds.iter().map(|l| l.label).collect();
         assert_eq!(led_labels, vec!["HDD", "CD", "FDD", "NET", "GDB"]);
+        let led_clicks: Vec<Option<CommandId>> = status_leds.iter().map(|l| l.on_click).collect();
+        assert_eq!(
+            led_clicks,
+            vec![
+                None,
+                Some(CommandId::InsertCdImage),
+                Some(CommandId::InsertFloppyImage),
+                Some(CommandId::OpenVmSettings),
+                Some(CommandId::ToggleGdbServer),
+            ]
+        );
         match ctrl.right_pane() {
             RightPaneView::Summary(sum) => {
                 assert_eq!(sum.display_summary, "ATI 3D RAGE PRO · 4 MiB · MS 17\"");
-                assert_eq!(sum.drives.len(), 3);
+                assert_eq!(sum.drives.len(), 4);
+                assert!(sum.drives.iter().any(|d| d.slot_label == "Floppy 0"));
                 assert!(sum.drives.iter().any(|d| d.slot_label == "SCSI ID 0"));
             }
             other => panic!("expected Summary view, got {other:?}"),
@@ -3387,11 +3631,34 @@ mod tests {
             ctrl.library.save_profile(&prof).unwrap();
         }
         let drives = ctrl.selected_removable_drives();
-        assert_eq!(drives.len(), 2);
-        assert_eq!(drives[0].slot_id, "ide1-master");
-        assert_eq!(drives[1].slot_id, "scsi-3");
+        assert_eq!(drives.len(), 3);
+        assert_eq!(drives[0].slot_id, "floppy-0");
+        assert_eq!(drives[1].slot_id, "ide1-master");
+        assert_eq!(drives[2].slot_id, "scsi-3");
         assert!(drives[0].media_name.is_none());
         assert!(drives[1].media_name.is_none());
+        assert!(drives[2].media_name.is_none());
+
+        let flp_path = root.join("boot.img");
+        create_raw_floppy_image(&flp_path).unwrap();
+        let eff = ctrl.apply(AppAction::InsertMediaSlot("floppy-0".to_owned()));
+        let flp_pick = eff
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::PickFile { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("InsertMediaSlot(floppy-0) must open PickFile dialog");
+        let _ = ctrl.apply(AppAction::DialogResult(
+            flp_pick,
+            DialogAnswer::Path(Some(flp_path.clone())),
+        ));
+        assert_eq!(
+            ctrl.selected_removable_drives()[0].media_name.as_deref(),
+            Some("boot.img")
+        );
+        let _ = ctrl.apply(AppAction::EjectMediaSlot("floppy-0".to_owned()));
+        assert!(ctrl.selected_removable_drives()[0].media_name.is_none());
 
         let eff = ctrl.apply(AppAction::InsertMediaSlot("scsi-3".to_owned()));
         let scsi_pick = eff
@@ -3406,10 +3673,10 @@ mod tests {
             DialogAnswer::Path(Some(iso_path.clone())),
         ));
         let drives = ctrl.selected_removable_drives();
-        assert!(drives[0].media_name.is_none());
-        assert_eq!(drives[1].media_name.as_deref(), Some("test.iso"));
+        assert!(drives[1].media_name.is_none());
+        assert_eq!(drives[2].media_name.as_deref(), Some("test.iso"));
         let _ = ctrl.apply(AppAction::EjectMediaSlot("scsi-3".to_owned()));
-        assert!(ctrl.selected_removable_drives()[1].media_name.is_none());
+        assert!(ctrl.selected_removable_drives()[2].media_name.is_none());
 
         // Clone VM creates a second independent entry.
         let _ = ctrl.apply(AppAction::Command(CommandId::DuplicateMachine));

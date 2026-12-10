@@ -7,7 +7,7 @@
 use rustyppc_debug::trace::{TraceLevel, TraceSubsystem};
 use rustyppc_ui::core::controller::{
     AppController, CommandId, LiveDisplayModel, MachineSummary, RightPaneView, SidebarRow,
-    StatusBarModel, ToolbarItem,
+    StatusBarModel, SummaryDriveKind, ToolbarItem,
 };
 use rustyppc_ui::core::dock::{
     DockDropPreview, DockDropTarget, DockPanelId, DockRect, DockSide, SolvedDock, SolvedDockZone,
@@ -1049,10 +1049,10 @@ fn render_storage_card(
         canvas.fill_rounded_rect(row_rect, 6.0, palette.bg_control.d2d_alpha(0.65));
         canvas.stroke_rounded_rect(row_rect, 6.0, 1.0, palette.border.d2d());
 
-        let glyph = if drive.is_cdrom {
-            "\u{E958}"
-        } else {
-            "\u{EDA2}"
+        let glyph = match drive.kind {
+            SummaryDriveKind::Optical => "\u{E958}",
+            SummaryDriveKind::Floppy => "\u{E74E}",
+            SummaryDriveKind::HardDisk => "\u{EDA2}",
         };
         let icon_color = if drive.has_media {
             palette.text_primary
@@ -1079,9 +1079,14 @@ fn render_storage_card(
             palette.text_muted.d2d(),
         );
 
-        // Right-aligned quick action(s) for CD-ROM rows.
+        // Right-aligned quick action(s) for removable drives (optical and floppy).
         let mut right_edge = row_rect.right() - 10.0;
-        if drive.is_cdrom {
+        if drive.kind != SummaryDriveKind::HardDisk {
+            let (eject_tip, insert_tip) = if drive.kind == SummaryDriveKind::Floppy {
+                ("Eject floppy disk", "Insert 1.44 MB floppy image")
+            } else {
+                ("Eject optical disc", "Insert optical disc image")
+            };
             if drive.has_media {
                 let eject_w = 40.0;
                 draw_inline_target_link(
@@ -1092,7 +1097,7 @@ fn render_storage_card(
                     "Eject",
                     HitTarget::EjectMediaSlot(drive.slot_id.clone()),
                     true,
-                    "Eject optical disc",
+                    eject_tip,
                     layout,
                 );
                 right_edge -= eject_w + 6.0;
@@ -1106,7 +1111,7 @@ fn render_storage_card(
                 "Insert...",
                 HitTarget::InsertMediaSlot(drive.slot_id.clone()),
                 true,
-                "Insert optical disc image",
+                insert_tip,
                 layout,
             );
             right_edge -= ins_w + 6.0;
@@ -2347,13 +2352,15 @@ fn render_status_bar(
     for led in status.leds.iter().rev() {
         let led_rect = RectF::new(led_right - led_w, led_y, led_w, led_h);
         let clickable = led.on_click.is_some();
-        let target = led.on_click.map(|cmd| HitTarget::StatusLed {
-            label: led.label,
-            cmd,
-        });
-        let hot = target
-            .as_ref()
-            .is_some_and(|t| pointer.hovered.as_ref() == Some(t));
+        let hit_target = led
+            .on_click
+            .map_or(HitTarget::StatusIndicator(led.label), |cmd| {
+                HitTarget::StatusLed {
+                    label: led.label,
+                    cmd,
+                }
+            });
+        let hot = pointer.hovered.as_ref() == Some(&hit_target);
 
         let bg = if hot {
             palette.bg_hover
@@ -2399,16 +2406,11 @@ fn render_status_bar(
             },
         );
 
-        let hit_target = target.unwrap_or(HitTarget::StatusIndicator(led.label));
         layout.hits.push(HitRegion {
             rect: led_rect,
             target: hit_target,
             enabled: clickable,
-            cursor: if clickable {
-                CursorKind::Hand
-            } else {
-                CursorKind::Arrow
-            },
+            cursor: CursorKind::Hand,
             tooltip: Some(led.tooltip.clone()),
         });
         led_right -= led_w + led_gap;

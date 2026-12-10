@@ -13,7 +13,7 @@ use rustyppc_machine::catalog::device::{
 };
 use rustyppc_machine::catalog::machine::{MachineCatalog, MachineDescriptor, SlotDescriptor};
 use rustyppc_machine::catalog::storage::{
-    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+    ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
 use rustyppc_machine::validate::validate_spec;
 use rustyppc_vmm::net::switch::SwitchInfo;
@@ -104,6 +104,7 @@ pub enum FieldActionId {
     StopSwitchPcap,
     GenerateMacAddress,
     NewDiskImage(u8),
+    NewFloppyImage(u8),
     EjectDiscImage(u8),
 }
 
@@ -1050,6 +1051,80 @@ pub fn build_settings_sections(
                 .enumerate()
                 .map(|(idx, slot)| {
                     let slot_idx = idx as u8;
+                    let attached = draft.slot_attachment(slot.id);
+                    let dev_id = attached.map(|a| a.device_id.as_str());
+                    let raw_img = draft.storage_image_raw(slot.id).to_owned();
+                    let resolved_img = resolve_profile_path(&raw_img, &vm_dir);
+
+                    if slot.bus == BusKind::FLOPPY {
+                        let selected_kind = usize::from(dev_id == Some(FLOPPY_DRIVE_ID.0));
+                        let mut fields = vec![FormField {
+                            id: FieldId::StorageDevice(slot_idx),
+                            label: "Device",
+                            help: "",
+                            enabled: hw_enabled,
+                            kind: FieldKind::Select {
+                                options: vec![
+                                    SelectOption {
+                                        value: String::new(),
+                                        label: "Empty".to_owned(),
+                                        subtitle: None,
+                                    },
+                                    SelectOption {
+                                        value: FLOPPY_DRIVE_ID.0.to_owned(),
+                                        label: "1.44 MB Floppy Drive".to_owned(),
+                                        subtitle: None,
+                                    },
+                                ],
+                                selected: selected_kind,
+                            },
+                        }];
+
+                        if selected_kind == 1 {
+                            let status = storage_image_status(resolved_img.as_deref(), "No disk");
+                            let has_disk = !raw_img.trim().is_empty();
+                            fields.push(FormField {
+                                id: FieldId::StorageImage(slot_idx),
+                                label: "Floppy Image",
+                                help: "",
+                                enabled: Enabled::Yes,
+                                kind: FieldKind::PathPicker {
+                                    value: raw_img.clone(),
+                                    placeholder: "No disk — pick .img / .dsk / .flp...",
+                                    browse_label: "Browse...",
+                                    secondary_action: Some(if has_disk {
+                                        FieldAction {
+                                            id: FieldActionId::EjectDiscImage(slot_idx),
+                                            label: "Eject",
+                                            enabled: Enabled::Yes,
+                                        }
+                                    } else {
+                                        FieldAction {
+                                            id: FieldActionId::NewFloppyImage(slot_idx),
+                                            label: "New...",
+                                            enabled: Enabled::Yes,
+                                        }
+                                    }),
+                                    status: Some(status),
+                                },
+                            });
+                            fields.push(FormField {
+                                id: FieldId::StorageReadOnly(slot_idx),
+                                label: "Write-protected",
+                                help: "",
+                                enabled: Enabled::Yes,
+                                kind: FieldKind::Checkbox {
+                                    checked: draft.storage_read_only(slot.id, false),
+                                },
+                            });
+                        }
+
+                        return FormSection {
+                            title: slot.label,
+                            fields,
+                        };
+                    }
+
                     let is_scsi = slot.bus == BusKind::SCSI;
                     let (disk_id, disk_label, cd_id, cd_label) = if is_scsi {
                         (
@@ -1066,8 +1141,6 @@ pub fn build_settings_sections(
                             "ATAPI CD-ROM Drive",
                         )
                     };
-                    let attached = draft.slot_attachment(slot.id);
-                    let dev_id = attached.map(|a| a.device_id.as_str());
                     let selected_kind = match dev_id {
                         Some(id) if id == disk_id => 1,
                         Some(id) if id == cd_id => 2,
@@ -1100,11 +1173,9 @@ pub fn build_settings_sections(
                         },
                     }];
 
-                    let raw_img = draft.storage_image_raw(slot.id).to_owned();
-                    let resolved_img = resolve_profile_path(&raw_img, &vm_dir);
-
                     if selected_kind == 1 {
-                        let status = storage_image_status(resolved_img.as_deref(), false);
+                        let status =
+                            storage_image_status(resolved_img.as_deref(), "Not configured");
                         fields.push(FormField {
                             id: FieldId::StorageImage(slot_idx),
                             label: "Disk Image",
@@ -1132,7 +1203,7 @@ pub fn build_settings_sections(
                             },
                         });
                     } else if selected_kind == 2 {
-                        let status = storage_image_status(resolved_img.as_deref(), true);
+                        let status = storage_image_status(resolved_img.as_deref(), "Empty tray");
                         fields.push(FormField {
                             id: FieldId::StorageImage(slot_idx),
                             label: "Disc Image",
@@ -1306,6 +1377,7 @@ pub fn build_settings_sections(
                 .filter(|slot| {
                     slot.bus != BusKind::IDE
                         && slot.bus != BusKind::SCSI
+                        && slot.bus != BusKind::FLOPPY
                         && slot.bus != BusKind::ONBOARD
                 })
                 .map(|slot| {
@@ -1654,11 +1726,11 @@ pub fn validate_new_disk_draft(draft: &NewDiskDraft) -> FormValidation {
     }
 }
 
-/// Returns all internal storage slots (`IDE` and `SCSI`) declared by `desc` in board order.
+/// Returns all internal storage slots (`FLOPPY`, `IDE`, and `SCSI`) declared by `desc` in board order.
 pub fn storage_slots(desc: &MachineDescriptor) -> Vec<&'static SlotDescriptor> {
     desc.slots
         .iter()
-        .filter(|s| s.bus == BusKind::IDE || s.bus == BusKind::SCSI)
+        .filter(|s| s.bus == BusKind::FLOPPY || s.bus == BusKind::IDE || s.bus == BusKind::SCSI)
         .collect()
 }
 
@@ -1693,15 +1765,11 @@ pub fn enum_param_choices(
     Some((values, default))
 }
 
-fn storage_image_status(path: Option<&Path>, is_cdrom: bool) -> FieldStatus {
+fn storage_image_status(path: Option<&Path>, empty_label: &str) -> FieldStatus {
     let Some(p) = path else {
         return FieldStatus {
             tone: StatusTone::Neutral,
-            text: if is_cdrom {
-                "Empty tray".to_owned()
-            } else {
-                "Not configured".to_owned()
-            },
+            text: empty_label.to_owned(),
         };
     };
     match fs::metadata(p) {

@@ -87,6 +87,7 @@ pub const fn cmd_to_id(cmd: CommandId) -> usize {
         CommandId::DuplicateMachine => 2018,
         CommandId::RevealMachineFolder => 2019,
         CommandId::DeleteMachine => 2020,
+        CommandId::InsertFloppyImage => 2021,
 
         CommandId::ScaleFit => 3001,
         CommandId::ScaleActual => 3002,
@@ -136,6 +137,7 @@ pub const fn id_to_cmd(id: u32) -> Option<CommandId> {
         2018 => Some(CommandId::DuplicateMachine),
         2019 => Some(CommandId::RevealMachineFolder),
         2020 => Some(CommandId::DeleteMachine),
+        2021 => Some(CommandId::InsertFloppyImage),
 
         3001 => Some(CommandId::ScaleFit),
         3002 => Some(CommandId::ScaleActual),
@@ -185,6 +187,7 @@ pub const fn command_label(cmd: CommandId) -> &'static str {
         CommandId::Screenshot => "Save Screenshot...",
         CommandId::InsertCdImage => "Insert Disc Image...",
         CommandId::EjectCd => "Eject Disc",
+        CommandId::InsertFloppyImage => "Insert Floppy Image...",
         CommandId::ScaleFit => "Fit to Window",
         CommandId::ScaleActual => "Actual Size (1x)",
         CommandId::ScaleDouble => "Double Size (2x)",
