@@ -82,8 +82,10 @@ impl IrqBank {
 
     fn set_level(&self, bit: u32, high: bool) {
         if high {
-            self.levels.fetch_or(bit, Ordering::AcqRel);
-            self.events.fetch_or(bit, Ordering::AcqRel);
+            let prev = self.levels.fetch_or(bit, Ordering::AcqRel);
+            if (prev & bit) == 0 {
+                self.events.fetch_or(bit, Ordering::AcqRel);
+            }
         } else {
             self.levels.fetch_and(!bit, Ordering::AcqRel);
             if (self.level_mask & bit) != 0 {
@@ -93,10 +95,27 @@ impl IrqBank {
     }
 
     fn pulse(&self, bit: u32) {
+        // On Apple Heathrow, edge/DBDMA interrupt latches (IRQ 0..=11) are visible in both
+        // `EVENTS` and `LEVELS` until explicitly acknowledged via a per-bit `CLEAR` write;
+        // Classic Mac OS's `heathrow-ata` driver polls `LOW_LEVELS` for DBDMA completion.
+        if (self.level_mask & bit) == 0 {
+            self.levels.fetch_or(bit, Ordering::AcqRel);
+        }
         self.events.fetch_or(bit, Ordering::AcqRel);
     }
 
     fn clear_events(&self, w1c: u32) {
+        // Bit 31 (`0x8000_0000`) is Heathrow's master interrupt clear (`INT_MCLR`): it clears
+        // all latched event bits without clearing `LEVELS` or re-latching still-asserted lines,
+        // deasserting CPU `INT#` while preserving `LEVELS` for driver handlers.
+        if (w1c & 0x8000_0000) != 0 {
+            self.events.store(0, Ordering::Release);
+            return;
+        }
+        let edge_clear = w1c & !self.level_mask;
+        if edge_clear != 0 {
+            self.levels.fetch_and(!edge_clear, Ordering::AcqRel);
+        }
         let levels = self.levels.load(Ordering::Acquire) & self.level_mask;
         let _ = self
             .events
@@ -420,5 +439,45 @@ mod tests {
         assert_eq!(pic.acknowledge(CpuId(0)), Some(line::BMAC_TX));
         pic.lower(line::BMAC_TX);
         assert!(!pic.is_pending_for(CpuId(0)));
+    }
+
+    #[test]
+    fn int_mclr_rising_edge_and_edge_level_latch_behave_accurately() {
+        let pic = HeathrowIrq::new();
+
+        // Raise level-triggered IDE0 (IRQ 13) and unmask it.
+        pic.raise(line::IDE0);
+        pic.write_reg(0x24, AccessSize::U32, 1 << 13).unwrap();
+        assert!(pic.is_pending_for(CpuId(0)));
+
+        // Master clear (bit 31, INT_MCLR) clears EVENTS and CPU INT# while keeping LEVELS set.
+        pic.write_reg(0x28, AccessSize::U32, 0x8000_0000).unwrap();
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 13);
+        assert!(!pic.is_pending_for(CpuId(0)));
+
+        // Re-asserting an already-high level line does not re-latch EVENTS until a 0->1 edge.
+        pic.raise(line::IDE0);
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
+        assert!(!pic.is_pending_for(CpuId(0)));
+        pic.lower(line::IDE0);
+        pic.raise(line::IDE0);
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 1 << 13);
+        assert!(pic.is_pending_for(CpuId(0)));
+        pic.lower(line::IDE0);
+
+        // Edge/DBDMA pulse (IRQ 2) latches both EVENTS and LEVELS until cleared per-bit.
+        pic.pulse(IrqId(2));
+        assert_eq!(
+            pic.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 2),
+            1 << 2
+        );
+        assert_eq!(
+            pic.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << 2),
+            1 << 2
+        );
+        pic.write_reg(0x28, AccessSize::U32, 1 << 2).unwrap();
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 2), 0);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << 2), 0);
     }
 }
