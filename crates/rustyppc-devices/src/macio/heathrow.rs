@@ -13,6 +13,7 @@
 //! - `0x13000..=0x13FFF`: `Z85C30` ESCC `MacRISC` 16-byte stride (`+0x00` B ctrl, `+0x10` B data,
 //!   `+0x20` A ctrl, `+0x30` A data)
 //! - `0x14000..=0x14FFF`: `Screamer` / `AWACS` audio codec ([`ScreamerAudio`], `IRQ 17`, `DBDMA` Ch 8/9)
+//! - `0x15000..=0x15FFF`: `SWIM3` 1.44 MB MFM floppy controller ([`Swim3`], `IRQ 19`, `DBDMA` Ch 1)
 //! - `0x16000..=0x17FFF`: `VIA1` + Apple `Cuda` ([`ViaCuda`]) with 512-byte register stride
 //! - `0x19000..=0x19FFF`: `ENET_ROM` 16-byte-strided bit-reversed station MAC address ROM
 //! - `0x20000..=0x20FFF`: Internal `IDE0` channel ([`AppleIdeChannel`], `IRQ 13`, `DBDMA` Ch 11)
@@ -21,10 +22,6 @@
 //!
 //! # Unimplemented Hardware Scope
 //!
-//! The following internal Heathrow functional blocks currently decode as zero-returning stubs
-//! (writes ignored) so firmware device probing completes without bus faults:
-//!
-//! - **`SWIM3` floppy controller** (`0x15000..=0x15FFF`): Internal floppy drive interface.
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
 //!   for readback without gating clocks or holding sub-cells in reset.
 
@@ -53,12 +50,19 @@ use crate::pmu::PowerSink;
 use crate::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE, ViaCuda};
 use crate::serial::z8530::{Channel, Z8530};
 use crate::serial::{NullSerial, SerialBackend};
+use crate::storage::BlockBackend;
 use crate::storage::apple_ide::{AppleIdeChannel, IDE_CMD_LATENCY_NS, IdeDevice};
 use crate::storage::mesh::MeshScsi;
 use crate::storage::scsi::{SCSI_MAX_TARGETS, ScsiDevice};
+use crate::storage::swim3::{SWIM3_DMA_LATENCY_NS, Swim3};
 
 /// Virtual-time delay (20 µs) between arming MESH DBDMA Ch 0 and executing its descriptor ring.
 const MESH_DMA_LATENCY_NS: u64 = 20_000;
+
+/// Read-only Heathrow `MBCR` Media Bay ID nibble mask (bits `15:12` of little-endian `MBCR`).
+const MBCR_ID_MASK_LE: u32 = 0x0000_F000;
+/// Default desktop Gossamer `MBCR` strap (`MB_ID = 0x7`, no media bay module present).
+const DEFAULT_MBCR_LE: u32 = 0x0000_7000;
 
 /// Standard PCI slot for Apple Heathrow on Gossamer (`00:10.0`).
 pub const HEATHROW_PCI_ADDR: PciAddress = PciAddress {
@@ -89,6 +93,8 @@ pub mod offset {
     pub const ESCC_END: u64 = 0x1_3FFF;
     pub const AUDIO_START: u64 = 0x1_4000;
     pub const AUDIO_END: u64 = 0x1_4FFF;
+    pub const SWIM3_START: u64 = 0x1_5000;
+    pub const SWIM3_END: u64 = 0x1_5FFF;
     pub const VIA1_START: u64 = 0x1_6000;
     pub const VIA1_END: u64 = 0x1_7FFF;
     pub const ENET_ROM_START: u64 = 0x1_9000;
@@ -152,6 +158,7 @@ pub struct HeathrowConfig {
     pub ide0_drives: [Option<IdeDevice>; 2],
     pub ide1_drives: [Option<IdeDevice>; 2],
     pub scsi_targets: [Option<ScsiDevice>; SCSI_MAX_TARGETS],
+    pub floppy_media: Option<Box<dyn BlockBackend>>,
     pub audio_sink: Option<Arc<dyn AudioSink>>,
     pub net_backend: Box<dyn NetBackend>,
     pub mac_address: [u8; 6],
@@ -175,6 +182,7 @@ impl HeathrowConfig {
             ide0_drives: [None, None],
             ide1_drives: [None, None],
             scsi_targets: std::array::from_fn(|_| None),
+            floppy_media: None,
             audio_sink: None,
             net_backend: Box::new(NullNet),
             mac_address: DEFAULT_MAC_ADDRESS,
@@ -200,6 +208,8 @@ pub struct Heathrow {
     scc: Z8530,
     audio: ScreamerAudio,
     audio_dma_deadline: [Option<VirtTime>; 2],
+    swim3: Arc<Mutex<Swim3>>,
+    swim3_dma_deadline: Option<VirtTime>,
     via_cuda: ViaCuda,
     ide0: Arc<Mutex<AppleIdeChannel>>,
     ide1: Arc<Mutex<AppleIdeChannel>>,
@@ -275,6 +285,12 @@ impl Heathrow {
         let mut audio =
             ScreamerAudio::new(Some(Arc::clone(&irq_sink)), line::AUDIO, cfg.audio_sink);
         audio.set_trace(Arc::clone(&cfg.trace));
+        let swim3 = Arc::new(Mutex::new(Swim3::new(
+            cfg.floppy_media,
+            line::SWIM3,
+            Arc::clone(&irq_sink),
+            Arc::clone(&cfg.trace),
+        )));
         let mut ide0 =
             AppleIdeChannel::new(0, cfg.ide0_drives, Some(Arc::clone(&irq_sink)), line::IDE0);
         ide0.set_trace(Arc::clone(&cfg.trace));
@@ -289,7 +305,7 @@ impl Heathrow {
         Self {
             config,
             now: VirtTime::ZERO,
-            mbcr: 0,
+            mbcr: DEFAULT_MBCR_LE,
             fcr: 0,
             aux_fcr: 0,
             irq: cfg.irq,
@@ -302,6 +318,8 @@ impl Heathrow {
             scc,
             audio,
             audio_dma_deadline: [None, None],
+            swim3,
+            swim3_dma_deadline: None,
             via_cuda,
             ide0: Arc::new(Mutex::new(ide0)),
             ide1: Arc::new(Mutex::new(ide1)),
@@ -339,6 +357,10 @@ impl Heathrow {
         Arc::clone(&self.mesh)
     }
 
+    pub fn swim3_handle(&self) -> Arc<Mutex<Swim3>> {
+        Arc::clone(&self.swim3)
+    }
+
     fn is_audio_channel_runnable(&self, channel_idx: usize) -> bool {
         let Some(ch) = self.dbdma.channel(channel_idx) else {
             return false;
@@ -374,6 +396,11 @@ impl Heathrow {
         let deferred = match channel_idx {
             dbdma_channel::MESH_SCSI => {
                 let mut target = self.mesh.lock().unwrap();
+                ch.step(dma.as_ref(), &mut *target, self.now);
+                Vec::new()
+            }
+            dbdma_channel::SWIM3 => {
+                let mut target = self.swim3.lock().unwrap();
                 ch.step(dma.as_ref(), &mut *target, self.now);
                 Vec::new()
             }
@@ -576,6 +603,12 @@ impl PciDevice for Heathrow {
             offset::AUDIO_START..=offset::AUDIO_END => {
                 self.audio.read(offset - offset::AUDIO_START, size)
             }
+            offset::SWIM3_START..=offset::SWIM3_END => Ok(u64::from(
+                self.swim3
+                    .lock()
+                    .unwrap()
+                    .read(offset - offset::SWIM3_START, self.now),
+            )),
             offset::NVRAM_START..=offset::NVRAM_END => {
                 let rel = offset - offset::NVRAM_START;
                 debug_assert!(rel < NVRAM_WINDOW_SIZE);
@@ -601,6 +634,7 @@ impl PciDevice for Heathrow {
             0x0_0034..=0x0_0037 => {
                 let prev = self.mbcr;
                 write_le_word(&mut self.mbcr, offset, size, value)?;
+                self.mbcr = (self.mbcr & !MBCR_ID_MASK_LE) | DEFAULT_MBCR_LE;
                 if self.mbcr != prev
                     && self
                         .trace
@@ -721,6 +755,10 @@ impl PciDevice for Heathrow {
                             self.mesh_dma_deadline =
                                 Some(self.now.saturating_add(MESH_DMA_LATENCY_NS));
                         }
+                        dbdma_channel::SWIM3 => {
+                            self.swim3_dma_deadline =
+                                Some(self.now.saturating_add(SWIM3_DMA_LATENCY_NS));
+                        }
                         dbdma_channel::IDE0 => {
                             self.ide_dma_deadline[0] =
                                 Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
@@ -765,6 +803,17 @@ impl PciDevice for Heathrow {
                 self.audio.set_now(self.now);
                 self.audio.write(offset - offset::AUDIO_START, size, value)
             }
+            offset::SWIM3_START..=offset::SWIM3_END => {
+                let dma_ready = {
+                    let mut swim3 = self.swim3.lock().unwrap();
+                    swim3.write(offset - offset::SWIM3_START, value as u8, self.now);
+                    swim3.is_dma_ready()
+                };
+                if dma_ready {
+                    self.swim3_dma_deadline = Some(self.now.saturating_add(SWIM3_DMA_LATENCY_NS));
+                }
+                Ok(())
+            }
             offset::VIA1_START..=offset::VIA1_END => {
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
                 self.via_cuda.write_reg(reg_idx, value as u8, self.now);
@@ -808,7 +857,7 @@ impl PciDevice for Heathrow {
         if hard {
             self.now = VirtTime::ZERO;
         }
-        self.mbcr = 0;
+        self.mbcr = DEFAULT_MBCR_LE;
         self.fcr = 0;
         self.aux_fcr = 0;
         self.irq.reset_shared();
@@ -820,6 +869,8 @@ impl PciDevice for Heathrow {
         self.scc.reset();
         self.audio.reset(hard);
         self.audio_dma_deadline = [None, None];
+        self.swim3.lock().unwrap().reset();
+        self.swim3_dma_deadline = None;
         self.via_cuda.reset(self.now);
         self.ide0.lock().unwrap().reset();
         self.ide1.lock().unwrap().reset();
@@ -847,12 +898,20 @@ impl PciDevice for Heathrow {
         }
         self.ide0.lock().unwrap().tick(now);
         self.ide1.lock().unwrap().tick(now);
+        self.swim3.lock().unwrap().tick(now);
         if self
             .mesh_dma_deadline
             .is_some_and(|deadline| now >= deadline)
         {
             self.mesh_dma_deadline = None;
             self.step_dbdma_channel(dbdma_channel::MESH_SCSI);
+        }
+        if self
+            .swim3_dma_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.swim3_dma_deadline = None;
+            self.step_dbdma_channel(dbdma_channel::SWIM3);
         }
         if self.ide_dma_deadline[0].is_some_and(|deadline| now >= deadline) {
             self.ide_dma_deadline[0] = None;
@@ -878,6 +937,8 @@ impl PciDevice for Heathrow {
         let candidates = [
             self.via_cuda.next_deadline(now),
             self.mesh_dma_deadline,
+            self.swim3.lock().unwrap().next_deadline(now),
+            self.swim3_dma_deadline,
             self.bmac_tx_dma_deadline,
             self.ide0.lock().unwrap().next_deadline(now),
             self.ide1.lock().unwrap().next_deadline(now),
@@ -926,6 +987,11 @@ impl Snapshotable for Heathrow {
         for deadline in self.audio_dma_deadline {
             writer.write_u64(deadline.map_or(u64::MAX, VirtTime::as_nanos))?;
         }
+        let swim3 = self.swim3.lock().unwrap();
+        writer.write_u32(swim3.snapshot_version())?;
+        swim3.save_state(writer)?;
+        drop(swim3);
+        writer.write_u64(self.swim3_dma_deadline.map_or(u64::MAX, VirtTime::as_nanos))?;
         writer.write_u32(self.via_cuda.snapshot_version())?;
         self.via_cuda.save_state(writer)?;
         let ide0 = self.ide0.lock().unwrap();
@@ -980,6 +1046,11 @@ impl Snapshotable for Heathrow {
             let ns = reader.read_u64()?;
             *slot = (ns != u64::MAX).then(|| VirtTime::from_nanos(ns));
         }
+        let swim3_ver = reader.read_u32()?;
+        self.swim3.lock().unwrap().load_state(swim3_ver, reader)?;
+        let swim3_dma_ns = reader.read_u64()?;
+        self.swim3_dma_deadline =
+            (swim3_dma_ns != u64::MAX).then(|| VirtTime::from_nanos(swim3_dma_ns));
         let via_ver = reader.read_u32()?;
         self.via_cuda.load_state(via_ver, reader)?;
         let ide0_ver = reader.read_u32()?;
@@ -1794,5 +1865,90 @@ mod tests {
         let high_events = irq.read_reg(0x10, AccessSize::U32).unwrap() as u32;
         assert_ne!(high_events & (1 << 0), 0); // IRQ 32 BMAC_TX_DMA
         assert_ne!(high_events & (1 << 1), 0); // IRQ 33 BMAC_RX_DMA
+    }
+
+    #[test]
+    fn swim3_dbdma_ch1_reads_floppy_sector_into_ram() {
+        use crate::storage::MemoryBlock;
+        use crate::storage::swim3::{
+            FLOPPY_HD_SIZE_BYTES, FLOPPY_SECTOR_SIZE, control as s_ctrl, reg as s_reg,
+        };
+
+        let irq = Arc::new(HeathrowIrq::new());
+        let ram = Arc::new(TestRam::new(0x4000, 0));
+        let mut disk_bytes = vec![0u8; FLOPPY_HD_SIZE_BYTES as usize];
+        // Track 0, Head 0, Sector 2 -> LBA 1 -> offset 512.
+        disk_bytes[512..520].copy_from_slice(b"FLOPPY01");
+
+        let mut cfg = HeathrowConfig::minimal(Arc::clone(&irq));
+        cfg.dma = Some(Arc::clone(&ram) as Arc<dyn DmaBus>);
+        cfg.floppy_media = Some(Box::new(MemoryBlock::from_bytes(
+            disk_bytes,
+            FLOPPY_SECTOR_SIZE as u32,
+            false,
+        )));
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Build DBDMA Ch 1 descriptor ring at 0x0200: INPUT_LAST 512B -> 0x1000 (INTR_ALWAYS), STOP.
+        let in_cmd = (u16::from(cmd::INPUT_LAST) << 12) | (u16::from(cond::ALWAYS) << 4);
+        let mut d0 = [0u8; 16];
+        d0[0..2].copy_from_slice(&512u16.to_le_bytes());
+        d0[2..4].copy_from_slice(&in_cmd.to_le_bytes());
+        d0[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut d1 = [0u8; 16];
+        d1[2..4].copy_from_slice(&(u16::from(cmd::STOP) << 12).to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0200), &d0).unwrap();
+        ram.write_bytes(PhysAddr::from_u32(0x0210), &d1).unwrap();
+
+        let ch1 = offset::DBDMA_START + (dbdma_channel::SWIM3 as u64) * 0x100;
+        heathrow
+            .write_bar(0, ch1 + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0200)
+            .unwrap();
+        let run_wake = u64::from(dma_status::RUN | dma_status::WAKE);
+        heathrow
+            .write_bar(
+                0,
+                ch1 + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                (run_wake << 16) | run_wake,
+            )
+            .unwrap();
+
+        // Program SWIM3 to read 1 sector starting at sector 2 on track 0 head 0.
+        let sw_w = |h: &mut Heathrow, r: u8, val: u8| {
+            h.write_bar(
+                0,
+                offset::SWIM3_START + (u64::from(r) << 4),
+                AccessSize::U8,
+                u64::from(val),
+            )
+            .unwrap();
+        };
+        sw_w(&mut heathrow, s_reg::CONTROL_BIS, s_ctrl::DRIVE_ENABLE);
+        sw_w(&mut heathrow, s_reg::SECTOR, 2);
+        sw_w(&mut heathrow, s_reg::NSECT, 1);
+        sw_w(&mut heathrow, s_reg::CONTROL_BIS, s_ctrl::DO_ACTION);
+
+        // Advance past SWIM3 DBDMA latency.
+        heathrow.tick(VirtTime::from_nanos(SWIM3_DMA_LATENCY_NS));
+
+        let mut dst = [0u8; 8];
+        ram.read_bytes(PhysAddr::from_u32(0x1000), &mut dst)
+            .unwrap();
+        assert_eq!(&dst, b"FLOPPY01");
+
+        // DBDMA Ch 1 IRQ (IRQ 1) latched in low bank EVENTS.
+        let low_events = irq.read_reg(0x20, AccessSize::U32).unwrap() as u32;
+        assert_ne!(low_events & (1 << 1), 0);
+        assert_eq!(heathrow.swim3_handle().lock().unwrap().io_ops(), 1);
+
+        // Desktop Gossamer MBCR defaults to MB_ID = 0x7 (no media bay) and keeps ID pins read-only.
+        let mbcr = heathrow.read_bar(0, offset::MBCR, AccessSize::U32).unwrap() as u32;
+        assert_eq!((mbcr >> 12) & 0x0F, 0x7);
+        heathrow
+            .write_bar(0, offset::MBCR, AccessSize::U32, 0x0000_0009)
+            .unwrap();
+        let mbcr_after = heathrow.read_bar(0, offset::MBCR, AccessSize::U32).unwrap() as u32;
+        assert_eq!(mbcr_after, 0x0000_7009);
     }
 }

@@ -13,6 +13,7 @@ impl BusKind {
     pub const NUBUS: Self = Self("nubus");
     pub const IDE: Self = Self("ide");
     pub const SCSI: Self = Self("scsi");
+    pub const FLOPPY: Self = Self("floppy");
     pub const ADB: Self = Self("adb");
     pub const USB: Self = Self("usb");
     pub const PERSONALITY: Self = Self("personality");

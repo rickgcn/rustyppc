@@ -11,5 +11,6 @@ pub fn register_default_devices(catalog: &mut device::DeviceCatalog) {
     let _ = catalog.register(&storage::ATAPI_CDROM_DESCRIPTOR);
     let _ = catalog.register(&storage::SCSI_DISK_DESCRIPTOR);
     let _ = catalog.register(&storage::SCSI_CDROM_DESCRIPTOR);
+    let _ = catalog.register(&storage::FLOPPY_DRIVE_DESCRIPTOR);
     let _ = catalog.register(&video::ATI_RAGE_PRO_DESCRIPTOR);
 }

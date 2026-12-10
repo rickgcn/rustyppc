@@ -14,8 +14,6 @@
 //! - **PCI expansion slots (`pci-slot-a/b/c`)**: Declared in [`GOSSAMER_DESCRIPTOR`] for
 //!   configuration validation; pluggable PCI device instantiation will be wired once optional
 //!   expansion cards are added to `rustyppc-devices`.
-//! - **Onboard floppy cell (`SWIM3`)**: Handled as a stub inside Heathrow until its device model
-//!   lands.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +55,7 @@ use rustyppc_devices::storage::ata::AtaDisk;
 use rustyppc_devices::storage::atapi::AtapiCdrom;
 use rustyppc_devices::storage::mesh::MeshScsi;
 use rustyppc_devices::storage::scsi::{SCSI_MAX_TARGETS, ScsiCdrom, ScsiDevice, ScsiDisk};
+use rustyppc_devices::storage::swim3::Swim3;
 use rustyppc_devices::video::NullDisplay;
 use rustyppc_devices::video::ati_rage_pro::{
     ATI_RAGE_PRO_PCI_ADDR, AtiRagePro, AtiRageProConfig, RageProVramSize,
@@ -68,7 +67,9 @@ use crate::catalog::machine::{
     CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology, RomSpec,
     SlotDescriptor,
 };
-use crate::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID};
+use crate::catalog::storage::{
+    ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+};
 use crate::catalog::video::{ATI_RAGE_PRO_ID, ONBOARD_VIDEO_SLOT};
 use crate::machine::{
     BatchOutcome, BuildError, BuildResources, Machine, MachineBuilder, StepOutcome,
@@ -84,14 +85,18 @@ pub const GOSSAMER_ID: MachineId = MachineId("apple.gossamer-rev-bc");
 /// Slot identifier for Gossamer's onboard Heathrow `BMAC` 10Base-T Ethernet interface.
 pub const GOSSAMER_ETH_SLOT: &str = "ethernet0";
 
+/// Slot identifier for Gossamer's onboard Heathrow `SWIM3` 1.44 MB internal floppy drive.
+pub const GOSSAMER_FLOPPY_SLOT: &str = "floppy-0";
+
 /// Expected size of the Old World Gossamer system ROM image (4 MiB).
 pub const GOSSAMER_ROM_SIZE: usize = 4 * 1024 * 1024;
 
 const BOARD_ID_BASE: u64 = 0xFF00_0000;
 const BOARD_ID_SIZE: u64 = 0x10;
 /// Gossamer Rev B/C board strap register at `0xFF00_0004`:
-/// desktop family (`0x3`), SDRAM, Audio I/O personality, and `66.82 MHz` bus strap (`bits 3:1 = 6`).
-const GOSSAMER_BOARD_ID: u16 = 0x300C;
+/// SWIM3 floppy strap (bit 15 = `1`), desktop family (`0x3`), SDRAM, Audio I/O personality,
+/// and `66.82 MHz` bus strap (`bits 3:1 = 6`).
+const GOSSAMER_BOARD_ID: u16 = 0xB00C;
 /// Base 7-bit `I2C` slave address for Gossamer's three `SDRAM` `DIMM` `SPD` `EEPROM`s (`0x50..=0x52`).
 const DIMM_SPD_BASE_ADDR7: u8 = 0x50;
 
@@ -133,12 +138,19 @@ fn decode_scsi_slot(slot_id: &str) -> Option<usize> {
     SCSI_SLOT_IDS.iter().position(|&id| id == slot_id)
 }
 
-const GOSSAMER_SLOTS: [SlotDescriptor; 15] = [
+const GOSSAMER_SLOTS: [SlotDescriptor; 16] = [
     SlotDescriptor {
         id: ONBOARD_VIDEO_SLOT,
         label: "Onboard Video",
         bus: BusKind::ONBOARD,
         allowed_categories: &[DeviceCategory::Video],
+        required: false,
+    },
+    SlotDescriptor {
+        id: GOSSAMER_FLOPPY_SLOT,
+        label: "Internal Floppy Drive",
+        bus: BusKind::FLOPPY,
+        allowed_categories: &[DeviceCategory::Storage],
         required: false,
     },
     SlotDescriptor {
@@ -554,6 +566,7 @@ pub struct GossamerBoard {
     adb_bus: Arc<Mutex<AdbBus>>,
     ide_channels: [Arc<Mutex<AppleIdeChannel>>; 2],
     mesh: Arc<Mutex<MeshScsi>>,
+    swim3: Arc<Mutex<Swim3>>,
     has_removable_drive: bool,
     bmac: Arc<Mutex<BMac>>,
     nvram: Arc<Mutex<HeathrowNvram>>,
@@ -926,6 +939,11 @@ impl Machine for GossamerBoard {
                 None => Err(format!("no SCSI device attached to '{slot_id}'")),
             };
         }
+        if slot_id == GOSSAMER_FLOPPY_SLOT {
+            self.swim3.lock().unwrap().insert_media(backend, self.now);
+            self.has_removable_drive = true;
+            return Ok(());
+        }
         Err(format!("unknown storage slot '{slot_id}'"))
     }
 
@@ -949,6 +967,10 @@ impl Machine for GossamerBoard {
                 )),
                 None => Err(format!("no SCSI device attached to '{slot_id}'")),
             };
+        }
+        if slot_id == GOSSAMER_FLOPPY_SLOT {
+            self.swim3.lock().unwrap().eject_media(self.now);
+            return Ok(());
         }
         Err(format!("unknown storage slot '{slot_id}'"))
     }
@@ -976,6 +998,9 @@ impl Machine for GossamerBoard {
                 }
             }
         }
+        if self.swim3.lock().unwrap().take_guest_ejected() {
+            ejected.push(GOSSAMER_FLOPPY_SLOT.to_string());
+        }
         ejected
     }
 
@@ -997,6 +1022,10 @@ impl Machine for GossamerBoard {
             .fold(0u64, u64::saturating_add);
         let scsi_cd = self.mesh.lock().unwrap().bus().cd_io_ops();
         ide_cd.saturating_add(scsi_cd)
+    }
+
+    fn fdd_io_ops(&self) -> u64 {
+        self.swim3.lock().unwrap().io_ops()
     }
 
     fn replace_net_backend(
@@ -1033,6 +1062,7 @@ impl MachineBuilder for GossamerBuilder {
         let mut ide1_drives: [Option<IdeDevice>; 2] = [None, None];
         let mut scsi_targets: [Option<ScsiDevice>; SCSI_MAX_TARGETS] =
             std::array::from_fn(|_| None);
+        let mut floppy_media: Option<Box<dyn BlockBackend>> = None;
         let mut has_removable_drive = false;
         let mut vram_size = RageProVramSize::Mib6;
         let mut monitor = MonitorPreset::DdcMultisync;
@@ -1070,6 +1100,17 @@ impl MachineBuilder for GossamerBuilder {
                         ))
                     })?;
                 }
+                continue;
+            }
+            if attach.slot_id == GOSSAMER_FLOPPY_SLOT {
+                if attach.device_id != FLOPPY_DRIVE_ID.0 {
+                    return Err(BuildError::InvalidResource(format!(
+                        "unsupported floppy device '{}' in slot '{}'",
+                        attach.device_id, attach.slot_id
+                    )));
+                }
+                has_removable_drive = true;
+                floppy_media = resources.block_backends.remove(&attach.slot_id);
                 continue;
             }
             if let Some(scsi_id) = decode_scsi_slot(&attach.slot_id) {
@@ -1221,6 +1262,7 @@ impl MachineBuilder for GossamerBuilder {
             ide0_drives,
             ide1_drives,
             scsi_targets,
+            floppy_media,
             audio_sink: resources.audio.take(),
             net_backend,
             mac_address,
@@ -1231,6 +1273,7 @@ impl MachineBuilder for GossamerBuilder {
             heathrow.ide_channel(1).expect("Heathrow IDE1"),
         ];
         let mesh = heathrow.mesh_handle();
+        let swim3 = heathrow.swim3_handle();
         let bmac = heathrow.bmac_handle();
         bmac.lock().unwrap().set_rx_notify(Arc::clone(&io_wake));
         let nvram = heathrow.nvram_handle();
@@ -1344,6 +1387,7 @@ impl MachineBuilder for GossamerBuilder {
             adb_bus,
             ide_channels,
             mesh,
+            swim3,
             has_removable_drive,
             bmac,
             nvram,
@@ -1397,7 +1441,7 @@ mod tests {
         let mut rom_bytes = vec![0u8; GOSSAMER_ROM_SIZE];
         // Synthetic reset vector at 0xFFF0_0100 (offset 0x0030_0100 inside 4 MiB ROM):
         //   0x00: lis   r3, 0xFF00       ; Board ID MMIO base
-        //   0x04: lhz   r4, 4(r3)        ; MMIO read -> 0x300C
+        //   0x04: lhz   r4, 4(r3)        ; MMIO read -> 0xB00C
         //   0x08: li    r5, 0x1000       ; RAM cursor
         //   0x0C: li    r6, 200          ; loop counter
         //   0x10: mtctr r6
@@ -1563,5 +1607,49 @@ mod tests {
                 .insert_media("scsi-0", Box::new(MemoryBlock::new(512, 512, true)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn floppy_slot_validates_wires_and_hotswaps_on_gossamer() {
+        use crate::catalog::device::DeviceCatalog;
+        use crate::catalog::register_default_devices;
+        use crate::machine::MachineFactory;
+        use crate::spec::SlotAttachment;
+        use crate::validate::validate_spec;
+        use rustyppc_devices::storage::MemoryBlock;
+        use rustyppc_devices::storage::swim3::{FLOPPY_HD_SIZE_BYTES, FLOPPY_SECTOR_SIZE};
+
+        let mut devices = DeviceCatalog::new();
+        register_default_devices(&mut devices);
+        let mut factory = MachineFactory::new();
+        crate::boards::register_default_boards(&mut factory);
+
+        let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+        spec.dimm_mib = vec![128];
+        spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+        spec.slots
+            .push(SlotAttachment::new(GOSSAMER_FLOPPY_SLOT, FLOPPY_DRIVE_ID.0));
+        assert!(validate_spec(&spec, factory.catalog(), &devices).is_ok());
+
+        let rom: Arc<[u8]> = Arc::from(vec![0u8; GOSSAMER_ROM_SIZE]);
+        let resources = BuildResources::with_rom(rom);
+        let mut board = factory
+            .build(&spec, &devices, resources)
+            .expect("build with empty internal floppy drive");
+
+        assert_eq!(board.fdd_io_ops(), 0);
+        assert!(
+            board
+                .insert_media(
+                    GOSSAMER_FLOPPY_SLOT,
+                    Box::new(MemoryBlock::new(
+                        FLOPPY_HD_SIZE_BYTES as usize,
+                        FLOPPY_SECTOR_SIZE as u32,
+                        false,
+                    )),
+                )
+                .is_ok()
+        );
+        assert!(board.eject_media(GOSSAMER_FLOPPY_SLOT).is_ok());
     }
 }

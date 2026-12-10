@@ -1,4 +1,4 @@
-//! Built-in storage device descriptors for IDE/ATA, ATAPI, and SCSI-2 drives.
+//! Built-in storage device descriptors for IDE/ATA, ATAPI, SCSI-2, and floppy drives.
 
 use crate::catalog::device::{
     BusKind, DeviceCategory, DeviceDescriptor, DeviceId, ParamDefault, ParamKind, ParamSpec,
@@ -15,6 +15,9 @@ pub const SCSI_DISK_ID: DeviceId = DeviceId("storage.scsi-disk");
 
 /// Stable device identifier for a removable SCSI-2 CD-ROM drive attached to a SCSI target ID slot.
 pub const SCSI_CDROM_ID: DeviceId = DeviceId("storage.scsi-cdrom");
+
+/// Stable device identifier for a removable 1.44 MB MFM floppy drive attached to a floppy slot.
+pub const FLOPPY_DRIVE_ID: DeviceId = DeviceId("storage.floppy-drive");
 
 const DISK_PARAMS: [ParamSpec; 2] = [
     ParamSpec {
@@ -47,6 +50,23 @@ const CDROM_PARAMS: [ParamSpec; 2] = [
         kind: ParamKind::Bool,
         required: false,
         default: Some(ParamDefault::Bool(true)),
+    },
+];
+
+const FLOPPY_PARAMS: [ParamSpec; 2] = [
+    ParamSpec {
+        key: "image",
+        label: "Floppy Image",
+        kind: ParamKind::Path,
+        required: false,
+        default: None,
+    },
+    ParamSpec {
+        key: "read_only",
+        label: "Read-Only",
+        kind: ParamKind::Bool,
+        required: false,
+        default: Some(ParamDefault::Bool(false)),
     },
 ];
 
@@ -84,4 +104,13 @@ pub const SCSI_CDROM_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor {
     category: DeviceCategory::Storage,
     bus: BusKind::SCSI,
     params: &CDROM_PARAMS,
+};
+
+/// Declarative descriptor for a 1.44 MB MFM floppy drive (`512`-byte sectors, removable media).
+pub const FLOPPY_DRIVE_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor {
+    id: FLOPPY_DRIVE_ID,
+    name: "1.44 MB Floppy Drive",
+    category: DeviceCategory::Storage,
+    bus: BusKind::FLOPPY,
+    params: &FLOPPY_PARAMS,
 };
