@@ -29,10 +29,12 @@ fn real_mode_boot_call_stack_loop_bitfield_and_dcbz() {
     rom.mtspr(spr::id::HID0, 3);
     rom.sync();
 
-    // Clear the 32-byte line containing 0x0000_4008 (i.e. 0x0000_4000..0x0000_4020).
+    // Clear the 32-byte line containing 0x0000_4008 (i.e. 0x0000_4000..0x0000_4020) and
+    // synchronize so the zeroed cache line is written back to external bus RAM.
     rom.load_u32(4, 0x0000_4000);
     rom.li(5, 8);
     rom.dcbz(4, 5);
+    rom.sync();
 
     // Initialize stack pointer and caller-saved sentinels in r28..r31.
     rom.load_u32(1, 0x0001_0000);

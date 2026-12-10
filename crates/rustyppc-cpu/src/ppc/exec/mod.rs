@@ -48,7 +48,14 @@ pub fn execute<B: MemoryBus>(
     bus: &mut B,
 ) -> ExecOutcome {
     let mut tlb = SoftTlb::new();
-    execute_with_tlb(state, profile, pc, insn, bus, &mut tlb)
+    let outcome = execute_with_tlb(state, profile, pc, insn, bus, &mut tlb);
+    if let Err(fault) = tlb.flush_dcbz_line(bus) {
+        return ExecOutcome::Exception {
+            exc: bus_fault_to_exc(fault),
+            resume_pc: pc,
+        };
+    }
+    outcome
 }
 
 /// Dispatches and executes one 32-bit instruction word at `pc`, reusing `tlb` for translations
@@ -419,6 +426,12 @@ pub(crate) fn load_u8_tlb<B: MemoryBus>(
     let pa = tlb
         .translate_load(state, profile, ea, bus)
         .map_err(translate_err_to_exc)?;
+    if tlb.has_pending_dcbz() {
+        let mut b = [0u8; 1];
+        if tlb.try_read_dcbz(pa.as_u32(), &mut b) {
+            return Ok(b[0]);
+        }
+    }
     bus.read_u8(pa).map_err(bus_fault_to_exc)
 }
 
@@ -431,11 +444,17 @@ pub(crate) fn store_u8_tlb<B: MemoryBus>(
     bus: &mut B,
     tlb: &mut SoftTlb,
 ) -> Result<(), Exception> {
-    let pa = tlb
+    let tr = tlb
         .translate_store(state, profile, ea, bus)
-        .map_err(translate_err_to_exc)?
-        .phys;
-    bus.write_u8(pa, val).map_err(bus_fault_to_exc)
+        .map_err(translate_err_to_exc)?;
+    if tlb.has_pending_dcbz() {
+        if tr.wimg.cache_inhibited() {
+            tlb.flush_dcbz_line(bus).map_err(bus_fault_to_exc)?;
+        } else if tlb.try_write_dcbz(tr.phys.as_u32(), &[val]) {
+            return Ok(());
+        }
+    }
+    bus.write_u8(tr.phys, val).map_err(bus_fault_to_exc)
 }
 
 #[inline(always)]
@@ -450,6 +469,12 @@ pub(crate) fn load_u16_tlb<B: MemoryBus>(
         let pa = tlb
             .translate_load(state, profile, ea, bus)
             .map_err(translate_err_to_exc)?;
+        if tlb.has_pending_dcbz() {
+            let mut b = [0u8; 2];
+            if tlb.try_read_dcbz(pa.as_u32(), &mut b) {
+                return Ok(u16::from_be_bytes(b));
+            }
+        }
         return bus.read_u16(pa).map_err(bus_fault_to_exc);
     }
     load_u16_misaligned(state, profile, ea, bus, tlb)
@@ -479,11 +504,17 @@ pub(crate) fn store_u16_tlb<B: MemoryBus>(
     tlb: &mut SoftTlb,
 ) -> Result<(), Exception> {
     if (ea & 1) == 0 {
-        let pa = tlb
+        let tr = tlb
             .translate_store(state, profile, ea, bus)
-            .map_err(translate_err_to_exc)?
-            .phys;
-        return bus.write_u16(pa, val).map_err(bus_fault_to_exc);
+            .map_err(translate_err_to_exc)?;
+        if tlb.has_pending_dcbz() {
+            if tr.wimg.cache_inhibited() {
+                tlb.flush_dcbz_line(bus).map_err(bus_fault_to_exc)?;
+            } else if tlb.try_write_dcbz(tr.phys.as_u32(), &val.to_be_bytes()) {
+                return Ok(());
+            }
+        }
+        return bus.write_u16(tr.phys, val).map_err(bus_fault_to_exc);
     }
     store_u16_misaligned(state, profile, ea, val, bus, tlb)
 }
@@ -507,8 +538,13 @@ fn store_u16_misaligned<B: MemoryBus>(
         .map_err(translate_err_to_exc)?
         .phys;
     let bytes = val.to_be_bytes();
-    bus.write_u8(p0, bytes[0]).map_err(bus_fault_to_exc)?;
-    bus.write_u8(p1, bytes[1]).map_err(bus_fault_to_exc)
+    if !(tlb.has_pending_dcbz() && tlb.try_write_dcbz(p0.as_u32(), &[bytes[0]])) {
+        bus.write_u8(p0, bytes[0]).map_err(bus_fault_to_exc)?;
+    }
+    if !(tlb.has_pending_dcbz() && tlb.try_write_dcbz(p1.as_u32(), &[bytes[1]])) {
+        bus.write_u8(p1, bytes[1]).map_err(bus_fault_to_exc)?;
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -523,6 +559,12 @@ pub(crate) fn load_u32_tlb<B: MemoryBus>(
         let pa = tlb
             .translate_load(state, profile, ea, bus)
             .map_err(translate_err_to_exc)?;
+        if tlb.has_pending_dcbz() {
+            let mut b = [0u8; 4];
+            if tlb.try_read_dcbz(pa.as_u32(), &mut b) {
+                return Ok(u32::from_be_bytes(b));
+            }
+        }
         return bus.read_u32(pa).map_err(bus_fault_to_exc);
     }
     load_u32_misaligned(state, profile, ea, bus, tlb)
@@ -554,11 +596,17 @@ pub(crate) fn store_u32_tlb<B: MemoryBus>(
     tlb: &mut SoftTlb,
 ) -> Result<(), Exception> {
     if (ea & 3) == 0 {
-        let pa = tlb
+        let tr = tlb
             .translate_store(state, profile, ea, bus)
-            .map_err(translate_err_to_exc)?
-            .phys;
-        return bus.write_u32(pa, val).map_err(bus_fault_to_exc);
+            .map_err(translate_err_to_exc)?;
+        if tlb.has_pending_dcbz() {
+            if tr.wimg.cache_inhibited() {
+                tlb.flush_dcbz_line(bus).map_err(bus_fault_to_exc)?;
+            } else if tlb.try_write_dcbz(tr.phys.as_u32(), &val.to_be_bytes()) {
+                return Ok(());
+            }
+        }
+        return bus.write_u32(tr.phys, val).map_err(bus_fault_to_exc);
     }
     store_u32_misaligned(state, profile, ea, val, bus, tlb)
 }
@@ -582,7 +630,9 @@ fn store_u32_misaligned<B: MemoryBus>(
     }
     let bytes = val.to_be_bytes();
     for (pa, byte) in addrs.into_iter().zip(bytes) {
-        bus.write_u8(pa, byte).map_err(bus_fault_to_exc)?;
+        if !(tlb.has_pending_dcbz() && tlb.try_write_dcbz(pa.as_u32(), &[byte])) {
+            bus.write_u8(pa, byte).map_err(bus_fault_to_exc)?;
+        }
     }
     Ok(())
 }
@@ -599,6 +649,12 @@ pub(crate) fn load_u64_tlb<B: MemoryBus>(
         let pa = tlb
             .translate_load(state, profile, ea, bus)
             .map_err(translate_err_to_exc)?;
+        if tlb.has_pending_dcbz() {
+            let mut b = [0u8; 8];
+            if tlb.try_read_dcbz(pa.as_u32(), &mut b) {
+                return Ok(u64::from_be_bytes(b));
+            }
+        }
         return bus.read_u64(pa).map_err(bus_fault_to_exc);
     }
     let hi = load_u32_tlb(state, profile, ea, bus, tlb)?;
@@ -616,11 +672,17 @@ pub(crate) fn store_u64_tlb<B: MemoryBus>(
     tlb: &mut SoftTlb,
 ) -> Result<(), Exception> {
     if (ea & 7) == 0 {
-        let pa = tlb
+        let tr = tlb
             .translate_store(state, profile, ea, bus)
-            .map_err(translate_err_to_exc)?
-            .phys;
-        return bus.write_u64(pa, val).map_err(bus_fault_to_exc);
+            .map_err(translate_err_to_exc)?;
+        if tlb.has_pending_dcbz() {
+            if tr.wimg.cache_inhibited() {
+                tlb.flush_dcbz_line(bus).map_err(bus_fault_to_exc)?;
+            } else if tlb.try_write_dcbz(tr.phys.as_u32(), &val.to_be_bytes()) {
+                return Ok(());
+            }
+        }
+        return bus.write_u64(tr.phys, val).map_err(bus_fault_to_exc);
     }
     let p_hi = tlb
         .translate_store(state, profile, ea, bus)
@@ -630,7 +692,13 @@ pub(crate) fn store_u64_tlb<B: MemoryBus>(
         .translate_store(state, profile, ea.wrapping_add(4), bus)
         .map_err(translate_err_to_exc)?
         .phys;
-    bus.write_u32(p_hi, (val >> 32) as u32)
-        .map_err(bus_fault_to_exc)?;
-    bus.write_u32(p_lo, val as u32).map_err(bus_fault_to_exc)
+    let hi = (val >> 32) as u32;
+    let lo = val as u32;
+    if !(tlb.has_pending_dcbz() && tlb.try_write_dcbz(p_hi.as_u32(), &hi.to_be_bytes())) {
+        bus.write_u32(p_hi, hi).map_err(bus_fault_to_exc)?;
+    }
+    if !(tlb.has_pending_dcbz() && tlb.try_write_dcbz(p_lo.as_u32(), &lo.to_be_bytes())) {
+        bus.write_u32(p_lo, lo).map_err(bus_fault_to_exc)?;
+    }
+    Ok(())
 }

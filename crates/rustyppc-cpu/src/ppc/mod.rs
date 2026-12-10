@@ -158,6 +158,7 @@ impl Ppc32Cpu {
     pub fn hard_reset(&mut self) {
         self.state.hard_reset(self.profile, self.hid1_pll);
         self.tlb.invalidate_all();
+        self.tlb.reset_dcbz();
         self.mcp_pending = false;
         self.smi_pending = false;
         self.checkstop = false;
@@ -365,6 +366,7 @@ impl Snapshotable for Ppc32Cpu {
     fn load_state(&mut self, version: u32, reader: &mut dyn SnapshotReader) -> SnapshotResult<()> {
         self.state.load_state(version, reader)?;
         self.tlb.invalidate_all();
+        self.tlb.reset_dcbz();
         self.mcp_pending = reader.read_bool()?;
         self.smi_pending = reader.read_bool()?;
         self.checkstop = reader.read_bool()?;

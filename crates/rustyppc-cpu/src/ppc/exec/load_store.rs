@@ -1,7 +1,6 @@
 //! 32-bit `PowerPC` integer load/store, multiple, string, atomic reservation, and `dcbz`
 //! instructions (`MPCFPE32B §8.2`, `MPC750UM §4.5.6`).
 
-use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::bus::MemoryBus;
 
 use crate::ppc::exception::{Exception, msr};
@@ -292,6 +291,12 @@ fn exec_lwarx<B: MemoryBus>(
             };
         }
     };
+    if let Err(fault) = tlb.flush_dcbz_if_match(pa.as_u32(), bus) {
+        return ExecOutcome::Exception {
+            exc: bus_fault_to_exc(fault),
+            resume_pc: pc,
+        };
+    }
     let val = match bus.read_u32(pa) {
         Ok(v) => v,
         Err(fault) => {
@@ -335,11 +340,19 @@ fn exec_stwcx<B: MemoryBus>(
         Some(res_pa) if (res_pa & granule_mask) == (tr.phys.as_u32() & granule_mask)
     );
 
-    if matched && let Err(fault) = bus.write_u32(tr.phys, state.gpr[insn.rs()]) {
-        return ExecOutcome::Exception {
-            exc: bus_fault_to_exc(fault),
-            resume_pc: pc,
-        };
+    if matched {
+        if let Err(fault) = tlb.flush_dcbz_if_match(tr.phys.as_u32(), bus) {
+            return ExecOutcome::Exception {
+                exc: bus_fault_to_exc(fault),
+                resume_pc: pc,
+            };
+        }
+        if let Err(fault) = bus.write_u32(tr.phys, state.gpr[insn.rs()]) {
+            return ExecOutcome::Exception {
+                exc: bus_fault_to_exc(fault),
+                resume_pc: pc,
+            };
+        }
     }
 
     let mut cr0 = if matched { 0b0010 } else { 0b0000 };
@@ -467,15 +480,11 @@ fn exec_dcbz<B: MemoryBus>(
     }
 
     let base_pa = tr.phys.as_u32();
-    let mut offset = 0u32;
-    while offset < line_size {
-        if let Err(fault) = bus.write_u32(PhysAddr::from_u32(base_pa.wrapping_add(offset)), 0) {
-            return ExecOutcome::Exception {
-                exc: bus_fault_to_exc(fault),
-                resume_pc: pc,
-            };
-        }
-        offset += 4;
+    if let Err(fault) = tlb.alloc_dcbz_line(base_pa, bus) {
+        return ExecOutcome::Exception {
+            exc: bus_fault_to_exc(fault),
+            resume_pc: pc,
+        };
     }
     next_one()
 }

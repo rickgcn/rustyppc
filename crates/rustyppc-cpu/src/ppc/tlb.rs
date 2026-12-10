@@ -7,7 +7,7 @@
 //! is cleared on hard reset, mutable state access, and snapshot load.
 
 use rustyppc_core::addr::PhysAddr;
-use rustyppc_core::bus::MemoryBus;
+use rustyppc_core::bus::{BusResult, MemoryBus};
 
 use crate::ppc::exception::msr;
 use crate::ppc::mmu::{self, AccessKind, TranslateError, Translation, Wimg};
@@ -21,6 +21,8 @@ const PAGE_BASE_MASK: u32 = !PAGE_OFFSET_MASK;
 const TAG_VALID: u32 = 1;
 const TAG_USER: u32 = 1 << 1;
 const DABR_ENABLE_MASK: u32 = 0b11;
+const NO_DCBZ_LINE: u32 = u32::MAX;
+const CACHE_LINE_MASK: u32 = !31;
 
 #[derive(Clone, Copy, Default)]
 struct TlbEntry {
@@ -30,12 +32,15 @@ struct TlbEntry {
     pa_and_wimg: u32,
 }
 
-/// Software translation cache split by access kind (`Fetch`, `Load`, `Store`).
+/// Software translation cache split by access kind (`Fetch`, `Load`, `Store`), together with a
+/// single write-back `dcbz` line buffer for coalescing `dcbz -> stmw -> dcbst` bursts.
 #[derive(Clone)]
 pub struct SoftTlb {
     itlb: [TlbEntry; TLB_ENTRIES],
     dtlb_r: [TlbEntry; TLB_ENTRIES],
     dtlb_w: [TlbEntry; TLB_ENTRIES],
+    dcbz_base_pa: u32,
+    dcbz_bytes: [u8; 32],
 }
 
 impl Default for SoftTlb {
@@ -54,7 +59,94 @@ impl SoftTlb {
             itlb: [empty; TLB_ENTRIES],
             dtlb_r: [empty; TLB_ENTRIES],
             dtlb_w: [empty; TLB_ENTRIES],
+            dcbz_base_pa: NO_DCBZ_LINE,
+            dcbz_bytes: [0; 32],
         }
+    }
+
+    /// Discards any pending `dcbz` write-back line (used on hard reset and snapshot load).
+    #[inline]
+    pub fn reset_dcbz(&mut self) {
+        self.dcbz_base_pa = NO_DCBZ_LINE;
+    }
+
+    #[inline(always)]
+    pub const fn has_pending_dcbz(&self) -> bool {
+        self.dcbz_base_pa != NO_DCBZ_LINE
+    }
+
+    /// Allocates a zeroed 32-byte write-back cache line at `base_pa`, flushing any previously
+    /// buffered line at a different physical address first.
+    pub fn alloc_dcbz_line<B: MemoryBus>(&mut self, base_pa: u32, bus: &mut B) -> BusResult<()> {
+        let aligned = base_pa & CACHE_LINE_MASK;
+        if self.dcbz_base_pa != NO_DCBZ_LINE && self.dcbz_base_pa != aligned {
+            self.flush_dcbz_line(bus)?;
+        }
+        self.dcbz_base_pa = aligned;
+        self.dcbz_bytes = [0; 32];
+        Ok(())
+    }
+
+    /// Writes back the pending `dcbz` line as eight sequential big-endian `u32` stores and clears
+    /// the buffer.
+    pub fn flush_dcbz_line<B: MemoryBus>(&mut self, bus: &mut B) -> BusResult<()> {
+        if self.dcbz_base_pa == NO_DCBZ_LINE {
+            return Ok(());
+        }
+        let base = self.dcbz_base_pa;
+        let bytes = self.dcbz_bytes;
+        self.dcbz_base_pa = NO_DCBZ_LINE;
+        for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_be_bytes(*chunk);
+            let pa = PhysAddr::from_u32(base.wrapping_add((idx as u32) * 4));
+            bus.write_u32(pa, word)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the pending `dcbz` line if `pa` targets the buffered 32-byte cache line.
+    #[inline]
+    pub fn flush_dcbz_if_match<B: MemoryBus>(&mut self, pa: u32, bus: &mut B) -> BusResult<()> {
+        if self.dcbz_base_pa == (pa & CACHE_LINE_MASK) {
+            return self.flush_dcbz_line(bus);
+        }
+        Ok(())
+    }
+
+    /// Discards the pending `dcbz` line without writing back if `pa` targets it (`dcbi`).
+    #[inline]
+    pub fn discard_dcbz_if_match(&mut self, pa: u32) {
+        if self.dcbz_base_pa == (pa & CACHE_LINE_MASK) {
+            self.dcbz_base_pa = NO_DCBZ_LINE;
+        }
+    }
+
+    /// Attempts to satisfy a store to `pa` inside the buffered `dcbz` cache line.
+    #[inline(always)]
+    pub fn try_write_dcbz(&mut self, pa: u32, data: &[u8]) -> bool {
+        if self.dcbz_base_pa == NO_DCBZ_LINE {
+            return false;
+        }
+        let off = pa.wrapping_sub(self.dcbz_base_pa) as usize;
+        if off + data.len() <= 32 {
+            self.dcbz_bytes[off..off + data.len()].copy_from_slice(data);
+            return true;
+        }
+        false
+    }
+
+    /// Attempts to satisfy a load from `pa` inside the buffered `dcbz` cache line.
+    #[inline(always)]
+    pub fn try_read_dcbz(&self, pa: u32, out: &mut [u8]) -> bool {
+        if self.dcbz_base_pa == NO_DCBZ_LINE {
+            return false;
+        }
+        let off = pa.wrapping_sub(self.dcbz_base_pa) as usize;
+        if off + out.len() <= 32 {
+            out.copy_from_slice(&self.dcbz_bytes[off..off + out.len()]);
+            return true;
+        }
+        false
     }
 
     /// Invalidates any cached instruction and data entries for the 4 KiB page containing `ea`
@@ -558,5 +650,188 @@ mod tests {
         assert_eq!(cpu.state().gpr[5], 0x3333_4444);
         assert_eq!(cpu.state().gpr[8], 0x1111_2222);
         assert_eq!(cpu.state().gpr[11], 0x5555_6666);
+    }
+
+    #[test]
+    fn dcbz_coalesces_stores_until_dcbst_dcbi_or_cache_inhibited_store() {
+        use crate::ppc::{Ppc32Cpu, StepStatus};
+        use rustyppc_core::irq::{CpuId, InterruptController, IrqId};
+
+        struct NoIrq;
+        impl rustyppc_core::snapshot::Snapshotable for NoIrq {
+            fn snapshot_id(&self) -> &'static str {
+                "test.no_irq"
+            }
+            fn save_state(
+                &self,
+                _w: &mut dyn rustyppc_core::snapshot::SnapshotWriter,
+            ) -> rustyppc_core::snapshot::SnapshotResult<()> {
+                Ok(())
+            }
+            fn load_state(
+                &mut self,
+                _v: u32,
+                _r: &mut dyn rustyppc_core::snapshot::SnapshotReader,
+            ) -> rustyppc_core::snapshot::SnapshotResult<()> {
+                Ok(())
+            }
+        }
+        impl InterruptController for NoIrq {
+            fn is_pending_for(&self, _cpu: CpuId) -> bool {
+                false
+            }
+            fn acknowledge(&mut self, _cpu: CpuId) -> Option<IrqId> {
+                None
+            }
+            fn reset(&mut self, _hard: bool) {}
+        }
+
+        struct RecordingBus {
+            mem: Vec<u8>,
+            writes: Vec<(u32, u32)>,
+        }
+
+        impl RecordingBus {
+            fn new(len: usize) -> Self {
+                Self {
+                    mem: vec![0xAA; len],
+                    writes: Vec::new(),
+                }
+            }
+        }
+
+        impl MemoryBus for RecordingBus {
+            fn read_u8(&mut self, addr: PhysAddr) -> BusResult<u8> {
+                self.mem
+                    .get(addr.raw() as usize)
+                    .copied()
+                    .ok_or(BusFault::Unmapped)
+            }
+            fn read_u16(&mut self, addr: PhysAddr) -> BusResult<u16> {
+                let off = addr.raw() as usize;
+                let s = self.mem.get(off..off + 2).ok_or(BusFault::Unmapped)?;
+                Ok(u16::from_be_bytes([s[0], s[1]]))
+            }
+            fn read_u32(&mut self, addr: PhysAddr) -> BusResult<u32> {
+                let off = addr.raw() as usize;
+                let s = self.mem.get(off..off + 4).ok_or(BusFault::Unmapped)?;
+                Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+            }
+            fn read_u64(&mut self, addr: PhysAddr) -> BusResult<u64> {
+                let hi = u64::from(self.read_u32(addr)?);
+                let lo = u64::from(self.read_u32(PhysAddr::new(addr.raw() + 4))?);
+                Ok((hi << 32) | lo)
+            }
+            fn write_u8(&mut self, addr: PhysAddr, val: u8) -> BusResult<()> {
+                let off = addr.raw() as usize;
+                let slot = self.mem.get_mut(off).ok_or(BusFault::Unmapped)?;
+                *slot = val;
+                Ok(())
+            }
+            fn write_u16(&mut self, addr: PhysAddr, val: u16) -> BusResult<()> {
+                let off = addr.raw() as usize;
+                let s = self.mem.get_mut(off..off + 2).ok_or(BusFault::Unmapped)?;
+                s.copy_from_slice(&val.to_be_bytes());
+                Ok(())
+            }
+            fn write_u32(&mut self, addr: PhysAddr, val: u32) -> BusResult<()> {
+                let off = addr.raw() as usize;
+                let s = self.mem.get_mut(off..off + 4).ok_or(BusFault::Unmapped)?;
+                s.copy_from_slice(&val.to_be_bytes());
+                self.writes.push((addr.raw() as u32, val));
+                Ok(())
+            }
+            fn write_u64(&mut self, addr: PhysAddr, val: u64) -> BusResult<()> {
+                self.write_u32(addr, (val >> 32) as u32)?;
+                self.write_u32(PhysAddr::new(addr.raw() + 4), val as u32)
+            }
+        }
+
+        let mut bus = RecordingBus::new(0x0006_0000);
+        // Program at PA 0x0000_1000 (IR=0, DR=1):
+        //   0: dcbz  0, r3        ; allocate copy-back cache line at EA 0x2000_0000 (PA 0x0002_0000)
+        //   4: stmw  r24, 0(r3)   ; fill all 8 words in buffered line (zero bus writes yet)
+        //   8: lwz   r4, 12(r3)   ; read back buffered word 3 -> r27
+        //  12: dcbst 0, r3        ; flush exact 8 words in order to bus
+        //  16: dcbz  0, r5        ; allocate line at EA 0x2000_0040 (PA 0x0002_0040)
+        //  20: dcbi  0, r5        ; discard line without touching bus memory
+        //  24: dcbz  0, r6        ; allocate line at EA 0x2000_0080 (PA 0x0002_0080)
+        //  28: stw   r7, 0(r8)    ; cache-inhibited (I=1) store -> flushes dcbz line first
+        let prog: [u32; 8] = [
+            (31 << 26) | (3 << 11) | (1014 << 1),    // dcbz 0, r3
+            (47 << 26) | (24 << 21) | (3 << 16),     // stmw r24, 0(r3)
+            (32 << 26) | (4 << 21) | (3 << 16) | 12, // lwz r4, 12(r3)
+            (31 << 26) | (3 << 11) | (54 << 1),      // dcbst 0, r3
+            (31 << 26) | (5 << 11) | (1014 << 1),    // dcbz 0, r5
+            (31 << 26) | (5 << 11) | (470 << 1),     // dcbi 0, r5
+            (31 << 26) | (6 << 11) | (1014 << 1),    // dcbz 0, r6
+            (36 << 26) | (7 << 21) | (8 << 16),      // stw r7, 0(r8)
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            bus.write_u32(PhysAddr::from_u32(0x1000 + (i as u32) * 4), w)
+                .unwrap();
+        }
+        bus.writes.clear();
+
+        let mut cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        {
+            let st = cpu.state_mut();
+            st.pc = 0x1000;
+            st.msr = msr::DR;
+            st.hid0 |= 1 << (31 - 17); // DCE=1
+            // DBAT0: EA 0x2000_0000 -> PA 0x0002_0000, 128 KiB, copy-back (WIMG=0010), RW.
+            st.dbat[0] = BatPair {
+                upper: 0x2000_0000 | 0b10,
+                lower: 0x0002_0000 | (0b0010 << 3) | 0b10,
+            };
+            // DBAT1: EA 0x3000_0000 -> PA 0x0004_0000, 128 KiB, cache-inhibited (WIMG=0101), RW.
+            st.dbat[1] = BatPair {
+                upper: 0x3000_0000 | 0b10,
+                lower: 0x0004_0000 | (0b0101 << 3) | 0b10,
+            };
+            st.gpr[3] = 0x2000_0000;
+            st.gpr[5] = 0x2000_0040;
+            st.gpr[6] = 0x2000_0080;
+            st.gpr[7] = 0xDEAD_BEEF;
+            st.gpr[8] = 0x3000_0000;
+            for i in 0..8u32 {
+                st.gpr[24 + i as usize] = 0x1000_0000 + i;
+            }
+        }
+        let irq = NoIrq;
+
+        // Steps 0..=2: dcbz + stmw + lwz -> zero premature bus writes, buffered read sees r27.
+        for _ in 0..3 {
+            assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        }
+        assert!(bus.writes.is_empty());
+        assert_eq!(cpu.state().gpr[4], 0x1000_0003);
+
+        // Step 3: dcbst flushes exactly 8 words with final data (no zero burst).
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(bus.writes.len(), 8);
+        for i in 0..8u32 {
+            assert_eq!(
+                bus.writes[i as usize],
+                (0x0002_0000 + i * 4, 0x1000_0000 + i)
+            );
+        }
+
+        // Steps 4..=5: dcbz + dcbi leaves bus memory untouched (still 0xAA).
+        bus.writes.clear();
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert!(bus.writes.is_empty());
+        assert!(bus.mem[0x0002_0040..0x0002_0060].iter().all(|&b| b == 0xAA));
+
+        // Steps 6..=7: dcbz followed by I=1 store flushes the 8 zero words before the MMIO write.
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert!(bus.writes.is_empty());
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(bus.writes.len(), 9);
+        for i in 0..8u32 {
+            assert_eq!(bus.writes[i as usize], (0x0002_0080 + i * 4, 0));
+        }
+        assert_eq!(bus.writes[8], (0x0004_0000, 0xDEAD_BEEF));
     }
 }

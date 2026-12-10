@@ -4,7 +4,7 @@
 use rustyppc_core::bus::MemoryBus;
 
 use crate::ppc::exception::{self, Exception, msr, program_srr1};
-use crate::ppc::exec::{ExecOutcome, set_cr_field, translate_err_to_exc};
+use crate::ppc::exec::{ExecOutcome, bus_fault_to_exc, set_cr_field, translate_err_to_exc};
 use crate::ppc::insn::Insn;
 use crate::ppc::mmu::{self, AccessKind, TranslateError};
 use crate::ppc::profile::Ppc32Profile;
@@ -75,7 +75,16 @@ pub(crate) fn exec_opcode_31<B: MemoryBus>(
             next_one()
         }
         // dcbst rA, rB (Load translation/protection; T=1 is no-op)
-        54 => exec_cache_checked(state, profile, pc, insn, AccessKind::Load, bus),
+        54 => exec_cache_checked(
+            state,
+            profile,
+            pc,
+            insn,
+            AccessKind::Load,
+            CacheOp::Flush,
+            bus,
+            tlb,
+        ),
         // mfmsr rD (supervisor)
         83 => {
             if let Some(exc) = check_privileged(state, pc) {
@@ -85,7 +94,16 @@ pub(crate) fn exec_opcode_31<B: MemoryBus>(
             next_one()
         }
         // dcbf rA, rB (Load translation/protection; T=1 is no-op)
-        86 => exec_cache_checked(state, profile, pc, insn, AccessKind::Load, bus),
+        86 => exec_cache_checked(
+            state,
+            profile,
+            pc,
+            insn,
+            AccessKind::Load,
+            CacheOp::Flush,
+            bus,
+            tlb,
+        ),
         // mtcrf CRM, rS
         144 => {
             let crm = insn.crm();
@@ -180,7 +198,16 @@ pub(crate) fn exec_opcode_31<B: MemoryBus>(
             if let Some(exc) = check_privileged(state, pc) {
                 return exc;
             }
-            exec_cache_checked(state, profile, pc, insn, AccessKind::Store, bus)
+            exec_cache_checked(
+                state,
+                profile,
+                pc,
+                insn,
+                AccessKind::Store,
+                CacheOp::Discard,
+                bus,
+                tlb,
+            )
         }
         // mcrxr crfD (copy XER[0..=3] to CR[crfD] and clear XER[0..=3])
         512 => {
@@ -204,8 +231,18 @@ pub(crate) fn exec_opcode_31<B: MemoryBus>(
             state.gpr[insn.rd()] = state.sr[insn.sr()];
             next_one()
         }
-        // sync / eieio
-        598 | 854 => next_one(),
+        // sync (flushes any buffered write-back dcbz line to memory)
+        598 => {
+            if let Err(fault) = tlb.flush_dcbz_line(bus) {
+                return ExecOutcome::Exception {
+                    exc: bus_fault_to_exc(fault),
+                    resume_pc: pc,
+                };
+            }
+            next_one()
+        }
+        // eieio
+        854 => next_one(),
         // mfsrin rD, rB (supervisor)
         659 => {
             if let Some(exc) = check_privileged(state, pc) {
@@ -264,17 +301,26 @@ const fn exec_trap(a: u32, b: u32, to: u8, pc: u32) -> ExecOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CacheOp {
+    Flush,
+    Discard,
+}
+
 /// Performs architectural MMU translation/protection checks for `dcbst`, `dcbf`, and `dcbi`.
 ///
 /// Cache operations targeting direct-store (`SR[T] = 1`) segments are architectural no-ops on
 /// `MPC750` (`MPC750UM §2.3.5.3.1`, `§2.3.6.3.1`).
+#[allow(clippy::too_many_arguments)]
 fn exec_cache_checked<B: MemoryBus>(
     state: &Ppc32State,
     profile: &Ppc32Profile,
     pc: u32,
     insn: Insn,
     kind: AccessKind,
+    op: CacheOp,
     bus: &mut B,
+    tlb: &mut SoftTlb,
 ) -> ExecOutcome {
     let base = if insn.ra() == 0 {
         0
@@ -283,7 +329,20 @@ fn exec_cache_checked<B: MemoryBus>(
     };
     let ea = base.wrapping_add(state.gpr[insn.rb()]);
     match mmu::translate_no_dabr(state, profile, ea, kind, bus) {
-        Ok(_) => next_one(),
+        Ok(tr) => {
+            match op {
+                CacheOp::Flush => {
+                    if let Err(fault) = tlb.flush_dcbz_if_match(tr.phys.as_u32(), bus) {
+                        return ExecOutcome::Exception {
+                            exc: bus_fault_to_exc(fault),
+                            resume_pc: pc,
+                        };
+                    }
+                }
+                CacheOp::Discard => tlb.discard_dcbz_if_match(tr.phys.as_u32()),
+            }
+            next_one()
+        }
         Err(TranslateError::Exception(Exception::Dsi { dsisr, .. }))
             if (dsisr & mmu::dsisr::DIRECT_STORE) != 0 =>
         {
