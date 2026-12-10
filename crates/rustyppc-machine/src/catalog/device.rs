@@ -17,6 +17,7 @@ impl BusKind {
     pub const USB: Self = Self("usb");
     pub const PERSONALITY: Self = Self("personality");
     pub const SERIAL: Self = Self("serial");
+    pub const ONBOARD: Self = Self("onboard");
 }
 
 impl fmt::Display for BusKind {

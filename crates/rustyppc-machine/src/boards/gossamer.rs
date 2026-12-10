@@ -59,13 +59,15 @@ use rustyppc_devices::video::NullDisplay;
 use rustyppc_devices::video::ati_rage_pro::{
     ATI_RAGE_PRO_PCI_ADDR, AtiRagePro, AtiRageProConfig, RageProVramSize,
 };
+use rustyppc_devices::video::monitor::MonitorPreset;
 
-use crate::catalog::device::{BusKind, DeviceCategory};
+use crate::catalog::device::{BusKind, DeviceCategory, ParamValue};
 use crate::catalog::machine::{
     CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology, RomSpec,
     SlotDescriptor,
 };
 use crate::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+use crate::catalog::video::{ATI_RAGE_PRO_ID, ONBOARD_VIDEO_SLOT};
 use crate::machine::{
     BatchOutcome, BuildError, BuildResources, Machine, MachineBuilder, StepOutcome,
 };
@@ -122,7 +124,14 @@ fn decode_ide_slot(slot_id: &str) -> Option<(usize, usize)> {
     None
 }
 
-const GOSSAMER_SLOTS: [SlotDescriptor; 7] = [
+const GOSSAMER_SLOTS: [SlotDescriptor; 8] = [
+    SlotDescriptor {
+        id: ONBOARD_VIDEO_SLOT,
+        label: "Onboard Video",
+        bus: BusKind::ONBOARD,
+        allowed_categories: &[DeviceCategory::Video],
+        required: false,
+    },
     SlotDescriptor {
         id: IDE_SLOT_IDS[0][0],
         label: "Internal IDE 0 Master",
@@ -915,8 +924,44 @@ impl MachineBuilder for GossamerBuilder {
         let mut ide0_drives: [Option<IdeDevice>; 2] = [None, None];
         let mut ide1_drives: [Option<IdeDevice>; 2] = [None, None];
         let mut has_removable_drive = false;
+        let mut vram_size = RageProVramSize::Mib6;
+        let mut monitor = MonitorPreset::DdcMultisync;
 
         for attach in &spec.slots {
+            if attach.slot_id == ONBOARD_VIDEO_SLOT {
+                if attach.device_id != ATI_RAGE_PRO_ID.0 {
+                    return Err(BuildError::InvalidResource(format!(
+                        "unsupported onboard video device '{}'",
+                        attach.device_id
+                    )));
+                }
+                if let Some(vram_val) = attach.params.get("vram_mib") {
+                    let mib = match vram_val {
+                        ParamValue::String(s) => s.parse::<usize>().ok(),
+                        ParamValue::Int(n) => usize::try_from(*n).ok(),
+                        ParamValue::Bool(_) => None,
+                    };
+                    vram_size = mib.and_then(RageProVramSize::from_mib).ok_or_else(|| {
+                        BuildError::InvalidResource(format!(
+                            "unsupported ATI Rage Pro VRAM size in slot '{}'",
+                            attach.slot_id
+                        ))
+                    })?;
+                }
+                if let Some(mon_val) = attach.params.get("monitor") {
+                    let parsed = match mon_val {
+                        ParamValue::String(id) => MonitorPreset::from_id(id),
+                        _ => None,
+                    };
+                    monitor = parsed.ok_or_else(|| {
+                        BuildError::InvalidResource(format!(
+                            "unsupported monitor preset in slot '{}'",
+                            attach.slot_id
+                        ))
+                    })?;
+                }
+                continue;
+            }
             let Some((bus_id, dev_id)) = decode_ide_slot(&attach.slot_id) else {
                 return Err(BuildError::InvalidResource(format!(
                     "expansion slot '{}' is not yet wired on apple.gossamer-rev-bc",
@@ -1059,7 +1104,8 @@ impl MachineBuilder for GossamerBuilder {
             .take()
             .unwrap_or_else(|| Arc::new(NullDisplay));
         let ati_gpu = AtiRagePro::new(AtiRageProConfig {
-            vram_size: RageProVramSize::Mib6,
+            vram_size,
+            monitor,
             irq_sink: Some(Arc::clone(&irq) as Arc<dyn rustyppc_core::irq::IrqSink>),
             irq_id: line::ATI_VIDEO,
             display,
@@ -1142,7 +1188,9 @@ impl MachineBuilder for GossamerBuilder {
                 TraceSubsystem::MACHINE,
                 TraceLevel::Info,
                 TraceKind::Text(format!(
-                    "Gossamer board assembled: MPC750 @ 266.67 MHz, {total_ram_mib} MiB SDRAM, 6 MiB ATI Rage Pro"
+                    "Gossamer board assembled: MPC750 @ 266.67 MHz, {total_ram_mib} MiB SDRAM, {} MiB ATI Rage Pro ({})",
+                    vram_size as usize,
+                    monitor.label()
                 )),
             );
         }
@@ -1280,5 +1328,56 @@ mod tests {
         assert_eq!(c1.state().tb, c2.state().tb);
         assert_eq!(c1.state().dec, c2.state().dec);
         assert_eq!(c1.state().cycles, c2.state().cycles);
+    }
+
+    #[test]
+    fn onboard_video_slot_validates_and_configures_vram_and_monitor() {
+        use crate::catalog::device::DeviceCatalog;
+        use crate::catalog::register_default_devices;
+        use crate::machine::MachineFactory;
+        use crate::spec::SlotAttachment;
+        use crate::validate::validate_spec;
+
+        let mut devices = DeviceCatalog::new();
+        register_default_devices(&mut devices);
+        let mut factory = MachineFactory::new();
+        crate::boards::register_default_boards(&mut factory);
+
+        let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+        spec.dimm_mib = vec![128];
+        spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+        spec.slots.push(
+            SlotAttachment::new(ONBOARD_VIDEO_SLOT, ATI_RAGE_PRO_ID.0)
+                .with_param("vram_mib", ParamValue::String("4".to_owned()))
+                .with_param("monitor", ParamValue::String("apple-ms17".to_owned())),
+        );
+        assert!(validate_spec(&spec, factory.catalog(), &devices).is_ok());
+
+        let rom: Arc<[u8]> = Arc::from(vec![0u8; GOSSAMER_ROM_SIZE]);
+        let mut board = factory
+            .build(&spec, &devices, BuildResources::with_rom(rom))
+            .expect("build with 4 MiB VRAM + apple-ms17");
+
+        // Program ATI BAR2 to 0x8000_0000 via Grackle CONFIG_ADDR/DATA and read MEM_CNTL[3:0] = 7 (4 MiB).
+        let (_, bus) = board.cpu_and_bus_mut(CpuId(0)).unwrap();
+        let cfg_addr = |reg: u32| -> u32 { 0x8000_0000 | (18 << 11) | (reg & 0xFC) };
+        bus.write_u32(PhysAddr(0xFEC0_0000), cfg_addr(0x18).swap_bytes())
+            .unwrap();
+        bus.write_u32(PhysAddr(0xFEE0_0000), 0x8000_0000u32.swap_bytes())
+            .unwrap();
+        bus.write_u32(PhysAddr(0xFEC0_0000), cfg_addr(0x04).swap_bytes())
+            .unwrap();
+        bus.write_u32(PhysAddr(0xFEE0_0000), 0x0000_0002u32.swap_bytes())
+            .unwrap();
+
+        let mem_cntl_be = bus.read_u32(PhysAddr(0x8000_0400 + 0x2C * 4)).unwrap();
+        assert_eq!(mem_cntl_be.swap_bytes() & 0x0F, 7); // 4 MiB SGRAM
+
+        // Invalid VRAM size is rejected by catalog validation.
+        let mut bad = spec.clone();
+        bad.slots[0]
+            .params
+            .insert("vram_mib".to_owned(), ParamValue::String("16".to_owned()));
+        assert!(validate_spec(&bad, factory.catalog(), &devices).is_err());
     }
 }
