@@ -43,6 +43,8 @@ enum PacketPhase {
     Idle,
     /// Waiting for the host to write the 12-byte ATAPI command packet (`CDB`).
     WaitingPacket,
+    /// Returning `IDENTIFY PACKET DEVICE` (`0xA1`) 512-byte ATA PIO data (no trailing status IRQ).
+    IdentifyDataIn,
     /// Returning response data over PIO in chunks bounded by `byte_count_limit`.
     PioDataIn,
     /// Returning response data over a DBDMA `INPUT` stream.
@@ -56,6 +58,7 @@ impl PacketPhase {
             Self::WaitingPacket => 1,
             Self::PioDataIn => 2,
             Self::DmaDataIn => 3,
+            Self::IdentifyDataIn => 4,
         }
     }
 
@@ -65,6 +68,7 @@ impl PacketPhase {
             1 => Ok(Self::WaitingPacket),
             2 => Ok(Self::PioDataIn),
             3 => Ok(Self::DmaDataIn),
+            4 => Ok(Self::IdentifyDataIn),
             _ => Err(SnapshotError::CorruptData("invalid ATAPI packet phase tag")),
         }
     }
@@ -243,7 +247,7 @@ impl AtapiCdrom {
                 self.data_pos = 0;
                 self.chunk_end = self.data_buf.len();
                 self.phase = TransferPhase::Pio(TransferDir::Read);
-                self.packet_phase = PacketPhase::PioDataIn;
+                self.packet_phase = PacketPhase::IdentifyDataIn;
                 self.tf.error = 0;
                 self.tf.sector_count = ireason::IO;
                 self.tf.cyl_low = (self.chunk_end & 0xFF) as u8;
@@ -285,9 +289,13 @@ impl AtapiCdrom {
 
     /// Reads 1, 2, or 4 little-endian bytes from the ATAPI PIO data port.
     pub fn read_data(&mut self, byte_width: usize) -> u32 {
-        if self.packet_phase != PacketPhase::PioDataIn {
+        if !matches!(
+            self.packet_phase,
+            PacketPhase::PioDataIn | PacketPhase::IdentifyDataIn
+        ) {
             return 0;
         }
+        let is_identify = self.packet_phase == PacketPhase::IdentifyDataIn;
         let width = byte_width.clamp(1, 4);
         let mut bytes = [0u8; 4];
         for slot in bytes.iter_mut().take(width) {
@@ -297,7 +305,12 @@ impl AtapiCdrom {
             }
         }
         if self.data_pos >= self.chunk_end {
-            if self.data_pos < self.data_buf.len() {
+            if is_identify {
+                // `IDENTIFY PACKET DEVICE` (`0xA1`) is a single-sector ATA PIO Data-In command:
+                // clear `DRQ` upon draining word 255 without raising a second status-phase IRQ.
+                self.clear_transfer();
+                self.tf.status = status::DRDY | status::DSC;
+            } else if self.data_pos < self.data_buf.len() {
                 self.arm_next_pio_chunk();
             } else {
                 self.finish_packet_ok();
@@ -1067,5 +1080,20 @@ mod tests {
         assert!(!cd.has_media());
         assert!(cd.take_guest_ejected());
         assert!(!cd.take_guest_ejected());
+    }
+
+    #[test]
+    fn identify_packet_device_drains_without_spurious_status_irq() {
+        let mut cd = AtapiCdrom::new(None);
+        cd.execute_command(0xA1);
+        assert!(cd.irq_pending());
+        assert_ne!(cd.task_file().status & status::DRQ, 0);
+        cd.clear_irq();
+        assert!(!cd.irq_pending());
+
+        let id = drain_pio_packet(&mut cd);
+        assert_eq!(id.len(), 512);
+        assert_eq!(cd.task_file().status, status::DRDY | status::DSC);
+        assert!(!cd.irq_pending());
     }
 }
