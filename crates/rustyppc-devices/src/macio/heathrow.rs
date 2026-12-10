@@ -12,6 +12,7 @@
 //!   `+0x20` A ctrl, `+0x30` A data)
 //! - `0x16000..=0x17FFF`: `VIA1` + Apple `Cuda` ([`ViaCuda`]) with 512-byte register stride
 //! - `0x20000..=0x20FFF`: Internal `IDE0` channel ([`AppleIdeChannel`], `IRQ 13`, `DBDMA` Ch 11)
+//! - `0x14000..=0x14FFF`: `Screamer` / `AWACS` audio codec ([`ScreamerAudio`], `IRQ 17`, `DBDMA` Ch 8/9)
 //! - `0x21000..=0x21FFF`: Internal `IDE1` channel ([`AppleIdeChannel`], `IRQ 14`, `DBDMA` Ch 12)
 //! - `0x60000..=0x7FFFF`: 8 KiB strided NVRAM ([`HeathrowNvram`])
 //!
@@ -25,9 +26,6 @@
 //!   (`EXC_SELTO`) on `SELECT` so firmware and OS SCSI bus scans finish cleanly without attached
 //!   SCSI targets. Full SCSI target/DBDMA support is deferred.
 //! - **`BMAC` Ethernet controller** (`0x11000..=0x11FFF`): 10Base-T Ethernet MAC and PHY.
-//! - **`Screamer` / `AWACS` audio interface** (`0x14000..=0x14FFF`): Sound codec control and
-//!   audio `DMA` are unimplemented; `0x14020` (`CODEC_STATUS`) temporarily returns `VALID` +
-//!   `Screamer` Rev 3 (`0x0040_3000`) so firmware audio probing does not spin on a missing codec.
 //! - **`SWIM3` floppy controller** (`0x15000..=0x15FFF`): Internal floppy drive interface.
 //! - **Clock gating side effects of `FCR`**: `MBCR`, `FCR`, and `Aux FCR` retain written values
 //!   for readback without gating clocks or holding sub-cells in reset.
@@ -44,10 +42,9 @@ use rustyppc_core::time::VirtTime;
 use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
 use crate::adb::AdbBus;
-use crate::dma::dbdma::{
-    DbdmaChannel, DbdmaController, DbdmaStreamResult, DbdmaTarget, DrainDbdmaTarget,
-    NullDbdmaTarget,
-};
+use crate::audio::AudioSink;
+use crate::audio::screamer::{AUDIO_CHUNK_BYTES, ScreamerAudio};
+use crate::dma::dbdma::{DbdmaChannel, DbdmaController, NullDbdmaTarget, status as dma_status};
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
@@ -83,6 +80,8 @@ pub mod offset {
     pub const ESCC_LEGACY_END: u64 = 0x1_2FFF;
     pub const ESCC_START: u64 = 0x1_3000;
     pub const ESCC_END: u64 = 0x1_3FFF;
+    pub const AUDIO_START: u64 = 0x1_4000;
+    pub const AUDIO_END: u64 = 0x1_4FFF;
     pub const VIA1_START: u64 = 0x1_6000;
     pub const VIA1_END: u64 = 0x1_7FFF;
     pub const IDE0_START: u64 = 0x2_0000;
@@ -143,6 +142,7 @@ pub struct HeathrowConfig {
     pub adb_bus: Arc<Mutex<AdbBus>>,
     pub ide0_drives: [Option<IdeDevice>; 2],
     pub ide1_drives: [Option<IdeDevice>; 2],
+    pub audio_sink: Option<Arc<dyn AudioSink>>,
     pub trace: Arc<dyn TraceSink>,
 }
 
@@ -162,28 +162,9 @@ impl HeathrowConfig {
             adb_bus: Arc::new(Mutex::new(AdbBus::new())),
             ide0_drives: [None, None],
             ide1_drives: [None, None],
+            audio_sink: None,
             trace: Arc::new(NullTrace),
         }
-    }
-}
-
-/// Minimal zero-fill [`DbdmaTarget`] for Heathrow's unimplemented `AUDIO_IN` DBDMA channel (Ch 9).
-///
-/// Supplies PCM silence so guest audio drivers probing or stopping an input ring retire cleanly
-/// to `STOP` until the full `Screamer` / `AWACS` capture engine is implemented.
-struct SilenceDbdmaTarget;
-
-impl DbdmaTarget for SilenceDbdmaTarget {
-    fn dma_read(&mut self, _key: u8, buf: &mut [u8], _is_last: bool) -> DbdmaStreamResult {
-        buf.fill(0);
-        DbdmaStreamResult::Progress {
-            transferred: buf.len(),
-            end_of_record: false,
-        }
-    }
-
-    fn dma_write(&mut self, _key: u8, _buf: &[u8], _is_last: bool) -> DbdmaStreamResult {
-        DbdmaStreamResult::Stalled
     }
 }
 
@@ -413,6 +394,8 @@ pub struct Heathrow {
     dbdma: DbdmaController,
     mesh: EmptyMeshScsi,
     scc: Z8530,
+    audio: ScreamerAudio,
+    audio_dma_deadline: [Option<VirtTime>; 2],
     via_cuda: ViaCuda,
     ide0: Arc<Mutex<AppleIdeChannel>>,
     ide1: Arc<Mutex<AppleIdeChannel>>,
@@ -473,6 +456,9 @@ impl Heathrow {
         via_cuda.set_trace(Arc::clone(&cfg.trace));
 
         let mesh = EmptyMeshScsi::new(Arc::clone(&irq_sink));
+        let mut audio =
+            ScreamerAudio::new(Some(Arc::clone(&irq_sink)), line::AUDIO, cfg.audio_sink);
+        audio.set_trace(Arc::clone(&cfg.trace));
         let mut ide0 =
             AppleIdeChannel::new(0, cfg.ide0_drives, Some(Arc::clone(&irq_sink)), line::IDE0);
         ide0.set_trace(Arc::clone(&cfg.trace));
@@ -495,6 +481,8 @@ impl Heathrow {
             dbdma,
             mesh,
             scc,
+            audio,
+            audio_dma_deadline: [None, None],
             via_cuda,
             ide0: Arc::new(Mutex::new(ide0)),
             ide1: Arc::new(Mutex::new(ide1)),
@@ -524,36 +512,67 @@ impl Heathrow {
         }
     }
 
+    fn is_audio_channel_runnable(&self, channel_idx: usize) -> bool {
+        let Some(ch) = self.dbdma.channel(channel_idx) else {
+            return false;
+        };
+        let st = ch.status();
+        (st & dma_status::RUN) != 0
+            && (st & (dma_status::DEAD | dma_status::PAUSE)) == 0
+            && (st & (dma_status::ACTIVE | dma_status::WAKE)) != 0
+    }
+
+    fn sync_audio_dma_schedule(&mut self, slot: usize, channel_idx: usize) {
+        if self.is_audio_channel_runnable(channel_idx) {
+            if self.audio_dma_deadline[slot].is_none() {
+                self.audio_dma_deadline[slot] =
+                    Some(self.now.saturating_add(self.audio.chunk_period_ns()));
+            }
+        } else {
+            self.audio_dma_deadline[slot] = None;
+            if slot == 0 {
+                self.audio.flush_playback_carry();
+            }
+        }
+    }
+
     fn step_dbdma_channel(&mut self, channel_idx: usize) {
         let Some(ref dma) = self.dma else {
             return;
         };
+        let bar0_base = self.config.read(0x10, AccessSize::U32) & !0x0F;
         let Some(ch) = self.dbdma.channel_mut(channel_idx) else {
             return;
         };
-        match channel_idx {
+        let deferred = match channel_idx {
             dbdma_channel::AUDIO_OUT => {
-                // TODO: Route Channel 8 to the Screamer / AWACS audio mixer once implemented.
-                let mut drain = DrainDbdmaTarget;
-                ch.step(dma.as_ref(), &mut drain, self.now);
+                let mut target = self.audio.playback_target(AUDIO_CHUNK_BYTES, bar0_base);
+                ch.step(dma.as_ref(), &mut target, self.now);
+                target.finish()
             }
             dbdma_channel::AUDIO_IN => {
-                // TODO: Route Channel 9 to the Screamer / AWACS audio capture engine once implemented.
-                let mut silence = SilenceDbdmaTarget;
-                ch.step(dma.as_ref(), &mut silence, self.now);
+                let mut target = self.audio.capture_target(AUDIO_CHUNK_BYTES, bar0_base);
+                ch.step(dma.as_ref(), &mut target, self.now);
+                target.finish()
             }
             dbdma_channel::IDE0 => {
                 let mut target = self.ide0.lock().unwrap();
                 ch.step(dma.as_ref(), &mut *target, self.now);
+                Vec::new()
             }
             dbdma_channel::IDE1 => {
                 let mut target = self.ide1.lock().unwrap();
                 ch.step(dma.as_ref(), &mut *target, self.now);
+                Vec::new()
             }
             _ => {
                 let mut null = NullDbdmaTarget;
                 ch.step(dma.as_ref(), &mut null, self.now);
+                Vec::new()
             }
+        };
+        for (rel, size, value) in deferred {
+            let _ = self.write_bar(0, rel, size, u64::from(value));
         }
     }
 
@@ -696,10 +715,9 @@ impl PciDevice for Heathrow {
                     .unwrap()
                     .read(offset - offset::IDE1_START, size, self.now)
             }
-            // TODO: Replace this minimal stub with the full `Screamer` / `AWACS` audio codec model
-            // (`G3DEVNOTE §2`). Reports `VALID` (bit 22) + `Screamer` Rev 3 (`0x3000`) on
-            // `CODEC_STATUS` so firmware codec readiness polling completes cleanly.
-            0x1_4020..=0x1_4023 => read_le_word(0x0040_3000, offset, size),
+            offset::AUDIO_START..=offset::AUDIO_END => {
+                self.audio.read(offset - offset::AUDIO_START, size)
+            }
             offset::NVRAM_START..=offset::NVRAM_END => {
                 let rel = offset - offset::NVRAM_START;
                 debug_assert!(rel < NVRAM_WINDOW_SIZE);
@@ -788,6 +806,46 @@ impl PciDevice for Heathrow {
                     .write(offset - offset::DBDMA_START, size, value)?
                 {
                     match ch_idx {
+                        dbdma_channel::AUDIO_OUT => {
+                            let reg_off = (offset - offset::DBDMA_START) & 0xFF;
+                            if self
+                                .trace
+                                .is_enabled(TraceSubsystem::AUDIO, TraceLevel::Debug)
+                                && (reg_off == 0 || reg_off == 0x0C)
+                            {
+                                let st = self.dbdma.channel(ch_idx).map_or(0, |ch| ch.status());
+                                self.trace.record(
+                                    self.now,
+                                    None,
+                                    TraceSubsystem::AUDIO,
+                                    TraceLevel::Debug,
+                                    TraceKind::Text(format!(
+                                        "AUDIO_OUT ch8 reg+{reg_off:#04X} <- {value:#010X} (st={st:#06X})"
+                                    )),
+                                );
+                            }
+                            self.sync_audio_dma_schedule(0, dbdma_channel::AUDIO_OUT);
+                        }
+                        dbdma_channel::AUDIO_IN => {
+                            let reg_off = (offset - offset::DBDMA_START) & 0xFF;
+                            if self
+                                .trace
+                                .is_enabled(TraceSubsystem::AUDIO, TraceLevel::Debug)
+                                && (reg_off == 0 || reg_off == 0x0C)
+                            {
+                                let st = self.dbdma.channel(ch_idx).map_or(0, |ch| ch.status());
+                                self.trace.record(
+                                    self.now,
+                                    None,
+                                    TraceSubsystem::AUDIO,
+                                    TraceLevel::Debug,
+                                    TraceKind::Text(format!(
+                                        "AUDIO_IN ch9 reg+{reg_off:#04X} <- {value:#010X} (st={st:#06X})"
+                                    )),
+                                );
+                            }
+                            self.sync_audio_dma_schedule(1, dbdma_channel::AUDIO_IN);
+                        }
                         dbdma_channel::IDE0 => {
                             self.ide_dma_deadline[0] =
                                 Some(self.now.saturating_add(IDE_CMD_LATENCY_NS));
@@ -814,6 +872,10 @@ impl PciDevice for Heathrow {
                 let (ch, is_data) = decode_escc_macrisc(offset - offset::ESCC_START);
                 self.write_escc(ch, is_data, value);
                 Ok(())
+            }
+            offset::AUDIO_START..=offset::AUDIO_END => {
+                self.audio.set_now(self.now);
+                self.audio.write(offset - offset::AUDIO_START, size, value)
             }
             offset::VIA1_START..=offset::VIA1_END => {
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
@@ -865,6 +927,8 @@ impl PciDevice for Heathrow {
         self.dbdma.reset();
         self.mesh.reset();
         self.scc.reset();
+        self.audio.reset(hard);
+        self.audio_dma_deadline = [None, None];
         self.via_cuda.reset(self.now);
         self.ide0.lock().unwrap().reset();
         self.ide1.lock().unwrap().reset();
@@ -874,6 +938,7 @@ impl PciDevice for Heathrow {
     fn tick(&mut self, now: VirtTime) {
         self.now = now;
         self.scc.set_now(now);
+        self.audio.set_now(now);
         self.via_cuda.tick(now);
         self.scc.poll_rx();
         self.ide0.lock().unwrap().tick(now);
@@ -886,6 +951,16 @@ impl PciDevice for Heathrow {
             self.ide_dma_deadline[1] = None;
             self.step_dbdma_channel(dbdma_channel::IDE1);
         }
+        if self.audio_dma_deadline[0].is_some_and(|deadline| now >= deadline) {
+            self.audio_dma_deadline[0] = None;
+            self.step_dbdma_channel(dbdma_channel::AUDIO_OUT);
+            self.sync_audio_dma_schedule(0, dbdma_channel::AUDIO_OUT);
+        }
+        if self.audio_dma_deadline[1].is_some_and(|deadline| now >= deadline) {
+            self.audio_dma_deadline[1] = None;
+            self.step_dbdma_channel(dbdma_channel::AUDIO_IN);
+            self.sync_audio_dma_schedule(1, dbdma_channel::AUDIO_IN);
+        }
     }
 
     fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
@@ -895,6 +970,8 @@ impl PciDevice for Heathrow {
             self.ide1.lock().unwrap().next_deadline(now),
             self.ide_dma_deadline[0],
             self.ide_dma_deadline[1],
+            self.audio_dma_deadline[0],
+            self.audio_dma_deadline[1],
         ];
         candidates.into_iter().flatten().min()
     }
@@ -919,6 +996,11 @@ impl Snapshotable for Heathrow {
         self.mesh.save_state(writer)?;
         writer.write_u32(self.scc.snapshot_version())?;
         self.scc.save_state(writer)?;
+        writer.write_u32(self.audio.snapshot_version())?;
+        self.audio.save_state(writer)?;
+        for deadline in self.audio_dma_deadline {
+            writer.write_u64(deadline.map_or(u64::MAX, VirtTime::as_nanos))?;
+        }
         writer.write_u32(self.via_cuda.snapshot_version())?;
         self.via_cuda.save_state(writer)?;
         let ide0 = self.ide0.lock().unwrap();
@@ -958,6 +1040,12 @@ impl Snapshotable for Heathrow {
         self.mesh.load_state(reader)?;
         let scc_ver = reader.read_u32()?;
         self.scc.load_state(scc_ver, reader)?;
+        let audio_ver = reader.read_u32()?;
+        self.audio.load_state(audio_ver, reader)?;
+        for slot in &mut self.audio_dma_deadline {
+            let ns = reader.read_u64()?;
+            *slot = (ns != u64::MAX).then(|| VirtTime::from_nanos(ns));
+        }
         let via_ver = reader.read_u32()?;
         self.via_cuda.load_state(via_ver, reader)?;
         let ide0_ver = reader.read_u32()?;
@@ -1057,6 +1145,13 @@ mod tests {
             )
             .unwrap();
 
+        // Paced AUDIO_IN arms a virtual-time deadline and retires to STOP when ticked.
+        let deadline = heathrow
+            .next_deadline(VirtTime::ZERO)
+            .expect("audio_in deadline armed");
+        heathrow.tick(deadline);
+        assert_eq!(heathrow.next_deadline(deadline), None);
+
         // Channel retires cleanly to ACTIVE=0, DEAD=0, and destination buffer is zero-filled.
         let status = heathrow
             .read_bar(0, ch9_base + dma_reg::CHANNEL_STATUS, AccessSize::U32)
@@ -1067,6 +1162,334 @@ mod tests {
         ram.read_bytes(PhysAddr::from_u32(0x1000), &mut pcm)
             .unwrap();
         assert!(pcm.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn screamer_audio_out_dbdma_paces_and_streams_pcm_over_virtual_time() {
+        #[derive(Default)]
+        struct CaptureAudio(Mutex<Vec<(u32, Vec<i16>)>>);
+        impl AudioSink for CaptureAudio {
+            fn push_samples(&self, sample_rate_hz: u32, interleaved_stereo: &[i16]) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((sample_rate_hz, interleaved_stereo.to_vec()));
+            }
+        }
+
+        let ram = Arc::new(TestRam::new(0x4000, 0x00));
+        let irq = Arc::new(HeathrowIrq::new());
+        let sink = Arc::new(CaptureAudio::default());
+        let mut cfg = HeathrowConfig::minimal(irq.clone());
+        cfg.dma = Some(ram.clone());
+        cfg.audio_sink = Some(sink.clone());
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Write 512 stereo big-endian frames (2048 bytes = 2 paced chunks) at PA 0x1000.
+        let mut raw_pcm = Vec::with_capacity(2048);
+        for i in 0..512i16 {
+            raw_pcm.extend_from_slice(&(i * 10).to_be_bytes());
+            raw_pcm.extend_from_slice(&(-i * 10).to_be_bytes());
+        }
+        ram.write_bytes(PhysAddr::from_u32(0x1000), &raw_pcm)
+            .unwrap();
+
+        // Build AUDIO_OUT (Ch 8) ring at 0x0100: OUTPUT_LAST 2048B with INTR=ALWAYS, then STOP.
+        let out_cmd = (u16::from(cmd::OUTPUT_LAST) << 12)
+            | (u16::from(key::STREAM0) << 8)
+            | (u16::from(cond::ALWAYS) << 4);
+        let mut desc0 = [0u8; 16];
+        desc0[0..2].copy_from_slice(&2048u16.to_le_bytes());
+        desc0[2..4].copy_from_slice(&out_cmd.to_le_bytes());
+        desc0[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &desc0).unwrap();
+
+        let stop_cmd = u16::from(cmd::STOP) << 12;
+        let mut desc1 = [0u8; 16];
+        desc1[2..4].copy_from_slice(&stop_cmd.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &desc1).unwrap();
+
+        // Program 44.1 kHz and start Ch 8.
+        heathrow
+            .write_bar(0, offset::AUDIO_START, AccessSize::U32, 0)
+            .unwrap();
+        let ch8_base = offset::DBDMA_START + (dbdma_channel::AUDIO_OUT as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                ch8_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0100,
+            )
+            .unwrap();
+        let run_val = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
+            | u32::from(dma_status::RUN);
+        heathrow
+            .write_bar(
+                0,
+                ch8_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(run_val),
+            )
+            .unwrap();
+
+        // No synchronous drain on write_bar; two virtual-time ticks consume 256 + 256 frames.
+        assert!(sink.0.lock().unwrap().is_empty());
+        let d1 = heathrow
+            .next_deadline(VirtTime::ZERO)
+            .expect("first audio chunk deadline");
+        heathrow.tick(d1);
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+        assert_eq!(sink.0.lock().unwrap()[0].1.len(), 512);
+        // First chunk only finished half of the 2048-byte descriptor -> IRQ 8 not raised yet.
+        assert_eq!(irq.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 8), 0);
+
+        let d2 = heathrow
+            .next_deadline(d1)
+            .expect("second audio chunk deadline");
+        heathrow.tick(d2);
+        assert_eq!(sink.0.lock().unwrap().len(), 2);
+        assert_eq!(sink.0.lock().unwrap()[1].1[0], 2560);
+        assert_eq!(sink.0.lock().unwrap()[1].1[1], -2560);
+        // Descriptor completed -> IRQ 8 fired and STOP cleared the audio deadline.
+        assert_ne!(irq.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 8), 0);
+        assert_eq!(heathrow.next_deadline(d2), None);
+    }
+
+    #[test]
+    fn audio_out_dbdma_executes_load_quad_frame_count_and_store_quad() {
+        #[derive(Default)]
+        struct CaptureFrames(Mutex<Vec<i16>>);
+
+        impl AudioSink for CaptureFrames {
+            fn push_samples(&self, _sample_rate_hz: u32, interleaved_stereo: &[i16]) {
+                self.0.lock().unwrap().extend_from_slice(interleaved_stereo);
+            }
+        }
+
+        let ram = Arc::new(TestRam::new(0x4000, 0x00));
+        let irq = Arc::new(HeathrowIrq::new());
+        let sink = Arc::new(CaptureFrames::default());
+        let mut cfg = HeathrowConfig::minimal(irq.clone());
+        cfg.dma = Some(ram.clone());
+        cfg.audio_sink = Some(sink.clone());
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Program Heathrow BAR0 at 0xF300_0000 and seed Screamer FRAME_COUNT (+0x50).
+        heathrow
+            .config_mut()
+            .write(0x10, AccessSize::U32, 0xF300_0000);
+        heathrow
+            .write_bar(0, offset::AUDIO_START + 0x50, AccessSize::U32, 0x1234_5678)
+            .unwrap();
+
+        // Write 512 stereo frames (2048 B = 2 paced chunks) at PA 0x1000.
+        let mut raw_pcm = Vec::with_capacity(2048);
+        for i in 0..512i16 {
+            raw_pcm.extend_from_slice(&(i + 1).to_be_bytes());
+            raw_pcm.extend_from_slice(&(-(i + 1)).to_be_bytes());
+        }
+        ram.write_bytes(PhysAddr::from_u32(0x1000), &raw_pcm)
+            .unwrap();
+
+        // Classic Sound Manager sequence:
+        // [0] LOAD_QUAD key=SYSTEM req=4 addr=0xF3014050 (Screamer FRAME_COUNT)
+        // [1] OUTPUT_LAST 2048 B from 0x1000
+        // [2] STORE_QUAD key=SYSTEM INTR=ALWAYS addr=0x0800 data=0xCAFE_BABE
+        // [3] STOP
+        let load_cmd = (u16::from(cmd::LOAD_QUAD) << 12) | (u16::from(key::SYSTEM) << 8);
+        let mut d0 = [0u8; 16];
+        d0[0..2].copy_from_slice(&4u16.to_le_bytes());
+        d0[2..4].copy_from_slice(&load_cmd.to_le_bytes());
+        d0[4..8].copy_from_slice(&0xF301_4050u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &d0).unwrap();
+
+        let out_cmd = (u16::from(cmd::OUTPUT_LAST) << 12) | (u16::from(key::STREAM0) << 8);
+        let mut d1 = [0u8; 16];
+        d1[0..2].copy_from_slice(&2048u16.to_le_bytes());
+        d1[2..4].copy_from_slice(&out_cmd.to_le_bytes());
+        d1[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &d1).unwrap();
+
+        let store_cmd = (u16::from(cmd::STORE_QUAD) << 12)
+            | (u16::from(key::SYSTEM) << 8)
+            | (u16::from(cond::ALWAYS) << 4);
+        let mut d2 = [0u8; 16];
+        d2[0..2].copy_from_slice(&4u16.to_le_bytes());
+        d2[2..4].copy_from_slice(&store_cmd.to_le_bytes());
+        d2[4..8].copy_from_slice(&0x0800u32.to_le_bytes());
+        d2[8..12].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0120), &d2).unwrap();
+
+        let stop_cmd = u16::from(cmd::STOP) << 12;
+        let mut d3 = [0u8; 16];
+        d3[2..4].copy_from_slice(&stop_cmd.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0130), &d3).unwrap();
+
+        let ch8_base = offset::DBDMA_START + (dbdma_channel::AUDIO_OUT as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                ch8_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0100,
+            )
+            .unwrap();
+        let run_val = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
+            | u32::from(dma_status::RUN);
+        heathrow
+            .write_bar(
+                0,
+                ch8_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(run_val),
+            )
+            .unwrap();
+
+        // Advance strictly on the two virtual-time audio chunk deadlines.
+        let t1 = heathrow
+            .next_deadline(VirtTime::ZERO)
+            .expect("first audio deadline");
+        heathrow.tick(t1);
+        let t2 = heathrow.next_deadline(t1).expect("second audio deadline");
+        heathrow.tick(t2);
+        assert_eq!(heathrow.next_deadline(t2), None);
+
+        // LOAD_QUAD wrote Screamer FRAME_COUNT back into descriptor 0's cmdDep slot (+0x08).
+        let mut loaded = [0u8; 4];
+        ram.read_bytes(PhysAddr::from_u32(0x0108), &mut loaded)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(loaded), 0x1234_5678);
+
+        // Both 256-frame chunks streamed cleanly and retired to STOP without DEAD.
+        assert_eq!(sink.0.lock().unwrap().len(), 1024);
+        let st = heathrow
+            .read_bar(0, ch8_base + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(st & (dma_status::ACTIVE | dma_status::DEAD), 0);
+
+        // STORE_QUAD wrote its completion tag to RAM and raised Heathrow IRQ 8.
+        let mut tag = [0u8; 4];
+        ram.read_bytes(PhysAddr::from_u32(0x0800), &mut tag)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(tag), 0xCAFE_BABE);
+        assert_ne!(irq.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 8), 0);
+
+        // FRAME_COUNT incremented by all 512 stereo frames.
+        assert_eq!(
+            heathrow
+                .read_bar(0, offset::AUDIO_START + 0x50, AccessSize::U32)
+                .unwrap(),
+            0x1234_5678 + 512
+        );
+    }
+
+    #[test]
+    fn audio_in_store_quad_starts_audio_out_channel_and_streams_pcm() {
+        #[derive(Default)]
+        struct CaptureFrames(Mutex<Vec<i16>>);
+
+        impl AudioSink for CaptureFrames {
+            fn push_samples(&self, _sample_rate_hz: u32, interleaved_stereo: &[i16]) {
+                self.0.lock().unwrap().extend_from_slice(interleaved_stereo);
+            }
+        }
+
+        let ram = Arc::new(TestRam::new(0x4000, 0x00));
+        let irq = Arc::new(HeathrowIrq::new());
+        let sink = Arc::new(CaptureFrames::default());
+        let mut cfg = HeathrowConfig::minimal(irq.clone());
+        cfg.dma = Some(ram.clone());
+        cfg.audio_sink = Some(sink.clone());
+        let mut heathrow = Heathrow::new(cfg);
+
+        heathrow
+            .config_mut()
+            .write(0x10, AccessSize::U32, 0xF300_0000);
+
+        // Ch 8 PCM buffer: 256 stereo frames (1024 B) at PA 0x2000.
+        let mut pcm = Vec::with_capacity(1024);
+        for i in 0..256i16 {
+            pcm.extend_from_slice(&(i * 32).to_be_bytes());
+            pcm.extend_from_slice(&(-i * 32).to_be_bytes());
+        }
+        ram.write_bytes(PhysAddr::from_u32(0x2000), &pcm).unwrap();
+
+        // Ch 8 ring at PA 0x0200: OUTPUT_LAST 1024 B -> STOP.
+        let out_cmd = (u16::from(cmd::OUTPUT_LAST) << 12) | (u16::from(key::STREAM0) << 8);
+        let mut c8_d0 = [0u8; 16];
+        c8_d0[0..2].copy_from_slice(&1024u16.to_le_bytes());
+        c8_d0[2..4].copy_from_slice(&out_cmd.to_le_bytes());
+        c8_d0[4..8].copy_from_slice(&0x2000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0200), &c8_d0).unwrap();
+
+        let stop_cmd = u16::from(cmd::STOP) << 12;
+        let mut stop_desc = [0u8; 16];
+        stop_desc[2..4].copy_from_slice(&stop_cmd.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0210), &stop_desc)
+            .unwrap();
+
+        // Program Ch 8 CommandPtrLo WITHOUT starting Ch 8 directly (matches Sound Manager).
+        let ch8_base = offset::DBDMA_START + (dbdma_channel::AUDIO_OUT as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                ch8_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0200,
+            )
+            .unwrap();
+
+        // Ch 9 ring at PA 0x0100: STORE_QUAD(key=SYSTEM, 0xF3008800, 0xC8008000) -> STOP.
+        let store_cmd = (u16::from(cmd::STORE_QUAD) << 12) | (u16::from(key::SYSTEM) << 8);
+        let mut c9_d0 = [0u8; 16];
+        c9_d0[0..2].copy_from_slice(&4u16.to_le_bytes());
+        c9_d0[2..4].copy_from_slice(&store_cmd.to_le_bytes());
+        c9_d0[4..8].copy_from_slice(&0xF300_8800u32.to_le_bytes());
+        c9_d0[8..12].copy_from_slice(&0xC800_8000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &c9_d0).unwrap();
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &stop_desc)
+            .unwrap();
+
+        // Start only Ch 9 (AUDIO_IN).
+        let ch9_base = offset::DBDMA_START + (dbdma_channel::AUDIO_IN as u64) * 0x100;
+        heathrow
+            .write_bar(
+                0,
+                ch9_base + dma_reg::COMMAND_PTR_LO,
+                AccessSize::U32,
+                0x0100,
+            )
+            .unwrap();
+        let run_val = ((u32::from(dma_status::RUN) | u32::from(dma_status::WAKE)) << 16)
+            | u32::from(dma_status::RUN);
+        heathrow
+            .write_bar(
+                0,
+                ch9_base + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                u64::from(run_val),
+            )
+            .unwrap();
+
+        // First virtual-time tick executes Ch 9's STORE_QUAD, which starts Ch 8 and arms Ch 8's deadline.
+        let t1 = heathrow
+            .next_deadline(VirtTime::ZERO)
+            .expect("Ch 9 deadline");
+        heathrow.tick(t1);
+        let ch8_st = heathrow
+            .read_bar(0, ch8_base + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_ne!(ch8_st & dma_status::RUN, 0);
+        assert_ne!(ch8_st & dma_status::ACTIVE, 0);
+
+        // Second virtual-time tick executes Ch 8 and streams all 256 stereo frames.
+        let t2 = heathrow.next_deadline(t1).expect("Ch 8 deadline");
+        heathrow.tick(t2);
+        assert_eq!(sink.0.lock().unwrap().len(), 512);
+        assert_eq!(sink.0.lock().unwrap()[2], 32);
+        assert_eq!(sink.0.lock().unwrap()[3], -32);
+        assert_eq!(heathrow.next_deadline(t2), None);
     }
 
     #[test]

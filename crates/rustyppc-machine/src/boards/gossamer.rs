@@ -41,6 +41,7 @@ use rustyppc_devices::bridge::grackle::{
 };
 use rustyppc_devices::i2c::I2cBus;
 use rustyppc_devices::i2c::spd::SdramSpdEeprom;
+use rustyppc_devices::i2c::tda7433::{TDA7433_ADDR7, Tda7433};
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::irq::heathrow::{HeathrowIrq, line};
 use rustyppc_devices::macio::heathrow::{HEATHROW_PCI_ADDR, Heathrow, HeathrowConfig};
@@ -983,6 +984,10 @@ impl MachineBuilder for GossamerBuilder {
                 "Gossamer DIMM SPD I2C address 0x{addr7:02x} must be unique"
             );
         }
+        assert!(
+            i2c_bus.attach(TDA7433_ADDR7, Box::new(Tda7433::new())),
+            "Gossamer TDA7433 I2C address 0x{TDA7433_ADDR7:02x} must be unique"
+        );
 
         let mut adb = AdbBus::new();
         adb.attach(Box::new(AdbKeyboard::new()));
@@ -1004,6 +1009,7 @@ impl MachineBuilder for GossamerBuilder {
             adb_bus: Arc::clone(&adb_bus),
             ide0_drives,
             ide1_drives,
+            audio_sink: resources.audio.take(),
             trace: Arc::clone(&trace),
         });
         let ide_channels = [

@@ -332,6 +332,7 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         adb_bus: Arc::new(Mutex::new(AdbBus::new())),
         ide0_drives: [None, None],
         ide1_drives: [None, None],
+        audio_sink: None,
         trace: Arc::new(rustyppc_debug::trace::NullTrace),
     });
     assert!(grackle.attach_device(HEATHROW_PCI_ADDR, Box::new(heathrow)));
