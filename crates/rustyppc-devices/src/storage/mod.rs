@@ -6,6 +6,7 @@
 pub mod apple_ide;
 pub mod ata;
 pub mod atapi;
+pub mod scsi;
 
 use std::fmt;
 
