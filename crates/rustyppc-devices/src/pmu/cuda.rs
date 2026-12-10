@@ -373,10 +373,15 @@ impl Cuda {
                     self.schedule(PendingSrAction::NotifyEndOfTransfer, now);
                 }
             }
-        } else if !tip_low && tack != self.last_tack && self.phase == TransferPhase::Idle {
-            // Host toggled TACK while TIP# is deasserted (Cuda idle sync handshake):
-            // TACK 1->0 pulls TREQ# low and clocks an SR completion; TACK 0->1 releases TREQ# high
-            // and clocks the closing SR completion.
+        } else if !tip_low && tack != self.last_tack {
+            // Host toggled TACK while TIP# is deasserted (Cuda idle sync / abort handshake):
+            // TACK 1->0 aborts any pending response, pulls TREQ# low, and clocks an SR completion;
+            // TACK 0->1 returns to Idle, releases TREQ# high, and clocks the closing SR completion.
+            self.i2c_stream_addr7 = None;
+            self.in_buf.clear();
+            self.out_buf.clear();
+            self.out_idx = 0;
+            self.phase = TransferPhase::Idle;
             if !tack {
                 via.set_input_b_bit(TREQ_BIT_INDEX, false);
                 self.schedule(PendingSrAction::NotifyResponseReady, now);
@@ -1389,5 +1394,50 @@ mod tests {
 
         // Once the queue is drained, autopoll returns to zero-overhead idle.
         assert_eq!(vc.next_deadline(now), None);
+    }
+
+    #[test]
+    fn cuda_tack_abort_handshake_recovers_from_pending_response() {
+        let pic = Arc::new(HeathrowIrq::new());
+        let mut vc = ViaCuda::new(Some(pic), line::VIA_CUDA, None, DEFAULT_RTC_MAC_SECS);
+        let mut now = VirtTime::ZERO;
+        init_via_cuda(&mut vc, now);
+
+        // Send a GET_TIME packet and let Cuda enter ResponseReady with TREQ# low.
+        vc.write_reg(reg::ACR, 0x1C, now);
+        vc.write_reg(reg::SR, PKT_CUDA, now);
+        vc.write_reg(reg::ORB, BIT_TACK, now);
+        now = vc.next_deadline(now).expect("first tx byte deadline");
+        vc.tick(now);
+        vc.write_reg(reg::SR, CMD_GET_TIME, now);
+        vc.write_reg(reg::ORB, 0, now);
+        now = vc.next_deadline(now).expect("second tx byte deadline");
+        vc.tick(now);
+        vc.write_reg(reg::ACR, 0x0C, now);
+        vc.write_reg(reg::ORB, BIT_TIP | BIT_TACK, now);
+        now = vc.next_deadline(now).expect("response ready deadline");
+        vc.tick(now);
+        let _ = vc.read_reg(reg::SR, now);
+        assert_eq!(vc.read_reg(reg::ORB, now) & (1 << TREQ_BIT_INDEX), 0);
+
+        // Abort the unread response by toggling TACK 1->0->1 while TIP# stays high.
+        vc.write_reg(reg::ORB, BIT_TIP, now);
+        now = vc.next_deadline(now).expect("abort low deadline");
+        vc.tick(now);
+        assert_ne!(vc.read_reg(reg::IFR, now) & irq_bit::SR, 0);
+        let _ = vc.read_reg(reg::SR, now);
+        assert_eq!(vc.read_reg(reg::ORB, now) & (1 << TREQ_BIT_INDEX), 0);
+
+        vc.write_reg(reg::ORB, BIT_TIP | BIT_TACK, now);
+        now = vc.next_deadline(now).expect("abort high deadline");
+        vc.tick(now);
+        assert_ne!(vc.read_reg(reg::IFR, now) & irq_bit::SR, 0);
+        let _ = vc.read_reg(reg::SR, now);
+        assert_ne!(vc.read_reg(reg::ORB, now) & (1 << TREQ_BIT_INDEX), 0);
+
+        // Subsequent normal packet exchange succeeds cleanly from Idle.
+        let reply = exchange_packet(&mut vc, &[PKT_CUDA, CMD_GET_TIME], &mut now);
+        assert_eq!(reply.len(), 7);
+        assert_eq!(&reply[0..3], &[PKT_CUDA, 0x00, CMD_GET_TIME]);
     }
 }
