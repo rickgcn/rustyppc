@@ -56,6 +56,7 @@ enum DialogMode {
     Wizard,
     AppSettings,
     Settings,
+    NewDisk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,8 @@ enum ChromeTarget {
     SettingsCategory(SettingsCategory),
     SettingsSave,
     SettingsCancel,
+    NewDiskCreate,
+    NewDiskCancel,
     Form(FormHitTarget),
 }
 
@@ -225,6 +228,11 @@ impl ModalState {
                     body,
                     is_error,
                 } => show_alert(self.hwnd, &title, &body, is_error),
+                Effect::OpenSubWindow(SubWindow::NewDiskDialog) => {
+                    let owner = self.hwnd;
+                    let palette = self.palette;
+                    run_new_disk_modal(owner, self.ctrl_mut(), palette);
+                }
                 Effect::CloseSubWindow(SubWindow::NewMachineWizard)
                     if self.mode == DialogMode::Wizard =>
                 {
@@ -237,6 +245,11 @@ impl ModalState {
                 }
                 Effect::CloseSubWindow(SubWindow::MachineSettings)
                     if self.mode == DialogMode::Settings =>
+                {
+                    self.closed = true;
+                }
+                Effect::CloseSubWindow(SubWindow::NewDiskDialog)
+                    if self.mode == DialogMode::NewDisk =>
                 {
                     self.closed = true;
                 }
@@ -280,6 +293,9 @@ impl ModalState {
             }
             DialogMode::Settings => {
                 self.render_settings(w, h, hovered_form.as_ref(), pressed_form.as_ref());
+            }
+            DialogMode::NewDisk => {
+                self.render_new_disk(w, h, hovered_form.as_ref(), pressed_form.as_ref());
             }
         }
 
@@ -760,6 +776,67 @@ impl ModalState {
         }
     }
 
+    fn render_new_disk(
+        &mut self,
+        w: f32,
+        h: f32,
+        hovered_form: Option<&FormHitTarget>,
+        pressed_form: Option<&FormHitTarget>,
+    ) {
+        let sections = self.ctrl().new_disk_sections();
+        let validation = self.ctrl().new_disk_validation();
+        let body_h = (h - FOOTER_H).max(80.0);
+
+        let form_vp = RectF::new(0.0, 0.0, w, body_h);
+        self.form_frame = render_form_sections(
+            &self.canvas,
+            &self.palette,
+            &sections,
+            form_vp,
+            self.scroll_y,
+            hovered_form,
+            pressed_form,
+            &self.edits,
+        );
+
+        let footer = RectF::new(0.0, body_h, w, FOOTER_H);
+        self.canvas.fill_rect(footer, self.palette.bg_sidebar.d2d());
+        self.canvas.draw_line(
+            0.0,
+            footer.y + 0.5,
+            w,
+            footer.y + 0.5,
+            1.0,
+            self.palette.border.d2d(),
+        );
+
+        let btn_h = 30.0;
+        let btn_y = footer.y + (footer.h - btn_h) * 0.5;
+        let can_submit = validation.as_ref().is_none_or(|v| v.can_submit);
+
+        let create_rect = RectF::new(w - 104.0, btn_y, 88.0, btn_h);
+        self.draw_footer_button(
+            create_rect,
+            "Create",
+            ChromeTarget::NewDiskCreate,
+            true,
+            can_submit,
+        );
+
+        let cancel_rect = RectF::new(w - 196.0, btn_y, 84.0, btn_h);
+        self.draw_footer_button(
+            cancel_rect,
+            "Cancel",
+            ChromeTarget::NewDiskCancel,
+            false,
+            true,
+        );
+
+        if let Some(val) = validation {
+            self.draw_validation_status(footer, w - 208.0, val.tone, &val.message);
+        }
+    }
+
     fn draw_footer_button(
         &mut self,
         rect: RectF,
@@ -866,6 +943,8 @@ impl ModalState {
             }
             ChromeTarget::SettingsSave => self.dispatch(AppAction::SettingsSave),
             ChromeTarget::SettingsCancel => self.dispatch(AppAction::SettingsCancel),
+            ChromeTarget::NewDiskCreate => self.dispatch(AppAction::NewDiskCreate),
+            ChromeTarget::NewDiskCancel => self.dispatch(AppAction::NewDiskCancel),
             ChromeTarget::Form(ft) => match ft {
                 FormHitTarget::Checkbox { id, checked } => {
                     let act = self.field_changed_action(id, FieldValue::Bool(!checked));
@@ -876,6 +955,7 @@ impl ModalState {
                         DialogMode::Wizard => AppAction::WizardBrowseRom,
                         DialogMode::AppSettings => return,
                         DialogMode::Settings => AppAction::SettingsBrowseField(id),
+                        DialogMode::NewDisk => AppAction::NewDiskBrowsePath,
                     };
                     self.dispatch(act);
                 }
@@ -943,6 +1023,7 @@ impl ModalState {
             DialogMode::Wizard => AppAction::WizardFieldChanged(id, val),
             DialogMode::AppSettings => AppAction::AppSettingsFieldChanged(id, val),
             DialogMode::Settings => AppAction::SettingsFieldChanged(id, val),
+            DialogMode::NewDisk => AppAction::NewDiskFieldChanged(id, val),
         }
     }
 }
@@ -1008,6 +1089,19 @@ pub fn run_settings_modal(owner: HWND, ctrl: &mut AppController, palette: WinPal
         &title,
         780.0,
         560.0,
+        ctrl,
+        palette,
+    );
+}
+
+/// Runs the owned modal `New Disk Image` window until created or canceled.
+pub fn run_new_disk_modal(owner: HWND, ctrl: &mut AppController, palette: WinPalette) {
+    run_modal(
+        owner,
+        DialogMode::NewDisk,
+        "New Disk Image",
+        540.0,
+        280.0,
         ctrl,
         palette,
     );
@@ -1226,7 +1320,8 @@ unsafe extern "system" fn dialog_wnd_proc(
                         let val = match field_id {
                             FieldId::SerialATcpPort
                             | FieldId::GdbPort
-                            | FieldId::AppSwitchPrefixLen => {
+                            | FieldId::AppSwitchPrefixLen
+                            | FieldId::NewDiskSizeMib => {
                                 if let Ok(n) = text.trim().parse::<u32>() {
                                     FieldValue::Uint(n)
                                 } else {
@@ -1354,6 +1449,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                     DialogMode::Wizard => AppAction::WizardCancel,
                     DialogMode::AppSettings => AppAction::AppSettingsCancel,
                     DialogMode::Settings => AppAction::SettingsCancel,
+                    DialogMode::NewDisk => AppAction::NewDiskCancel,
                 };
                 st.dispatch(cancel);
                 return LRESULT(0);
@@ -1366,6 +1462,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 DialogMode::Wizard => AppAction::WizardCancel,
                 DialogMode::AppSettings => AppAction::AppSettingsCancel,
                 DialogMode::Settings => AppAction::SettingsCancel,
+                DialogMode::NewDisk => AppAction::NewDiskCancel,
             };
             st.dispatch(cancel);
             st.closed = true;

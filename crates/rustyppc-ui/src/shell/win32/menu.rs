@@ -8,11 +8,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, EnableMenuItem, GetMenuBarInfo,
-    GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetWindowRect, HMENU, MENUBARINFO,
-    MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, OBJID_MENU, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenu,
+    AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DeleteMenu, EnableMenuItem,
+    GetMenuBarInfo, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetWindowRect, HMENU,
+    InsertMenuW, MENUBARINFO, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_DISABLED, MF_ENABLED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, OBJID_MENU, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
 };
 use windows::core::PCWSTR;
 
@@ -203,8 +203,127 @@ pub const fn command_label(cmd: CommandId) -> &'static str {
     }
 }
 
+/// First Win32 `WM_COMMAND` identifier reserved for dynamically populated removable-drive items.
+const DYNAMIC_MEDIA_ID_BASE: u32 = 6000;
+
+/// Action bound to a dynamically generated removable-media menu item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DynamicMenuAction {
+    InsertMedia(String),
+    EjectMedia(String),
+}
+
+/// Manages the dynamic per-drive removable-media submenus inside the native `Machine` menu.
+pub struct DynamicMediaMenu {
+    machine_menu: HMENU,
+    anchor_pos: u32,
+    inserted_count: u32,
+    actions: Vec<(u32, DynamicMenuAction)>,
+}
+
+impl DynamicMediaMenu {
+    /// Rebuilds the removable-drive submenus whenever the `Machine` popup menu is about to open.
+    pub fn sync_if_machine_menu(&mut self, menu: HMENU, ctrl: &AppController) {
+        if menu != self.machine_menu {
+            return;
+        }
+        // SAFETY: `self.machine_menu` is owned by the main window menu bar; `DeleteMenu` destroys
+        // previously inserted child `HMENU` popups without leaking handles.
+        unsafe {
+            for _ in 0..self.inserted_count {
+                let _ = DeleteMenu(self.machine_menu, self.anchor_pos, MF_BYPOSITION);
+            }
+            self.inserted_count = 0;
+            self.actions.clear();
+
+            let drives = ctrl.selected_removable_drives();
+            if drives.is_empty() {
+                let placeholder = to_wide("No Removable Drives");
+                let _ = InsertMenuW(
+                    self.machine_menu,
+                    self.anchor_pos,
+                    MF_BYPOSITION | MF_STRING | MF_DISABLED | MF_GRAYED,
+                    0,
+                    PCWSTR(placeholder.as_ptr()),
+                );
+                self.inserted_count = 1;
+                return;
+            }
+
+            let mut next_id = DYNAMIC_MEDIA_ID_BASE;
+            for (idx, drive) in drives.into_iter().enumerate() {
+                let Ok(sub) = CreatePopupMenu() else {
+                    continue;
+                };
+                let header = match &drive.media_name {
+                    Some(name) => format!("Media: {name}"),
+                    None => "Tray empty".to_owned(),
+                };
+                let header_w = to_wide(&header);
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING | MF_DISABLED | MF_GRAYED,
+                    0,
+                    PCWSTR(header_w.as_ptr()),
+                );
+                add_sep(sub);
+
+                let insert_id = next_id;
+                next_id += 1;
+                let ins_w = to_wide(drive.insert_label);
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING | MF_ENABLED,
+                    insert_id as usize,
+                    PCWSTR(ins_w.as_ptr()),
+                );
+                self.actions.push((
+                    insert_id,
+                    DynamicMenuAction::InsertMedia(drive.slot_id.clone()),
+                ));
+
+                let eject_id = next_id;
+                next_id += 1;
+                let ej_w = to_wide(drive.eject_label);
+                let eject_flags = if drive.media_name.is_some() {
+                    MF_STRING | MF_ENABLED
+                } else {
+                    MF_STRING | MF_DISABLED | MF_GRAYED
+                };
+                let _ = AppendMenuW(sub, eject_flags, eject_id as usize, PCWSTR(ej_w.as_ptr()));
+                self.actions
+                    .push((eject_id, DynamicMenuAction::EjectMedia(drive.slot_id)));
+
+                let label_w = to_wide(&drive.menu_label);
+                let _ = InsertMenuW(
+                    self.machine_menu,
+                    self.anchor_pos + idx as u32,
+                    MF_BYPOSITION | MF_POPUP,
+                    sub.0 as usize,
+                    PCWSTR(label_w.as_ptr()),
+                );
+                self.inserted_count += 1;
+            }
+        }
+    }
+
+    /// Resolves a Win32 `WM_COMMAND` identifier emitted by a dynamic removable-media submenu.
+    pub fn resolve(&self, id: u32) -> Option<DynamicMenuAction> {
+        self.actions
+            .iter()
+            .find(|(cmd_id, _)| *cmd_id == id)
+            .map(|(_, action)| action.clone())
+    }
+}
+
+/// Top-level native menu bar together with the handle tracker for dynamic `Machine` drive submenus.
+pub struct MainMenuHandles {
+    pub bar: HMENU,
+    pub media: DynamicMediaMenu,
+}
+
 /// Builds the main window's native Win32 menu bar (`File / Machine / View / Tools / Help`).
-pub fn build_main_menu() -> windows::core::Result<HMENU> {
+pub fn build_main_menu() -> windows::core::Result<MainMenuHandles> {
     // SAFETY: Standard Win32 menu construction using null-terminated UTF-16 strings.
     unsafe {
         let bar = CreateMenu()?;
@@ -253,8 +372,14 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
         add_submenu(machine, keys, "Send &Keys");
 
         add_sep(machine);
-        add_cmd(machine, CommandId::InsertCdImage, "Insert &Disc Image...");
-        add_cmd(machine, CommandId::EjectCd, "&Eject Disc");
+        let media_anchor_pos = GetMenuItemCount(Some(machine)).max(0) as u32;
+        let placeholder_w = to_wide("No Removable Drives");
+        let _ = AppendMenuW(
+            machine,
+            MF_STRING | MF_DISABLED | MF_GRAYED,
+            0,
+            PCWSTR(placeholder_w.as_ptr()),
+        );
         add_sep(machine);
         add_cmd(machine, CommandId::SaveSnapshot, "Save &Snapshot");
         add_cmd(machine, CommandId::OpenSnapshots, "Snapshot &Manager...");
@@ -313,7 +438,15 @@ pub fn build_main_menu() -> windows::core::Result<HMENU> {
         add_cmd(help, CommandId::About, "&About RustyPPC");
         add_submenu(bar, help, "&Help");
 
-        Ok(bar)
+        Ok(MainMenuHandles {
+            bar,
+            media: DynamicMediaMenu {
+                machine_menu: machine,
+                anchor_pos: media_anchor_pos,
+                inserted_count: 1,
+                actions: Vec::new(),
+            },
+        })
     }
 }
 

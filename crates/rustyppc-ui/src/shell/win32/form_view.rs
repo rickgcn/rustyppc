@@ -125,6 +125,8 @@ pub const fn field_to_ctrl_id(id: FieldId) -> u32 {
             FieldId::EthActions => 30,
             FieldId::OnboardVideoVram => 96,
             FieldId::OnboardVideoMonitor => 97,
+            FieldId::NewDiskPath => 98,
+            FieldId::NewDiskSizeMib => 99,
             FieldId::StorageDevice(slot) => 32 + (slot as u32) * 4,
             FieldId::StorageImage(slot) => 33 + (slot as u32) * 4,
             FieldId::StorageReadOnly(slot) => 34 + (slot as u32) * 4,
@@ -168,6 +170,8 @@ pub const fn ctrl_id_to_field(ctrl_id: u32) -> Option<FieldId> {
         Some(30) => Some(FieldId::EthActions),
         Some(96) => Some(FieldId::OnboardVideoVram),
         Some(97) => Some(FieldId::OnboardVideoMonitor),
+        Some(98) => Some(FieldId::NewDiskPath),
+        Some(99) => Some(FieldId::NewDiskSizeMib),
         Some(n) if n >= 32 && n < 96 => {
             let slot = ((n - 32) / 4) as u8;
             match (n - 32) % 4 {
@@ -536,6 +540,7 @@ fn render_field(
             value,
             placeholder,
             browse_label,
+            secondary_action,
             status,
         } => {
             canvas.draw_text(
@@ -546,9 +551,19 @@ fn render_field(
                 true,
                 label_color.d2d(),
             );
-            let btn_w = 88.0;
-            let box_rect = RectF::new(x, y + 20.0, (w - btn_w - 8.0).max(100.0), 30.0);
-            let btn_rect = RectF::new(box_rect.right() + 8.0, y + 20.0, btn_w, 30.0);
+            let browse_w = 84.0;
+            let sec_w = if secondary_action.is_some() {
+                72.0
+            } else {
+                0.0
+            };
+            let extra_w = if secondary_action.is_some() {
+                browse_w + sec_w + 16.0
+            } else {
+                browse_w + 8.0
+            };
+            let box_rect = RectF::new(x, y + 20.0, (w - extra_w).max(100.0), 30.0);
+            let btn_rect = RectF::new(box_rect.right() + 8.0, y + 20.0, browse_w, 30.0);
 
             draw_input_frame(
                 canvas,
@@ -587,6 +602,26 @@ fn render_field(
                 target: browse_target,
                 enabled,
             });
+
+            if let Some(act) = secondary_action {
+                let sec_rect = RectF::new(btn_rect.right() + 8.0, y + 20.0, sec_w, 30.0);
+                let sec_enabled = act.enabled.is_enabled();
+                let sec_target = FormHitTarget::FieldAction(act.id);
+                draw_form_button(
+                    canvas,
+                    palette,
+                    sec_rect,
+                    act.label,
+                    sec_enabled,
+                    hovered == Some(&sec_target),
+                    pressed == Some(&sec_target),
+                );
+                frame.hits.push(FormHit {
+                    rect: sec_rect,
+                    target: sec_target,
+                    enabled: sec_enabled,
+                });
+            }
 
             let mut cur_y = box_rect.bottom();
             if let Some(st) = status {

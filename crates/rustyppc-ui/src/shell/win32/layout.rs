@@ -52,9 +52,15 @@ pub enum HitTarget {
         commands: Vec<CommandId>,
     },
     SelectVm(String),
+    InsertMediaSlot(String),
+    EjectMediaSlot(String),
     Splitter,
     DisplayArea,
     StatusIndicator(&'static str),
+    StatusLed {
+        label: &'static str,
+        cmd: CommandId,
+    },
     DockSplitter(DockSide),
     DockTab {
         side: DockSide,
@@ -787,13 +793,14 @@ fn render_summary_pane(
 
     y += 64.0;
 
-    // ── Top Hero Row: 4:3 Preview (Left ~42%) + Storage & Firmware/State (Right ~58%) ──
+    // ── Top Hero Row: 4:3 Preview (Left ~42%) + Firmware & State / Notes (Right ~58%) ──
     let gap = 14.0;
     let two_col = content_w >= 640.0;
-    let hero_h = 282.0;
+    let has_notes = !summary.notes.trim().is_empty();
+    let hero_h = if has_notes { 224.0 } else { 206.0 };
 
     let left_w = if two_col {
-        ((content_w - gap) * 0.42).clamp(264.0, 356.0)
+        ((content_w - gap) * 0.42).clamp(248.0, 340.0)
     } else {
         content_w
     };
@@ -811,44 +818,34 @@ fn render_summary_pane(
     if two_col {
         let right_x = content_x + left_w + gap;
         let right_w = content_w - left_w - gap;
-        let storage_h = 140.0;
-        let storage_card = RectF::new(right_x, y, right_w, storage_h);
-        render_storage_card(
-            canvas,
-            ctrl,
-            palette,
-            pointer,
-            storage_card,
-            summary,
-            layout,
-        );
+        if has_notes {
+            let fw_h = 132.0;
+            let fw_card = RectF::new(right_x, y, right_w, fw_h);
+            render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
 
-        let fw_y = y + storage_h + 12.0;
-        let fw_h = hero_h - storage_h - 12.0;
-        let fw_card = RectF::new(right_x, fw_y, right_w, fw_h);
-        render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
+            let notes_y = y + fw_h + 10.0;
+            let notes_h = (hero_h - fw_h - 10.0).max(58.0);
+            let notes_card = RectF::new(right_x, notes_y, right_w, notes_h);
+            render_notes_card(canvas, palette, notes_card, summary);
+        } else {
+            let fw_card = RectF::new(right_x, y, right_w, hero_h);
+            render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
+        }
         y += hero_h + gap;
     } else {
         y += hero_h + gap;
-        let storage_card = RectF::new(content_x, y, content_w, 136.0);
-        render_storage_card(
-            canvas,
-            ctrl,
-            palette,
-            pointer,
-            storage_card,
-            summary,
-            layout,
-        );
-        y += 136.0 + gap;
-        let fw_card = RectF::new(content_x, y, content_w, 128.0);
+        let fw_card = RectF::new(content_x, y, content_w, 132.0);
         render_firmware_card(canvas, palette, pointer, fw_card, summary, layout);
-        y += 128.0 + gap;
+        y += 132.0 + gap;
+        if has_notes {
+            let notes_card = RectF::new(content_x, y, content_w, 72.0);
+            render_notes_card(canvas, palette, notes_card, summary);
+            y += 72.0 + gap;
+        }
     }
 
     // ── Full-Width Hardware Card ──
-    let has_notes = !summary.notes.trim().is_empty();
-    let hw_h = 180.0_f32;
+    let hw_h = 176.0_f32;
     if y + 116.0 <= rect.bottom() {
         let clamped_hw = hw_h.min((rect.bottom() - y - 16.0).max(116.0));
         let hw_card = RectF::new(content_x, y, content_w, clamped_hw);
@@ -856,11 +853,18 @@ fn render_summary_pane(
         y += clamped_hw + gap;
     }
 
-    // ── Conditional Notes Card (only shown when user has written notes) ──
-    if has_notes && y + 58.0 <= rect.bottom() - 12.0 {
-        let notes_h = (rect.bottom() - y - 16.0).clamp(58.0, 96.0);
-        let notes_card = RectF::new(content_x, y, content_w, notes_h);
-        render_notes_card(canvas, palette, notes_card, summary);
+    // ── Full-Width Storage Card (directly below Hardware, displaying all attached drives) ──
+    if y + 86.0 <= rect.bottom() - 8.0 {
+        let cols = if content_w >= 560.0 { 2usize } else { 1usize };
+        let rows = if summary.drives.is_empty() {
+            1
+        } else {
+            summary.drives.len().div_ceil(cols)
+        };
+        let desired_h = 58.0 + (rows as f32) * 44.0;
+        let storage_h = desired_h.min((rect.bottom() - y - 14.0).max(86.0));
+        let storage_card = RectF::new(content_x, y, content_w, storage_h);
+        render_storage_card(canvas, palette, pointer, storage_card, summary, layout);
     }
 }
 
@@ -973,10 +977,8 @@ fn render_preview_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_storage_card(
     canvas: &mut D2dCanvas,
-    ctrl: &AppController,
     palette: &WinPalette,
     pointer: &PointerState,
     card: RectF,
@@ -1005,7 +1007,7 @@ fn render_storage_card(
         "Configure...",
         CommandId::OpenVmSettings,
         true,
-        "Configure IDE drives and disk images",
+        "Configure storage drives and disk images",
         layout,
     );
     canvas.draw_line(
@@ -1029,20 +1031,21 @@ fn render_storage_card(
         return;
     }
 
-    let mut row_y = card.y + 49.0;
     let row_h = 36.0;
     let row_gap = 8.0;
-    let can_insert = ctrl
-        .command_state(CommandId::InsertCdImage)
-        .enabled
-        .is_enabled();
-    let can_eject = ctrl.command_state(CommandId::EjectCd).enabled.is_enabled();
+    let col_gap = 10.0;
+    let two_cols = w >= 520.0;
+    let cell_w = if two_cols { (w - col_gap) * 0.5 } else { w };
 
-    for drive in summary.drives.iter().take(2) {
+    for (idx, drive) in summary.drives.iter().enumerate() {
+        let row_idx = if two_cols { idx / 2 } else { idx };
+        let col_idx = if two_cols { idx % 2 } else { 0 };
+        let row_y = card.y + 49.0 + (row_idx as f32) * (row_h + row_gap);
         if row_y + row_h > card.bottom() - 6.0 {
             break;
         }
-        let row_rect = RectF::new(x, row_y, w, row_h);
+        let cell_x = x + (col_idx as f32) * (cell_w + col_gap);
+        let row_rect = RectF::new(cell_x, row_y, cell_w, row_h);
         canvas.fill_rounded_rect(row_rect, 6.0, palette.bg_control.d2d_alpha(0.65));
         canvas.stroke_rounded_rect(row_rect, 6.0, 1.0, palette.border.d2d());
 
@@ -1066,7 +1069,7 @@ fn render_storage_card(
         );
 
         let slot_x = row_rect.x + 34.0;
-        let slot_w = 82.0;
+        let slot_w = 78.0;
         canvas.draw_text(
             &drive.slot_label,
             RectF::new(slot_x, row_rect.y, slot_w, row_rect.h),
@@ -1079,40 +1082,38 @@ fn render_storage_card(
         // Right-aligned quick action(s) for CD-ROM rows.
         let mut right_edge = row_rect.right() - 10.0;
         if drive.is_cdrom {
-            if drive.has_media && can_eject {
-                let eject_w = 42.0;
-                draw_inline_link(
+            if drive.has_media {
+                let eject_w = 40.0;
+                draw_inline_target_link(
                     canvas,
                     palette,
                     pointer,
                     RectF::new(right_edge - eject_w, row_rect.y, eject_w, row_rect.h),
                     "Eject",
-                    CommandId::EjectCd,
+                    HitTarget::EjectMediaSlot(drive.slot_id.clone()),
                     true,
                     "Eject optical disc",
                     layout,
                 );
-                right_edge -= eject_w + 8.0;
+                right_edge -= eject_w + 6.0;
             }
-            if can_insert {
-                let ins_w = 54.0;
-                draw_inline_link(
-                    canvas,
-                    palette,
-                    pointer,
-                    RectF::new(right_edge - ins_w, row_rect.y, ins_w, row_rect.h),
-                    "Insert...",
-                    CommandId::InsertCdImage,
-                    true,
-                    "Insert optical disc image",
-                    layout,
-                );
-                right_edge -= ins_w + 8.0;
-            }
+            let ins_w = 50.0;
+            draw_inline_target_link(
+                canvas,
+                palette,
+                pointer,
+                RectF::new(right_edge - ins_w, row_rect.y, ins_w, row_rect.h),
+                "Insert...",
+                HitTarget::InsertMediaSlot(drive.slot_id.clone()),
+                true,
+                "Insert optical disc image",
+                layout,
+            );
+            right_edge -= ins_w + 6.0;
         }
 
         if let Some(detail) = &drive.detail {
-            let det_w = 64.0;
+            let det_w = 58.0;
             canvas.draw_text(
                 detail,
                 RectF::new(right_edge - det_w, row_rect.y, det_w, row_rect.h),
@@ -1121,11 +1122,11 @@ fn render_storage_card(
                 true,
                 tone_color(palette, drive.tone).d2d(),
             );
-            right_edge -= det_w + 8.0;
+            right_edge -= det_w + 6.0;
         }
 
         let name_x = slot_x + slot_w + 4.0;
-        let name_w = (right_edge - name_x).max(40.0);
+        let name_w = (right_edge - name_x).max(36.0);
         canvas.draw_text(
             &drive.media_name,
             RectF::new(name_x, row_rect.y, name_w, row_rect.h),
@@ -1142,8 +1143,6 @@ fn render_storage_card(
                 palette.text_muted.d2d()
             },
         );
-
-        row_y += row_h + row_gap;
     }
 }
 
@@ -1465,7 +1464,31 @@ fn draw_inline_link(
     tooltip: &str,
     layout: &mut FrameLayout,
 ) {
-    let target = HitTarget::Command(cmd);
+    draw_inline_target_link(
+        canvas,
+        palette,
+        pointer,
+        rect,
+        label,
+        HitTarget::Command(cmd),
+        enabled,
+        tooltip,
+        layout,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_target_link(
+    canvas: &D2dCanvas,
+    palette: &WinPalette,
+    pointer: &PointerState,
+    rect: RectF,
+    label: &str,
+    target: HitTarget,
+    enabled: bool,
+    tooltip: &str,
+    layout: &mut FrameLayout,
+) {
     let hot = enabled && pointer.hovered.as_ref() == Some(&target);
     let color = if !enabled {
         palette.text_muted
@@ -2324,7 +2347,10 @@ fn render_status_bar(
     for led in status.leds.iter().rev() {
         let led_rect = RectF::new(led_right - led_w, led_y, led_w, led_h);
         let clickable = led.on_click.is_some();
-        let target = led.on_click.map(HitTarget::Command);
+        let target = led.on_click.map(|cmd| HitTarget::StatusLed {
+            label: led.label,
+            cmd,
+        });
         let hot = target
             .as_ref()
             .is_some_and(|t| pointer.hovered.as_ref() == Some(t));

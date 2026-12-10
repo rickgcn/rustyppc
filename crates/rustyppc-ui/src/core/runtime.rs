@@ -484,11 +484,13 @@ pub struct LiveVm {
     serial_last_seq: u64,
     pub gdb: Option<UiGdbServer>,
     boot_chord_release_after_frames: Option<u64>,
-    adb_activity_until: Option<Instant>,
-    serial_activity_until: Option<Instant>,
-    ide_activity_until: Option<Instant>,
+    hdd_activity_until: Option<Instant>,
+    cd_activity_until: Option<Instant>,
+    fdd_activity_until: Option<Instant>,
     net_activity_until: Option<Instant>,
-    last_storage_io_ops: u64,
+    last_hdd_io_ops: u64,
+    last_cd_io_ops: u64,
+    last_fdd_io_ops: u64,
     last_net_io_ops: u64,
     net_port: Option<(String, PortId)>,
     persisted: bool,
@@ -499,16 +501,16 @@ pub struct LiveVm {
 }
 
 impl LiveVm {
-    pub fn adb_led_active(&self, now: Instant) -> bool {
-        self.adb_activity_until.is_some_and(|until| now < until)
+    pub fn hdd_led_active(&self, now: Instant) -> bool {
+        self.hdd_activity_until.is_some_and(|until| now < until)
     }
 
-    pub fn serial_led_active(&self, now: Instant) -> bool {
-        self.serial_activity_until.is_some_and(|until| now < until)
+    pub fn cd_led_active(&self, now: Instant) -> bool {
+        self.cd_activity_until.is_some_and(|until| now < until)
     }
 
-    pub fn ide_led_active(&self, now: Instant) -> bool {
-        self.ide_activity_until.is_some_and(|until| now < until)
+    pub fn fdd_led_active(&self, now: Instant) -> bool {
+        self.fdd_activity_until.is_some_and(|until| now < until)
     }
 
     pub fn net_led_active(&self, now: Instant) -> bool {
@@ -875,11 +877,13 @@ impl VmRuntime {
                 serial_last_seq: 0,
                 gdb: None,
                 boot_chord_release_after_frames: release_after,
-                adb_activity_until: None,
-                serial_activity_until: None,
-                ide_activity_until: None,
+                hdd_activity_until: None,
+                cd_activity_until: None,
+                fdd_activity_until: None,
                 net_activity_until: None,
-                last_storage_io_ops: telemetry.storage_io_ops,
+                last_hdd_io_ops: telemetry.hdd_io_ops,
+                last_cd_io_ops: telemetry.cd_io_ops,
+                last_fdd_io_ops: telemetry.fdd_io_ops,
                 last_net_io_ops: telemetry.net_io_ops,
                 net_port,
                 persisted: false,
@@ -944,11 +948,10 @@ impl VmRuntime {
     }
 
     pub fn send_input(&mut self, slug: &str, event: HostInputEvent) {
-        if let Some(vm) = self.live.get_mut(slug)
+        if let Some(vm) = self.live.get(slug)
             && let Some(handle) = self.vmm.vm(vm.vm_id)
         {
             let _ = handle.send_input(event);
-            vm.adb_activity_until = Some(Instant::now() + LED_PULSE_DURATION);
         }
     }
 
@@ -1133,7 +1136,6 @@ impl VmRuntime {
                 .as_ref()
                 .is_some_and(SerialConsoleHandle::take_activity)
             {
-                vm.serial_activity_until = Some(now + LED_PULSE_DURATION);
                 summary.changed = true;
             }
 
@@ -1149,9 +1151,17 @@ impl VmRuntime {
                         }
                     }
                     VmmEvent::Telemetry { telemetry, .. } => {
-                        if telemetry.storage_io_ops > vm.last_storage_io_ops {
-                            vm.last_storage_io_ops = telemetry.storage_io_ops;
-                            vm.ide_activity_until = Some(now + LED_PULSE_DURATION);
+                        if telemetry.hdd_io_ops > vm.last_hdd_io_ops {
+                            vm.last_hdd_io_ops = telemetry.hdd_io_ops;
+                            vm.hdd_activity_until = Some(now + LED_PULSE_DURATION);
+                        }
+                        if telemetry.cd_io_ops > vm.last_cd_io_ops {
+                            vm.last_cd_io_ops = telemetry.cd_io_ops;
+                            vm.cd_activity_until = Some(now + LED_PULSE_DURATION);
+                        }
+                        if telemetry.fdd_io_ops > vm.last_fdd_io_ops {
+                            vm.last_fdd_io_ops = telemetry.fdd_io_ops;
+                            vm.fdd_activity_until = Some(now + LED_PULSE_DURATION);
                         }
                         if telemetry.net_io_ops > vm.last_net_io_ops {
                             vm.last_net_io_ops = telemetry.net_io_ops;

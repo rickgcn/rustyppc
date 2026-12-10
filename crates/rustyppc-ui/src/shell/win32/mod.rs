@@ -80,8 +80,9 @@ use crate::shell::win32::layout::{
     SIDEBAR_MIN_W, STATUSBAR_H, TOOLBAR_H, render_main_window,
 };
 use crate::shell::win32::menu::{
-    build_main_menu, client_to_screen, handle_dark_menubar_message, id_to_cmd,
-    paint_menubar_bottom_line, show_context_menu, sync_popup_menu, to_wide,
+    DynamicMediaMenu, DynamicMenuAction, build_main_menu, client_to_screen,
+    handle_dark_menubar_message, id_to_cmd, paint_menubar_bottom_line, show_context_menu,
+    sync_popup_menu, to_wide,
 };
 use crate::shell::win32::theme::{WinPalette, apply_titlebar_dark_mode, set_process_dark_menus};
 use crate::shell::win32::tools::{TRACE_LEVELS, ToolActionQueue, ToolWindows, WM_APP_TOOL_ACTION};
@@ -139,6 +140,7 @@ struct SavedWindowStyle {
 struct MainWindowState {
     hwnd: HWND,
     menu: HMENU,
+    dynamic_media: DynamicMediaMenu,
     search_edit: HWND,
     tooltip: HWND,
     active_tooltip: Option<String>,
@@ -672,9 +674,10 @@ fn run_inner() -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let Ok(menu) = build_main_menu() else {
+        let Ok(menus) = build_main_menu() else {
             return ExitCode::FAILURE;
         };
+        let menu = menus.bar;
 
         let saved_geom = ctrl.saved_window_geometry();
         let (x, y, w, h, start_maximized) = if let Some(g) = saved_geom {
@@ -699,6 +702,7 @@ fn run_inner() -> ExitCode {
             ctrl,
             palette,
             menu,
+            dynamic_media: menus.media,
         });
         let init_ptr = (&raw mut *init_box).cast::<std::ffi::c_void>();
 
@@ -784,6 +788,7 @@ struct InitPayload {
     ctrl: AppController,
     palette: WinPalette,
     menu: HMENU,
+    dynamic_media: DynamicMediaMenu,
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -814,6 +819,7 @@ unsafe extern "system" fn wnd_proc(
             let mut state = Box::new(MainWindowState {
                 hwnd,
                 menu: payload.menu,
+                dynamic_media: payload.dynamic_media,
                 search_edit,
                 tooltip,
                 active_tooltip: None,
@@ -927,6 +933,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_INITMENUPOPUP => {
             let hmenu = HMENU(wparam.0 as *mut std::ffi::c_void);
+            st.dynamic_media.sync_if_machine_menu(hmenu, &st.ctrl);
             sync_popup_menu(hmenu, &st.ctrl);
             LRESULT(0)
         }
@@ -948,6 +955,17 @@ unsafe extern "system" fn wnd_proc(
                         st.invalidate();
                     }
                     _ => {}
+                }
+                return LRESULT(0);
+            }
+            if let Some(action) = st.dynamic_media.resolve(ctrl_id) {
+                match action {
+                    DynamicMenuAction::InsertMedia(slot_id) => {
+                        st.dispatch(AppAction::InsertMediaSlot(slot_id));
+                    }
+                    DynamicMenuAction::EjectMedia(slot_id) => {
+                        st.dispatch(AppAction::EjectMediaSlot(slot_id));
+                    }
                 }
                 return LRESULT(0);
             }
@@ -1216,7 +1234,15 @@ unsafe extern "system" fn wnd_proc(
                     && hit.target == pressed
                 {
                     match hit.target {
-                        HitTarget::Command(cmd) => st.dispatch(AppAction::Command(cmd)),
+                        HitTarget::Command(cmd) | HitTarget::StatusLed { cmd, .. } => {
+                            st.dispatch(AppAction::Command(cmd));
+                        }
+                        HitTarget::InsertMediaSlot(slot_id) => {
+                            st.dispatch(AppAction::InsertMediaSlot(slot_id));
+                        }
+                        HitTarget::EjectMediaSlot(slot_id) => {
+                            st.dispatch(AppAction::EjectMediaSlot(slot_id));
+                        }
                         HitTarget::CommandDropdown { commands, .. } => {
                             let scale = st.dpi_scale();
                             let (sx, sy) = client_to_screen(

@@ -12,8 +12,11 @@ use std::time::Instant;
 use rustyppc_debug::trace::TraceFilter;
 use rustyppc_devices::input::{HostInputEvent, HostKey, MouseButton};
 use rustyppc_devices::video::monitor::MonitorPreset;
+use rustyppc_machine::catalog::device::BusKind;
 use rustyppc_machine::catalog::machine::MachineFamily;
-use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+use rustyppc_machine::catalog::storage::{
+    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+};
 use rustyppc_vmm::display::DisplayViewport;
 use rustyppc_vmm::state::VmState;
 use rustyppc_vmm::storage::create_raw_disk_image;
@@ -21,7 +24,7 @@ use rustyppc_vmm::storage::create_raw_disk_image;
 use crate::core::dock::{DockDropTarget, DockLayoutState, DockPanelId, DockSide};
 use crate::core::forms::{
     self, AppSettingsCategory, Enabled, FieldActionId, FieldId, FormSection, FormValidation,
-    SettingsCategory, StatusTone, WizardDraft, WizardStep,
+    NewDiskDraft, SettingsCategory, StatusTone, WizardDraft, WizardStep,
 };
 use crate::core::keymap::{CaptureKeyAction, InputCapture, PhysicalKey};
 use crate::core::runtime::{BootMode, LiveVm, VmRuntime, WakeSink};
@@ -29,7 +32,7 @@ use crate::core::store::{
     FilterMode, LibraryPrefs, RomCheck, ScaleMode, SerialBackendKind, SnapshotEntry,
     StoredSwitchMode, StoredVirtualSwitch, ThemeMode, VmLibrary, VmProfile, WindowGeometry,
     default_storage_slots, encode_rgba_png, format_bytes, format_mac_address, generate_unique_mac,
-    now_unix_secs, parse_mac_address, split_dimms_for_ram, validate_rom_path,
+    now_unix_secs, parse_mac_address, resolve_profile_path, split_dimms_for_ram, validate_rom_path,
 };
 
 /// Unified command identifier shared by native menu bars, command bars, shortcuts, and LEDs.
@@ -94,6 +97,7 @@ pub enum SubWindow {
     NewMachineWizard,
     AppSettings,
     MachineSettings,
+    NewDiskDialog,
     Snapshots,
     SerialConsole,
     DebugTrace,
@@ -113,7 +117,7 @@ pub enum DialogId {
     ExportPram(String),
     ExportTrace(String),
     PickStorageImage { slot: u8, is_cdrom: bool },
-    CreateDiskImage { slot: u8, size_mib: u32 },
+    PickNewDiskPath,
     HotInsertCdImage { slug: String, slot_id: String },
     StartSwitchPcap(String),
 }
@@ -184,6 +188,8 @@ pub enum AppAction {
     SelectVm(String),
     SearchChanged(String),
     Command(CommandId),
+    InsertMediaSlot(String),
+    EjectMediaSlot(String),
     WindowFocusLost,
     WindowGeometryChanged(WindowGeometry),
     // Guest input while display is focused / captured
@@ -220,6 +226,11 @@ pub enum AppAction {
     SettingsFieldAction(FieldActionId),
     SettingsSave,
     SettingsCancel,
+    // New Disk Image modal (nested over VM Settings)
+    NewDiskFieldChanged(FieldId, FieldValue),
+    NewDiskBrowsePath,
+    NewDiskCreate,
+    NewDiskCancel,
     // Snapshots sub-window
     SnapshotCreate {
         name: String,
@@ -286,12 +297,23 @@ pub struct ToolbarItem {
 /// Single configured drive row displayed on the VM Summary card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryDrive {
+    pub slot_id: String,
     pub slot_label: String,
     pub is_cdrom: bool,
     pub media_name: String,
     pub detail: Option<String>,
     pub tone: StatusTone,
     pub has_media: bool,
+}
+
+/// Configured removable media drive presented as its own dynamic submenu under `Machine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovableDriveInfo {
+    pub slot_id: String,
+    pub menu_label: String,
+    pub media_name: Option<String>,
+    pub insert_label: &'static str,
+    pub eject_label: &'static str,
 }
 
 /// Summary page data shown on the right pane while the selected VM is powered off.
@@ -390,6 +412,7 @@ pub struct AppController {
     wizard: Option<WizardDraft>,
     app_settings: Option<AppSettingsDraftState>,
     settings: Option<SettingsDraftState>,
+    new_disk: Option<NewDiskDraft>,
 }
 
 impl AppController {
@@ -416,6 +439,7 @@ impl AppController {
             wizard: None,
             app_settings: None,
             settings: None,
+            new_disk: None,
         })
     }
 
@@ -581,6 +605,17 @@ impl AppController {
         ))
     }
 
+    pub fn new_disk_sections(&self) -> Vec<FormSection> {
+        self.new_disk
+            .as_ref()
+            .map(forms::build_new_disk_sections)
+            .unwrap_or_default()
+    }
+
+    pub fn new_disk_validation(&self) -> Option<FormValidation> {
+        self.new_disk.as_ref().map(forms::validate_new_disk_draft)
+    }
+
     /// Drains background VM events, serial streams, and GDB sockets; returns `(changed, effects)`.
     pub fn tick(&mut self) -> (bool, Vec<Effect>) {
         let mut effects = Vec::new();
@@ -739,7 +774,7 @@ impl AppController {
                 } else if !has_sel {
                     Enabled::No("Select a virtual machine first.")
                 } else {
-                    Enabled::No("No ATAPI CD-ROM drive configured on this VM.")
+                    Enabled::No("No CD-ROM drive configured on this VM.")
                 }
             }
             CommandId::EjectCd => {
@@ -1080,6 +1115,58 @@ impl AppController {
         }))
     }
 
+    /// Lists all configured removable media drives on the currently selected VM, ordered by slot
+    /// attachment so the native menu bar can build one dynamic submenu per drive.
+    pub fn selected_removable_drives(&self) -> Vec<RemovableDriveInfo> {
+        let Some(profile) = self.selected_profile() else {
+            return Vec::new();
+        };
+        let machine_desc = self
+            .runtime
+            .vmm()
+            .machine_catalog()
+            .get(&profile.hardware.machine_id);
+        profile
+            .hardware
+            .slots
+            .iter()
+            .filter_map(|att| {
+                let is_optical =
+                    att.device_id == ATAPI_CDROM_ID.0 || att.device_id == SCSI_CDROM_ID.0;
+                if !is_optical {
+                    return None;
+                }
+                let slot_display = machine_desc
+                    .and_then(|d| {
+                        d.slots
+                            .iter()
+                            .find(|s| s.id == att.slot_id)
+                            .map(|s| s.label)
+                    })
+                    .unwrap_or(att.slot_id.as_str());
+                let raw = profile.storage_image_raw(&att.slot_id).trim();
+                let media_name = if raw.is_empty() {
+                    None
+                } else {
+                    Some(
+                        Path::new(raw)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(raw)
+                            .to_owned(),
+                    )
+                };
+                Some(RemovableDriveInfo {
+                    slot_id: att.slot_id.clone(),
+                    menu_label: format!("CD-ROM ({slot_display})"),
+                    media_name,
+                    insert_label: "Insert &Disc Image...",
+                    eject_label: "&Eject Disc",
+                })
+            })
+            .collect()
+    }
+
     /// Builds the bottom status bar telemetry and 86Box-style LED cluster.
     pub fn status_bar(&self) -> StatusBarModel {
         let now = Instant::now();
@@ -1099,13 +1186,15 @@ impl AppController {
             None => (None, None, 0, 0, 0, 0),
         };
 
-        let adb_on = live.is_some_and(|v| v.adb_led_active(now));
-        let ser_on = live.is_some_and(|v| v.serial_led_active(now));
-        let gdb_on = live.is_some_and(|v| v.gdb.is_some());
-        let ide_on = live.is_some_and(|v| v.ide_led_active(now));
-        let ide_ops = live.map_or(0, |v| v.telemetry.storage_io_ops);
+        let hdd_on = live.is_some_and(|v| v.hdd_led_active(now));
+        let hdd_ops = live.map_or(0, |v| v.telemetry.hdd_io_ops);
+        let cd_on = live.is_some_and(|v| v.cd_led_active(now));
+        let cd_ops = live.map_or(0, |v| v.telemetry.cd_io_ops);
+        let fdd_on = live.is_some_and(|v| v.fdd_led_active(now));
+        let fdd_ops = live.map_or(0, |v| v.telemetry.fdd_io_ops);
         let net_on = live.is_some_and(|v| v.net_led_active(now));
         let net_ops = live.map_or(0, |v| v.telemetry.net_io_ops);
+        let gdb_on = live.is_some_and(|v| v.gdb.is_some());
         let net_label = self
             .selected_profile()
             .map(|p| self.format_network_summary(p))
@@ -1117,52 +1206,53 @@ impl AppController {
 
         let leds = vec![
             StatusLed {
-                label: "ADB",
-                active: adb_on,
-                tone: StatusTone::Ok,
-                tooltip: "ADB keyboard & mouse activity".to_owned(),
-                on_click: None,
-            },
-            StatusLed {
-                label: "SER",
-                active: ser_on,
-                tone: StatusTone::Ok,
-                tooltip: "SCC serial activity — click to open Serial Console".to_owned(),
-                on_click: Some(CommandId::OpenSerialConsole),
-            },
-            StatusLed {
-                label: "GDB",
-                active: gdb_on,
-                tone: if gdb_on {
-                    StatusTone::Ok
-                } else {
-                    StatusTone::Neutral
-                },
-                tooltip: if gdb_on {
-                    "GDB server active — click to stop".to_owned()
-                } else {
-                    "GDB server stopped — click to start".to_owned()
-                },
-                on_click: Some(CommandId::ToggleGdbServer),
-            },
-            StatusLed {
-                label: "IDE",
-                active: ide_on,
-                tone: if ide_on {
+                label: "HDD",
+                active: hdd_on,
+                tone: if hdd_on {
                     StatusTone::Ok
                 } else {
                     StatusTone::Neutral
                 },
                 tooltip: if live.is_some() {
-                    format!("IDE storage activity ({ide_ops} I/O ops)")
+                    format!("Hard disk activity ({hdd_ops} I/O ops)")
                 } else {
-                    "IDE storage controller".to_owned()
+                    "Hard disk drives (IDE / SCSI)".to_owned()
+                },
+                on_click: Some(CommandId::OpenVmSettings),
+            },
+            StatusLed {
+                label: "CD",
+                active: cd_on,
+                tone: if cd_on {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                tooltip: if live.is_some() {
+                    format!("Optical drive activity ({cd_ops} I/O ops)")
+                } else {
+                    "Optical drive (ATAPI / SCSI)".to_owned()
                 },
                 on_click: if has_cdrom {
                     Some(CommandId::InsertCdImage)
                 } else {
                     Some(CommandId::OpenVmSettings)
                 },
+            },
+            StatusLed {
+                label: "FDD",
+                active: fdd_on,
+                tone: if fdd_on {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                tooltip: if live.is_some() {
+                    format!("Floppy drive activity ({fdd_ops} I/O ops)")
+                } else {
+                    "Floppy disk drive".to_owned()
+                },
+                on_click: Some(CommandId::OpenVmSettings),
             },
             StatusLed {
                 label: "NET",
@@ -1178,6 +1268,21 @@ impl AppController {
                     format!("Ethernet: {net_label}")
                 },
                 on_click: Some(CommandId::OpenVmSettings),
+            },
+            StatusLed {
+                label: "GDB",
+                active: gdb_on,
+                tone: if gdb_on {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                tooltip: if gdb_on {
+                    "GDB server active — click to stop".to_owned()
+                } else {
+                    "GDB server stopped — click to start".to_owned()
+                },
+                on_click: Some(CommandId::ToggleGdbServer),
             },
         ];
 
@@ -1214,6 +1319,16 @@ impl AppController {
                 self.search_query = q;
             }
             AppAction::Command(cmd) => self.handle_command(cmd, &mut effects),
+            AppAction::InsertMediaSlot(slot_id) => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.open_insert_cd_dialog(slug, slot_id, &mut effects);
+                }
+            }
+            AppAction::EjectMediaSlot(slot_id) => {
+                if let Some(slug) = self.selected_slug.clone() {
+                    self.eject_cd_slot(&slug, &slot_id, &mut effects);
+                }
+            }
             AppAction::WindowFocusLost => {
                 if self.capture.is_captured() {
                     self.release_capture_into(&mut effects);
@@ -1340,8 +1455,39 @@ impl AppController {
             }
             AppAction::SettingsSave => self.save_settings(&mut effects),
             AppAction::SettingsCancel => {
+                self.new_disk = None;
                 self.settings = None;
                 effects.push(Effect::CloseSubWindow(SubWindow::MachineSettings));
+            }
+            AppAction::NewDiskFieldChanged(id, val) => {
+                if let Some(ref mut nd) = self.new_disk {
+                    match (id, val) {
+                        (FieldId::NewDiskPath, FieldValue::Text(p)) => nd.path = p,
+                        (FieldId::NewDiskSizeMib, FieldValue::Uint(mib)) => nd.size_mib = mib,
+                        _ => {}
+                    }
+                }
+            }
+            AppAction::NewDiskBrowsePath => {
+                if let Some(ref nd) = self.new_disk {
+                    let default_name = Path::new(nd.path.trim())
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("disk.img")
+                        .to_owned();
+                    effects.push(Effect::SaveFile {
+                        id: DialogId::PickNewDiskPath,
+                        title: "Choose Disk Image Location".to_owned(),
+                        default_name,
+                        filter_name: "Disk Images",
+                        extensions: &["img"],
+                    });
+                }
+            }
+            AppAction::NewDiskCreate => self.create_new_disk(&mut effects),
+            AppAction::NewDiskCancel => {
+                self.new_disk = None;
+                effects.push(Effect::CloseSubWindow(SubWindow::NewDiskDialog));
             }
             AppAction::SnapshotCreate { name, notes } => {
                 if let Some(slug) = self.selected_slug.clone() {
@@ -1694,13 +1840,7 @@ impl AppController {
                         .and_then(VmProfile::first_cdrom_slot)
                         .map(str::to_owned)
                 {
-                    effects.push(Effect::PickFile {
-                        id: DialogId::HotInsertCdImage { slug, slot_id },
-                        title: "Insert Optical Disc Image".to_owned(),
-                        initial_dir: None,
-                        filter_name: "Disc Images",
-                        extensions: &["iso", "toast", "dmg", "img", "cdr"],
-                    });
+                    self.open_insert_cd_dialog(slug, slot_id, effects);
                 }
             }
             CommandId::EjectCd => {
@@ -2210,8 +2350,13 @@ impl AppController {
                     .vmm()
                     .machine_catalog()
                     .get(&st.profile.hardware.machine_id)
-                    && let Some(slot_desc) = forms::ide_slots(desc).get(usize::from(slot))
+                    && let Some(slot_desc) = forms::storage_slots(desc).get(usize::from(slot))
                 {
+                    let (disk_id, cd_id) = if slot_desc.bus == BusKind::SCSI {
+                        (SCSI_DISK_ID.0, SCSI_CDROM_ID.0)
+                    } else {
+                        (ATA_DISK_ID.0, ATAPI_CDROM_ID.0)
+                    };
                     match idx {
                         0 => st
                             .profile
@@ -2220,19 +2365,15 @@ impl AppController {
                             let existing = st.profile.storage_image_raw(slot_desc.id).to_owned();
                             st.profile.set_storage_slot(
                                 slot_desc.id,
-                                Some(ATA_DISK_ID.0),
+                                Some(disk_id),
                                 existing,
                                 false,
                             );
                         }
                         2 => {
                             let existing = st.profile.storage_image_raw(slot_desc.id).to_owned();
-                            st.profile.set_storage_slot(
-                                slot_desc.id,
-                                Some(ATAPI_CDROM_ID.0),
-                                existing,
-                                true,
-                            );
+                            st.profile
+                                .set_storage_slot(slot_desc.id, Some(cd_id), existing, true);
                         }
                         _ => {}
                     }
@@ -2244,7 +2385,7 @@ impl AppController {
                     .vmm()
                     .machine_catalog()
                     .get(&st.profile.hardware.machine_id)
-                    && let Some(slot_desc) = forms::ide_slots(desc).get(usize::from(slot))
+                    && let Some(slot_desc) = forms::storage_slots(desc).get(usize::from(slot))
                 {
                     st.profile.set_storage_image(slot_desc.id, path);
                 }
@@ -2255,7 +2396,7 @@ impl AppController {
                     .vmm()
                     .machine_catalog()
                     .get(&st.profile.hardware.machine_id)
-                    && let Some(slot_desc) = forms::ide_slots(desc).get(usize::from(slot))
+                    && let Some(slot_desc) = forms::storage_slots(desc).get(usize::from(slot))
                     && let Some(dev_id) = st
                         .profile
                         .slot_attachment(slot_desc.id)
@@ -2312,24 +2453,20 @@ impl AppController {
                 filter_name: "Binary Images",
                 extensions: &["bin"],
             }),
-            FieldActionId::CreateDiskImage { slot, size_mib } => {
-                effects.push(Effect::SaveFile {
-                    id: DialogId::CreateDiskImage { slot, size_mib },
-                    title: format!("Create {size_mib} MiB Raw Disk Image"),
-                    default_name: format!("{slug}-disk{slot}.img"),
-                    filter_name: "Disk Images",
-                    extensions: &["img"],
-                });
-            }
-            FieldActionId::ClearStorageImage(slot) => {
-                if let Some(slot_id) = self.settings_ide_slot_id(slot)
-                    && let Some(ref mut st) = self.settings
-                {
-                    st.profile.set_storage_image(&slot_id, String::new());
+            FieldActionId::NewDiskImage(slot) => {
+                if let Some((slot_id, slot_label)) = self.settings_storage_slot_info(slot) {
+                    let default_path = self
+                        .library
+                        .vm_dir(&slug)
+                        .join(format!("{slug}-{slot_id}.img"));
+                    self.new_disk = Some(NewDiskDraft {
+                        slot,
+                        slot_label,
+                        path: default_path.display().to_string(),
+                        size_mib: 2048,
+                    });
+                    effects.push(Effect::OpenSubWindow(SubWindow::NewDiskDialog));
                 }
-            }
-            FieldActionId::InsertDiscImage(slot) => {
-                self.pick_settings_storage_image(slot, effects);
             }
             FieldActionId::EjectDiscImage(slot) => {
                 if let Some(slot_id) = self.settings_ide_slot_id(slot) {
@@ -2407,7 +2544,7 @@ impl AppController {
                 return;
             }
             for slot in &updated.hardware.slots {
-                if slot.device_id != ATAPI_CDROM_ID.0 {
+                if slot.device_id != ATAPI_CDROM_ID.0 && slot.device_id != SCSI_CDROM_ID.0 {
                     continue;
                 }
                 let prev_raw = prev.storage_image_raw(&slot.slot_id).trim();
@@ -2569,20 +2706,9 @@ impl AppController {
                     }
                 }
             }
-            (DialogId::CreateDiskImage { slot, size_mib }, DialogAnswer::Path(Some(path))) => {
-                let size_bytes = u64::from(size_mib) * 1024 * 1024;
-                match create_raw_disk_image(&path, size_bytes) {
-                    Ok(()) => {
-                        if let Some(slot_id) = self.settings_ide_slot_id(slot)
-                            && let Some(ref mut st) = self.settings
-                        {
-                            st.profile
-                                .set_storage_image(&slot_id, path.display().to_string());
-                        }
-                        self.status_message =
-                            format!("Created {size_mib} MiB disk image '{}'.", path.display());
-                    }
-                    Err(err) => self.emit_error("Create Disk Failed", err.to_string(), effects),
+            (DialogId::PickNewDiskPath, DialogAnswer::Path(Some(path))) => {
+                if let Some(ref mut nd) = self.new_disk {
+                    nd.path = path.display().to_string();
                 }
             }
             (DialogId::HotInsertCdImage { slug, slot_id }, DialogAnswer::Path(Some(path))) => {
@@ -2653,6 +2779,66 @@ impl AppController {
         }
     }
 
+    fn create_new_disk(&mut self, effects: &mut Vec<Effect>) {
+        let Some(draft) = self.new_disk.clone() else {
+            return;
+        };
+        let validation = forms::validate_new_disk_draft(&draft);
+        if !validation.can_submit {
+            self.emit_error("Invalid Disk Image", validation.message, effects);
+            return;
+        }
+        let raw_path = draft.path.trim();
+        let target_path = if let Some(ref st) = self.settings {
+            resolve_profile_path(raw_path, &self.library.vm_dir(&st.profile.slug))
+                .unwrap_or_else(|| PathBuf::from(raw_path))
+        } else {
+            PathBuf::from(raw_path)
+        };
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            self.emit_error(
+                "Create Disk Failed",
+                format!("Failed to create directory '{}': {err}", parent.display()),
+                effects,
+            );
+            return;
+        }
+        let size_bytes = u64::from(draft.size_mib) * 1024 * 1024;
+        match create_raw_disk_image(&target_path, size_bytes) {
+            Ok(()) => {
+                if let Some(slot_id) = self.settings_ide_slot_id(draft.slot)
+                    && let Some(ref mut st) = self.settings
+                {
+                    st.profile
+                        .set_storage_image(&slot_id, target_path.display().to_string());
+                }
+                self.new_disk = None;
+                self.status_message = format!(
+                    "Created {} MiB disk image '{}'.",
+                    draft.size_mib,
+                    target_path.display()
+                );
+                effects.push(Effect::CloseSubWindow(SubWindow::NewDiskDialog));
+            }
+            Err(err) => self.emit_error("Create Disk Failed", err.to_string(), effects),
+        }
+    }
+
+    fn settings_storage_slot_info(&self, slot: u8) -> Option<(String, String)> {
+        let st = self.settings.as_ref()?;
+        let desc = self
+            .runtime
+            .vmm()
+            .machine_catalog()
+            .get(&st.profile.hardware.machine_id)?;
+        forms::storage_slots(desc)
+            .get(usize::from(slot))
+            .map(|s| (s.id.to_owned(), s.label.to_owned()))
+    }
+
     fn settings_ide_slot_id(&self, slot: u8) -> Option<String> {
         let st = self.settings.as_ref()?;
         let desc = self
@@ -2660,7 +2846,7 @@ impl AppController {
             .vmm()
             .machine_catalog()
             .get(&st.profile.hardware.machine_id)?;
-        forms::ide_slots(desc)
+        forms::storage_slots(desc)
             .get(usize::from(slot))
             .map(|s| s.id.to_owned())
     }
@@ -2673,7 +2859,7 @@ impl AppController {
             .settings
             .as_ref()
             .and_then(|st| st.profile.slot_attachment(&slot_id))
-            .is_some_and(|a| a.device_id == ATAPI_CDROM_ID.0);
+            .is_some_and(|a| a.device_id == ATAPI_CDROM_ID.0 || a.device_id == SCSI_CDROM_ID.0);
         let initial_dir = self
             .settings
             .as_ref()
@@ -2701,6 +2887,16 @@ impl AppController {
                 extensions: &["img", "raw", "dsk", "hda"],
             });
         }
+    }
+
+    fn open_insert_cd_dialog(&self, slug: String, slot_id: String, effects: &mut Vec<Effect>) {
+        effects.push(Effect::PickFile {
+            id: DialogId::HotInsertCdImage { slug, slot_id },
+            title: "Insert Optical Disc Image".to_owned(),
+            initial_dir: None,
+            filter_name: "Disc Images",
+            extensions: &["iso", "toast", "dmg", "img", "cdr"],
+        });
     }
 
     fn eject_cd_slot(&mut self, slug: &str, slot_id: &str, effects: &mut Vec<Effect>) {
@@ -2787,20 +2983,33 @@ fn build_summary_drives(profile: &VmProfile, vm_dir: &Path) -> Vec<SummaryDrive>
         .hardware
         .slots
         .iter()
-        .filter(|s| s.device_id == ATA_DISK_ID.0 || s.device_id == ATAPI_CDROM_ID.0)
+        .filter(|s| {
+            s.device_id == ATA_DISK_ID.0
+                || s.device_id == ATAPI_CDROM_ID.0
+                || s.device_id == SCSI_DISK_ID.0
+                || s.device_id == SCSI_CDROM_ID.0
+        })
         .map(|slot| {
-            let is_cdrom = slot.device_id == ATAPI_CDROM_ID.0;
+            let is_cdrom = slot.device_id == ATAPI_CDROM_ID.0 || slot.device_id == SCSI_CDROM_ID.0;
             let slot_label = match slot.slot_id.as_str() {
                 "ide0-master" => "IDE0 Master",
                 "ide0-slave" => "IDE0 Slave",
                 "ide1-master" => "IDE1 Master",
                 "ide1-slave" => "IDE1 Slave",
+                "scsi-0" => "SCSI ID 0",
+                "scsi-1" => "SCSI ID 1",
+                "scsi-2" => "SCSI ID 2",
+                "scsi-3" => "SCSI ID 3",
+                "scsi-4" => "SCSI ID 4",
+                "scsi-5" => "SCSI ID 5",
+                "scsi-6" => "SCSI ID 6",
                 other => other,
             }
             .to_owned();
             let raw = profile.storage_image_raw(&slot.slot_id).trim();
             if raw.is_empty() {
                 SummaryDrive {
+                    slot_id: slot.slot_id.clone(),
                     slot_label,
                     is_cdrom,
                     media_name: if is_cdrom {
@@ -2824,6 +3033,7 @@ fn build_summary_drives(profile: &VmProfile, vm_dir: &Path) -> Vec<SummaryDrive>
                     _ => (Some("Missing".to_owned()), StatusTone::Error),
                 };
                 SummaryDrive {
+                    slot_id: slot.slot_id.clone(),
                     slot_label,
                     is_cdrom,
                     media_name,
@@ -3050,16 +3260,42 @@ mod tests {
             FieldValue::Index(2), // Apple Multiple Scan 17"
         ));
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Storage));
-        assert_eq!(ctrl.settings_sections().len(), 4);
+        assert_eq!(ctrl.settings_sections().len(), 11);
         let new_disk = root.join("test-hdd.img");
-        let _ = ctrl.apply(AppAction::DialogResult(
-            DialogId::CreateDiskImage {
-                slot: 0,
-                size_mib: 1,
-            },
-            DialogAnswer::Path(Some(new_disk.clone())),
+        let eff = ctrl.apply(AppAction::SettingsFieldAction(FieldActionId::NewDiskImage(
+            0,
+        )));
+        assert!(eff.contains(&Effect::OpenSubWindow(SubWindow::NewDiskDialog)));
+        let _ = ctrl.apply(AppAction::NewDiskFieldChanged(
+            FieldId::NewDiskPath,
+            FieldValue::Text(new_disk.display().to_string()),
         ));
+        let _ = ctrl.apply(AppAction::NewDiskFieldChanged(
+            FieldId::NewDiskSizeMib,
+            FieldValue::Uint(1),
+        ));
+        let eff = ctrl.apply(AppAction::NewDiskCreate);
+        assert!(eff.contains(&Effect::CloseSubWindow(SubWindow::NewDiskDialog)));
         assert!(new_disk.is_file());
+        // Attach a SCSI-2 disk on slot index 4 (scsi-0) via New Disk dialog.
+        let _ = ctrl.apply(AppAction::SettingsFieldChanged(
+            FieldId::StorageDevice(4),
+            FieldValue::Index(1),
+        ));
+        let scsi_disk = root.join("test-scsi0.img");
+        let _ = ctrl.apply(AppAction::SettingsFieldAction(FieldActionId::NewDiskImage(
+            4,
+        )));
+        let _ = ctrl.apply(AppAction::NewDiskFieldChanged(
+            FieldId::NewDiskPath,
+            FieldValue::Text(scsi_disk.display().to_string()),
+        ));
+        let _ = ctrl.apply(AppAction::NewDiskFieldChanged(
+            FieldId::NewDiskSizeMib,
+            FieldValue::Uint(1),
+        ));
+        let _ = ctrl.apply(AppAction::NewDiskCreate);
+        assert!(scsi_disk.is_file());
         let _ = ctrl.apply(AppAction::SettingsSelectCategory(SettingsCategory::Debug));
         let _ = ctrl.apply(AppAction::SettingsFieldChanged(
             FieldId::FastIdle,
@@ -3079,9 +3315,17 @@ mod tests {
                 .slot_text_param("onboard-video", "monitor"),
             Some("apple-ms17")
         );
+        assert_eq!(
+            ctrl.selected_profile().unwrap().storage_image_raw("scsi-0"),
+            scsi_disk.display().to_string()
+        );
+        let led_labels: Vec<&str> = ctrl.status_bar().leds.iter().map(|l| l.label).collect();
+        assert_eq!(led_labels, vec!["HDD", "CD", "FDD", "NET", "GDB"]);
         match ctrl.right_pane() {
             RightPaneView::Summary(sum) => {
                 assert_eq!(sum.display_summary, "ATI 3D RAGE PRO · 4 MiB · MS 17\"");
+                assert_eq!(sum.drives.len(), 3);
+                assert!(sum.drives.iter().any(|d| d.slot_label == "SCSI ID 0"));
             }
             other => panic!("expected Summary view, got {other:?}"),
         }
@@ -3129,6 +3373,43 @@ mod tests {
         assert!(ctrl.command_state(CommandId::EjectCd).enabled.is_enabled());
         let _ = ctrl.apply(AppAction::Command(CommandId::EjectCd));
         assert!(!ctrl.command_state(CommandId::EjectCd).enabled.is_enabled());
+
+        // Dynamic per-drive removable list exposes each optical slot and targets them individually.
+        {
+            let mut prof = ctrl.selected_profile().unwrap().clone();
+            prof.hardware
+                .slots
+                .push(crate::core::store::StoredSlotAttachment {
+                    slot_id: "scsi-3".to_owned(),
+                    device_id: SCSI_CDROM_ID.0.to_owned(),
+                    params: std::collections::BTreeMap::new(),
+                });
+            ctrl.library.save_profile(&prof).unwrap();
+        }
+        let drives = ctrl.selected_removable_drives();
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0].slot_id, "ide1-master");
+        assert_eq!(drives[1].slot_id, "scsi-3");
+        assert!(drives[0].media_name.is_none());
+        assert!(drives[1].media_name.is_none());
+
+        let eff = ctrl.apply(AppAction::InsertMediaSlot("scsi-3".to_owned()));
+        let scsi_pick = eff
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::PickFile { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("InsertMediaSlot must open PickFile dialog");
+        let _ = ctrl.apply(AppAction::DialogResult(
+            scsi_pick,
+            DialogAnswer::Path(Some(iso_path.clone())),
+        ));
+        let drives = ctrl.selected_removable_drives();
+        assert!(drives[0].media_name.is_none());
+        assert_eq!(drives[1].media_name.as_deref(), Some("test.iso"));
+        let _ = ctrl.apply(AppAction::EjectMediaSlot("scsi-3".to_owned()));
+        assert!(ctrl.selected_removable_drives()[1].media_name.is_none());
 
         // Clone VM creates a second independent entry.
         let _ = ctrl.apply(AppAction::Command(CommandId::DuplicateMachine));

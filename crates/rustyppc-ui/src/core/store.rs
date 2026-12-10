@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustyppc_debug::trace::{TraceFilter, TraceLevel, TraceSubsystem};
 use rustyppc_machine::catalog::device::{BusKind, ParamValue};
 use rustyppc_machine::catalog::machine::{MachineDescriptor, MemoryTopology};
-use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
+use rustyppc_machine::catalog::storage::{
+    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+};
 use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
 use rustyppc_vmm::net::nat::{
     DEFAULT_DHCP_END, DEFAULT_DHCP_START, DEFAULT_GATEWAY_IP, DEFAULT_GATEWAY_MAC,
@@ -627,7 +629,9 @@ impl VmProfile {
                 Some(ParamValue::String(s)) => s.trim().to_owned(),
                 _ => String::new(),
             };
-            if att.device_id == ATA_DISK_ID.0 && raw_img.is_empty() {
+            if (att.device_id == ATA_DISK_ID.0 || att.device_id == SCSI_DISK_ID.0)
+                && raw_img.is_empty()
+            {
                 continue;
             }
             if !raw_img.is_empty() {
@@ -724,12 +728,12 @@ impl VmProfile {
         }
     }
 
-    /// Returns the first configured ATAPI CD-ROM slot ID on this VM, if any.
+    /// Returns the first configured optical CD-ROM slot ID (`ATAPI` or `SCSI`) on this VM, if any.
     pub fn first_cdrom_slot(&self) -> Option<&str> {
         self.hardware
             .slots
             .iter()
-            .find(|s| s.device_id == ATAPI_CDROM_ID.0)
+            .find(|s| s.device_id == ATAPI_CDROM_ID.0 || s.device_id == SCSI_CDROM_ID.0)
             .map(|s| s.slot_id.as_str())
     }
 

@@ -20,7 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::shell::win32::dialogs::{run_app_settings_modal, run_settings_modal, run_wizard_modal};
+use crate::shell::win32::dialogs::{
+    run_app_settings_modal, run_new_disk_modal, run_settings_modal, run_wizard_modal,
+};
 use crate::shell::win32::file_dialog::{pick_open_file, pick_save_file};
 use crate::shell::win32::menu::to_wide;
 use crate::shell::win32::snapshots::run_snapshots_modal;
@@ -113,6 +115,9 @@ pub fn execute_effects(
             }
             Effect::OpenSubWindow(SubWindow::MachineSettings) => {
                 run_settings_modal(hwnd, ctrl, hooks.palette);
+            }
+            Effect::OpenSubWindow(SubWindow::NewDiskDialog) => {
+                run_new_disk_modal(hwnd, ctrl, hooks.palette);
             }
             Effect::OpenSubWindow(SubWindow::Snapshots) => {
                 run_snapshots_modal(hwnd, ctrl, hooks.palette);
