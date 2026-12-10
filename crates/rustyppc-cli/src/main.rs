@@ -18,7 +18,7 @@ use std::time::Duration;
 use clap::Parser;
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
 use rustyppc_machine::boards::register_default_boards;
-use rustyppc_machine::catalog::device::{DeviceCatalog, ParamValue};
+use rustyppc_machine::catalog::device::{BusKind, DeviceCatalog, DeviceCategory, ParamValue};
 use rustyppc_machine::catalog::register_default_devices;
 use rustyppc_machine::catalog::storage::{ATA_DISK_ID, ATAPI_CDROM_ID};
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
@@ -131,6 +131,39 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
                 .with_param("image", ParamValue::String(path.display().to_string()))
                 .with_param("read_only", ParamValue::Bool(true)),
         );
+    }
+    if args.vram.is_some() || args.monitor.is_some() {
+        let video_slot = desc
+            .slots
+            .iter()
+            .find(|s| {
+                s.bus == BusKind::ONBOARD && s.allowed_categories.contains(&DeviceCategory::Video)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "machine '{}' has no configurable onboard video slot",
+                    desc.id
+                )
+            })?;
+        let video_dev = vmm
+            .device_catalog()
+            .compatible_for_slot(video_slot.bus, video_slot.allowed_categories)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                format!(
+                    "no registered video device is compatible with slot '{}'",
+                    video_slot.id
+                )
+            })?;
+        let mut att = SlotAttachment::new(video_slot.id, video_dev.id.0);
+        if let Some(vram) = args.vram {
+            att = att.with_param("vram_mib", ParamValue::String(vram.to_string()));
+        }
+        if let Some(ref monitor) = args.monitor {
+            att = att.with_param("monitor", ParamValue::String(monitor.clone()));
+        }
+        spec.slots.push(att);
     }
 
     let mut resources = BuildResources::with_rom(Arc::from(rom_bytes));

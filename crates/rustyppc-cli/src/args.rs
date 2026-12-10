@@ -70,6 +70,14 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 128)]
     pub ram: u32,
 
+    /// Optional onboard video memory size in MiB (for example `2`, `4`, or `6`).
+    #[arg(long)]
+    pub vram: Option<u32>,
+
+    /// Optional attached monitor preset (`ddc-multisync`, `apple-ms20`, `apple-ms17`, `apple-13-rgb`, `vga-multisync`, or `none`).
+    #[arg(long)]
+    pub monitor: Option<String>,
+
     /// Optional initial Macintosh-epoch RTC timestamp (seconds since 1904-01-01).
     #[arg(long)]
     pub rtc_mac_secs: Option<u32>,
@@ -273,6 +281,10 @@ mod tests {
             "fw.rom",
             "--ram",
             "256",
+            "--vram",
+            "4",
+            "--monitor",
+            "apple-ms17",
             "--hda",
             "disk0.img",
             "--hdb",
@@ -296,6 +308,8 @@ mod tests {
             Command::Run(args) => {
                 assert_eq!(args.machine, "apple.gossamer-rev-bc");
                 assert_eq!(args.ram, 256);
+                assert_eq!(args.vram, Some(4));
+                assert_eq!(args.monitor.as_deref(), Some("apple-ms17"));
                 assert_eq!(args.hda, Some(PathBuf::from("disk0.img")));
                 assert_eq!(args.hdb, Some(PathBuf::from("disk1.img")));
                 assert_eq!(args.cdrom, Some(PathBuf::from("macos9.iso")));
