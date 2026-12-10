@@ -74,6 +74,10 @@ pub struct RunArgs {
     #[arg(long = "scsi-cdrom")]
     pub scsi_cdroms: Vec<ScsiAttachArg>,
 
+    /// Optional 1.44 MB raw floppy image (`.img` / `.dsk` / `.flp`) attached to the internal floppy drive.
+    #[arg(long)]
+    pub floppy: Option<PathBuf>,
+
     /// Total system RAM in MiB, distributed across the board's DIMM slots.
     #[arg(long, default_value_t = 128)]
     pub ram: u32,
@@ -337,6 +341,8 @@ mod tests {
             "0:scsi0.img",
             "--scsi-cdrom",
             "3:scsi3.iso",
+            "--floppy",
+            "boot.img",
             "--serial",
             "tcp:127.0.0.1:4444",
             "--net",
@@ -373,6 +379,7 @@ mod tests {
                         path: PathBuf::from("scsi3.iso")
                     }]
                 );
+                assert_eq!(args.floppy, Some(PathBuf::from("boot.img")));
                 assert_eq!(args.net, NetSpec::Nat);
                 assert_eq!(
                     args.mac,

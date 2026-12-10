@@ -21,7 +21,7 @@ use rustyppc_machine::boards::register_default_boards;
 use rustyppc_machine::catalog::device::{BusKind, DeviceCatalog, DeviceCategory, ParamValue};
 use rustyppc_machine::catalog::register_default_devices;
 use rustyppc_machine::catalog::storage::{
-    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+    ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
 use rustyppc_machine::spec::{MachineSpec, SlotAttachment};
@@ -145,6 +145,17 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
             SlotAttachment::new(format!("scsi-{}", scsi.id), SCSI_CDROM_ID.0)
                 .with_param("image", ParamValue::String(scsi.path.display().to_string()))
                 .with_param("read_only", ParamValue::Bool(true)),
+        );
+    }
+    if let Some(path) = &args.floppy {
+        let floppy_slot = desc
+            .slots
+            .iter()
+            .find(|s| s.bus == BusKind::FLOPPY)
+            .ok_or_else(|| format!("machine '{}' has no floppy drive slot", desc.id))?;
+        spec.slots.push(
+            SlotAttachment::new(floppy_slot.id, FLOPPY_DRIVE_ID.0)
+                .with_param("image", ParamValue::String(path.display().to_string())),
         );
     }
     if args.vram.is_some() || args.monitor.is_some() {
