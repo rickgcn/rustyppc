@@ -262,6 +262,28 @@ impl AppleIdeChannel {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Cumulative completed I/O operations on ATA hard disks attached to this channel.
+    pub fn hdd_io_ops(&self) -> u64 {
+        self.drives
+            .iter()
+            .filter_map(|d| match d {
+                Some(IdeDevice::Disk(disk)) => Some(disk.io_ops()),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Cumulative completed I/O operations on ATAPI optical drives attached to this channel.
+    pub fn cd_io_ops(&self) -> u64 {
+        self.drives
+            .iter()
+            .filter_map(|d| match d {
+                Some(IdeDevice::Cdrom(cd)) => Some(cd.io_ops()),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Resets the channel controller and all attached drives.
     pub fn reset(&mut self) {
         self.selected = 0;
