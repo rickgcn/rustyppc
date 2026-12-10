@@ -197,6 +197,13 @@ pub fn create_raw_disk_image(path: impl AsRef<Path>, size_bytes: u64) -> Result<
     Ok(())
 }
 
+/// Creates a new zero-filled 1.44 MB (`1_474_560`-byte) raw MFM floppy disk image.
+///
+/// Fails if `path` already exists.
+pub fn create_raw_floppy_image(path: impl AsRef<Path>) -> Result<(), StorageError> {
+    create_raw_disk_image(path, rustyppc_devices::storage::swim3::FLOPPY_HD_SIZE_BYTES)
+}
+
 fn io_err(path: &Path, err: std::io::Error) -> StorageError {
     StorageError::Io {
         path: path.to_path_buf(),

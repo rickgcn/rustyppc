@@ -11,6 +11,7 @@ use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::net::NetBackend;
 use rustyppc_devices::storage::BlockBackend;
 use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
+use rustyppc_devices::storage::swim3::FLOPPY_SECTOR_SIZE;
 use rustyppc_machine::catalog::machine::MachineId;
 use rustyppc_machine::machine::StepOutcome;
 
@@ -194,6 +195,17 @@ impl VmHandle {
         path: impl AsRef<Path>,
     ) -> Result<(), VmmError> {
         let backend = RawFileBackend::open(path, ATAPI_SECTOR_SIZE as u32, true)?;
+        self.insert_media(slot_id, Box::new(backend))
+    }
+
+    /// Opens a raw floppy disk image (`512`-byte sectors) and inserts it into `slot_id`.
+    pub fn insert_floppy_image(
+        &self,
+        slot_id: impl Into<String>,
+        path: impl AsRef<Path>,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let backend = RawFileBackend::open(path, FLOPPY_SECTOR_SIZE as u32, read_only)?;
         self.insert_media(slot_id, Box::new(backend))
     }
 

@@ -12,11 +12,12 @@ use rustyppc_devices::audio::AudioSink;
 use rustyppc_devices::storage::ata::ATA_SECTOR_SIZE;
 use rustyppc_devices::storage::atapi::ATAPI_SECTOR_SIZE;
 use rustyppc_devices::storage::scsi::{SCSI_CDROM_DEFAULT_SECTOR_SIZE, SCSI_DISK_SECTOR_SIZE};
+use rustyppc_devices::storage::swim3::FLOPPY_SECTOR_SIZE;
 use rustyppc_devices::video::DisplaySink;
 use rustyppc_machine::catalog::device::{DeviceCatalog, ParamValue};
 use rustyppc_machine::catalog::machine::MachineCatalog;
 use rustyppc_machine::catalog::storage::{
-    ATA_DISK_ID, ATAPI_CDROM_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
+    ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
 use rustyppc_machine::machine::{BuildError, BuildResources, MachineFactory};
 use rustyppc_machine::spec::MachineSpec;
@@ -150,6 +151,8 @@ impl Vmm {
                 (SCSI_DISK_SECTOR_SIZE as u32, false)
             } else if attach.device_id == SCSI_CDROM_ID.0 {
                 (SCSI_CDROM_DEFAULT_SECTOR_SIZE as u32, true)
+            } else if attach.device_id == FLOPPY_DRIVE_ID.0 {
+                (FLOPPY_SECTOR_SIZE as u32, false)
             } else {
                 continue;
             };
