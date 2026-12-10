@@ -1,19 +1,22 @@
 //! Power Macintosh G3 (Beige) — Gossamer Rev B/C board (`apple.gossamer-rev-bc`,
 //! `G3DEVNOTE`, `MPC106UM Table 3-4`).
 //!
-//! Wires an `MPC750` processor (`266.67 MHz`, `66.67 MHz` 60x bus, `16.67 MHz` timebase),
-//! `32..=768 MiB` SDRAM across 3 DIMM slots, a 4 MiB Old World system ROM mapped at
-//! `0xFFC0_0000..0x1_0000_0000` (with 8 MiB `RCS0#` low-half mirror at
+//! Wires an `MPC750` processor (`233 / 266 / 300 / 333 MHz` selectable on a `66.67 MHz` 60x bus
+//! and `16.67 MHz` timebase), `32..=768 MiB` SDRAM across 3 DIMM slots, a 4 MiB Old World system
+//! ROM mapped at `0xFFC0_0000..0x1_0000_0000` (with 8 MiB `RCS0#` low-half mirror at
 //! `0xFF80_0000..0xFFC0_0000`), an `MPC106` Grackle host bridge (Address Map B), an Apple
 //! Heathrow Mac I/O ASIC at PCI `00:10.0` providing 64-line IRQ dispatch, `Z85C30` ESCC serial,
-//! `VIA1` + Apple `Cuda` (`ADB`/RTC/PRAM/Power), and 8 KiB NVRAM, and an onboard ATI 3D RAGE PRO
-//! display controller at PCI `00:12.0` (`6 MiB` SGRAM, Heathrow `IRQ 22`).
+//! `VIA1` + Apple `Cuda` (`ADB`/RTC/PRAM/Power), and 8 KiB NVRAM, an onboard ATI 3D RAGE PRO
+//! display controller at PCI `00:12.0` (`2 / 4 / 6 MiB` SGRAM, Heathrow `IRQ 22`), a `PERCH`
+//! personality slot (`personality-0`), and three 32-bit PCI expansion slots (`pci-slot-a/b/c` at
+//! `00:0D.0`/`IRQ 23`, `00:0E.0`/`IRQ 24`, and `00:0F.0`/`IRQ 25`).
 //!
 //! # Unimplemented Hardware Scope
 //!
-//! - **PCI expansion slots (`pci-slot-a/b/c`)**: Declared in [`GOSSAMER_DESCRIPTOR`] for
-//!   configuration validation; pluggable PCI device instantiation will be wired once optional
-//!   expansion cards are added to `rustyppc-devices`.
+//! - **Built-in third-party PCI expansion cards**: All three 32-bit PCI slots (`pci-slot-a/b/c`)
+//!   are routed to Grackle (`00:0D.0..=00:0F.0`) and Heathrow (`IRQ 23..=25`) and accept any
+//!   [`rustyppc_devices::pci::PciDevice`] supplied via [`BuildResources::pci_devices`], while
+//!   optional add-in PCI card implementations remain outside this board module.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use rustyppc_core::addr::{AddrRange, PhysAddr};
 use rustyppc_core::bus::{BusFault, BusResult, DmaBus, MemoryBus, MmioDevice};
 use rustyppc_core::endian::{self, AccessSize};
-use rustyppc_core::irq::CpuId;
+use rustyppc_core::irq::{CpuId, IrqId};
 use rustyppc_core::snapshot::{
     SnapshotError, SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
 };
@@ -33,11 +36,14 @@ use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSu
 use rustyppc_devices::adb::AdbBus;
 use rustyppc_devices::adb::keyboard::AdbKeyboard;
 use rustyppc_devices::adb::mouse::AdbMouse;
+use rustyppc_devices::audio::davbus::DavBusCodec;
+use rustyppc_devices::audio::screamer::ScreamerCodec;
 use rustyppc_devices::bridge::grackle::{
     DEFAULT_REVISION_ID, Grackle, config_addr_range, config_data_range, pci_io_range,
     pci_low_mem_range, pci_mem_range,
 };
 use rustyppc_devices::i2c::I2cBus;
+use rustyppc_devices::i2c::perch::{PERCH_EEPROM_ADDR7, PerchEeprom};
 use rustyppc_devices::i2c::spd::SdramSpdEeprom;
 use rustyppc_devices::i2c::tda7433::{TDA7433_ADDR7, Tda7433};
 use rustyppc_devices::input::HostInputEvent;
@@ -46,6 +52,7 @@ use rustyppc_devices::macio::heathrow::{HEATHROW_PCI_ADDR, Heathrow, HeathrowCon
 use rustyppc_devices::macio::nvram::HeathrowNvram;
 use rustyppc_devices::net::bmac::{BMac, DEFAULT_MAC_ADDRESS};
 use rustyppc_devices::net::{NetBackend, NullNet};
+use rustyppc_devices::pci::PciAddress;
 use rustyppc_devices::pmu::PowerSink;
 use rustyppc_devices::pmu::cuda::{DEFAULT_RTC_MAC_SECS, PRAM_SIZE};
 use rustyppc_devices::serial::{NullSerial, SerialBackend};
@@ -64,9 +71,10 @@ use rustyppc_devices::video::monitor::MonitorPreset;
 
 use crate::catalog::device::{BusKind, DeviceCategory, ParamValue};
 use crate::catalog::machine::{
-    CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology, RomSpec,
-    SlotDescriptor,
+    CpuClockOption, CpuTopology, MachineDescriptor, MachineFamily, MachineId, MemoryTopology,
+    RomSpec, SlotDescriptor,
 };
+use crate::catalog::personality::{PERSONALITY_SLOT, WHISPER_AUDIO_CARD_ID};
 use crate::catalog::storage::{
     ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
@@ -103,8 +111,19 @@ const DIMM_SPD_BASE_ADDR7: u8 = 0x50;
 const ROM_MIRROR_BASE: u64 = 0xFF80_0000;
 const ROM_MAIN_BASE: u64 = 0xFFC0_0000;
 
-/// 266.67 MHz CPU core clock (`4:1` ratio on a `66.67 MHz` 60x bus; `PLL_CFG = 0b1010`).
-const CPU_CLOCK: ClockDomain = match ClockDomain::new(800_000_000, 3) {
+const CPU_CLOCK_233: ClockDomain = match ClockDomain::new(700_000_000, 3) {
+    Some(c) => c,
+    None => unreachable!(),
+};
+const CPU_CLOCK_266: ClockDomain = match ClockDomain::new(800_000_000, 3) {
+    Some(c) => c,
+    None => unreachable!(),
+};
+const CPU_CLOCK_300: ClockDomain = match ClockDomain::new(300_000_000, 1) {
+    Some(c) => c,
+    None => unreachable!(),
+};
+const CPU_CLOCK_333: ClockDomain = match ClockDomain::new(1_000_000_000, 3) {
     Some(c) => c,
     None => unreachable!(),
 };
@@ -116,7 +135,193 @@ const TIMEBASE_CLOCK: ClockDomain = match ClockDomain::new(50_000_000, 3) {
     Some(c) => c,
     None => unreachable!(),
 };
-const GOSSAMER_PLL_4X: u8 = 0b1010;
+
+/// Default nominal CPU clock speed in MHz for Gossamer Rev B/C.
+pub const GOSSAMER_DEFAULT_CPU_MHZ: u32 = 266;
+
+/// Supported `MPC750` core clock options on Gossamer Rev B/C (`66.67 MHz` 60x bus).
+const GOSSAMER_CPU_CLOCKS: [CpuClockOption; 4] = [
+    CpuClockOption {
+        mhz: 233,
+        label: "233 MHz",
+        clock: CPU_CLOCK_233,
+    },
+    CpuClockOption {
+        mhz: 266,
+        label: "266 MHz",
+        clock: CPU_CLOCK_266,
+    },
+    CpuClockOption {
+        mhz: 300,
+        label: "300 MHz",
+        clock: CPU_CLOCK_300,
+    },
+    CpuClockOption {
+        mhz: 333,
+        label: "333 MHz",
+        clock: CPU_CLOCK_333,
+    },
+];
+
+/// Exact Gossamer Rev B/C CPU clock profile pairing `MPC750` `PLL_CFG[0:3]` with hot-path cycle math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GossamerClock {
+    /// 233.33 MHz (`3.5:1` ratio on `66.67 MHz` bus, `14` cycles / TB tick, `PLL_CFG = 0b1110`).
+    Mhz233,
+    /// 266.67 MHz (`4.0:1` ratio on `66.67 MHz` bus, `16` cycles / TB tick, `PLL_CFG = 0b1010`).
+    Mhz266,
+    /// 300.00 MHz (`4.5:1` ratio on `66.67 MHz` bus, `18` cycles / TB tick, `PLL_CFG = 0b0111`).
+    Mhz300,
+    /// 333.33 MHz (`5.0:1` ratio on `66.67 MHz` bus, `20` cycles / TB tick, `PLL_CFG = 0b1011`).
+    Mhz333,
+}
+
+impl GossamerClock {
+    const fn from_mhz(mhz: u32) -> Option<Self> {
+        match mhz {
+            233 => Some(Self::Mhz233),
+            266 => Some(Self::Mhz266),
+            300 => Some(Self::Mhz300),
+            333 => Some(Self::Mhz333),
+            _ => None,
+        }
+    }
+
+    const fn pll_cfg(self) -> u8 {
+        match self {
+            Self::Mhz233 => 0b1110,
+            Self::Mhz266 => 0b1010,
+            Self::Mhz300 => 0b0111,
+            Self::Mhz333 => 0b1011,
+        }
+    }
+
+    const fn clock_domain(self) -> ClockDomain {
+        match self {
+            Self::Mhz233 => CPU_CLOCK_233,
+            Self::Mhz266 => CPU_CLOCK_266,
+            Self::Mhz300 => CPU_CLOCK_300,
+            Self::Mhz333 => CPU_CLOCK_333,
+        }
+    }
+
+    const fn display_mhz(self) -> &'static str {
+        match self {
+            Self::Mhz233 => "233.33 MHz",
+            Self::Mhz266 => "266.67 MHz",
+            Self::Mhz300 => "300.00 MHz",
+            Self::Mhz333 => "333.33 MHz",
+        }
+    }
+
+    /// Converts core cycles to exact ceiling nanoseconds matching `clock_domain().time_for_ticks`.
+    #[inline(always)]
+    const fn cycles_to_ns(self, cycles: u64) -> VirtTime {
+        match self {
+            Self::Mhz233 => {
+                const FAST_LIMIT: u64 = u64::MAX / 30;
+                if cycles <= FAST_LIMIT {
+                    VirtTime::from_nanos((cycles * 30).div_ceil(7))
+                } else {
+                    CPU_CLOCK_233.time_for_ticks(cycles)
+                }
+            }
+            Self::Mhz266 => {
+                const FAST_LIMIT: u64 = (u64::MAX - 3) / 15;
+                if cycles <= FAST_LIMIT {
+                    VirtTime::from_nanos((cycles * 15 + 3) >> 2)
+                } else {
+                    CPU_CLOCK_266.time_for_ticks(cycles)
+                }
+            }
+            Self::Mhz300 => {
+                const FAST_LIMIT: u64 = u64::MAX / 10;
+                if cycles <= FAST_LIMIT {
+                    VirtTime::from_nanos((cycles * 10).div_ceil(3))
+                } else {
+                    CPU_CLOCK_300.time_for_ticks(cycles)
+                }
+            }
+            Self::Mhz333 => {
+                const FAST_LIMIT: u64 = u64::MAX / 3;
+                if cycles <= FAST_LIMIT {
+                    VirtTime::from_nanos(cycles * 3)
+                } else {
+                    CPU_CLOCK_333.time_for_ticks(cycles)
+                }
+            }
+        }
+    }
+
+    /// Returns the earliest core cycle `c` for which `self.cycles_to_ns(c).as_nanos() >= deadline_ns`.
+    #[inline]
+    const fn deadline_ns_to_cycles(self, deadline_ns: u64) -> u64 {
+        if deadline_ns == 0 {
+            return 0;
+        }
+        if deadline_ns == u64::MAX {
+            return u64::MAX;
+        }
+        let cycles = match self {
+            Self::Mhz233 => ((deadline_ns as u128) * 7 + 23) / 30,
+            Self::Mhz266 => ((deadline_ns as u128) * 4 + 11) / 15,
+            Self::Mhz300 => ((deadline_ns as u128) * 3 + 7) / 10,
+            Self::Mhz333 => (deadline_ns as u128).div_ceil(3),
+        };
+        if cycles > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            cycles as u64
+        }
+    }
+
+    /// Converts cumulative core cycles to cumulative `16.67 MHz` Timebase ticks.
+    #[inline(always)]
+    const fn cycles_to_tb_ticks(self, cycles: u64) -> u64 {
+        match self {
+            Self::Mhz233 => cycles / 14,
+            Self::Mhz266 => cycles >> 4,
+            Self::Mhz300 => cycles / 18,
+            Self::Mhz333 => cycles / 20,
+        }
+    }
+}
+
+/// Hardware PCI bus address and Heathrow interrupt line routing for Gossamer's 3 PCI slots.
+pub const GOSSAMER_PCI_SLOT_ROUTES: [(&str, PciAddress, IrqId); 3] = [
+    (
+        "pci-slot-a",
+        match PciAddress::new(0, 0x0D, 0) {
+            Some(a) => a,
+            None => unreachable!(),
+        },
+        line::PCI_SLOT_A,
+    ),
+    (
+        "pci-slot-b",
+        match PciAddress::new(0, 0x0E, 0) {
+            Some(a) => a,
+            None => unreachable!(),
+        },
+        line::PCI_SLOT_B,
+    ),
+    (
+        "pci-slot-c",
+        match PciAddress::new(0, 0x0F, 0) {
+            Some(a) => a,
+            None => unreachable!(),
+        },
+        line::PCI_SLOT_C,
+    ),
+];
+
+/// Returns the Gossamer `(PciAddress, IrqId)` wiring for one of `pci-slot-a/b/c`.
+pub fn gossamer_pci_slot_route(slot_id: &str) -> Option<(PciAddress, IrqId)> {
+    GOSSAMER_PCI_SLOT_ROUTES
+        .iter()
+        .find(|&&(id, _, _)| id == slot_id)
+        .map(|&(_, addr, irq)| (addr, irq))
+}
 
 const IDE_SLOT_IDS: [[&str; 2]; 2] = [["ide0-master", "ide0-slave"], ["ide1-master", "ide1-slave"]];
 const SCSI_SLOT_IDS: [&str; SCSI_MAX_TARGETS] = [
@@ -138,12 +343,23 @@ fn decode_scsi_slot(slot_id: &str) -> Option<usize> {
     SCSI_SLOT_IDS.iter().position(|&id| id == slot_id)
 }
 
-const GOSSAMER_SLOTS: [SlotDescriptor; 16] = [
+const GOSSAMER_SLOTS: [SlotDescriptor; 17] = [
     SlotDescriptor {
         id: ONBOARD_VIDEO_SLOT,
         label: "Onboard Video",
         bus: BusKind::ONBOARD,
         allowed_categories: &[DeviceCategory::Video],
+        required: false,
+    },
+    SlotDescriptor {
+        id: PERSONALITY_SLOT,
+        label: "Personality Card (PERCH)",
+        bus: BusKind::PERSONALITY,
+        allowed_categories: &[
+            DeviceCategory::Audio,
+            DeviceCategory::Video,
+            DeviceCategory::Expansion,
+        ],
         required: false,
     },
     SlotDescriptor {
@@ -261,6 +477,8 @@ pub const GOSSAMER_DESCRIPTOR: MachineDescriptor = MachineDescriptor {
     family: MachineFamily::OldWorld,
     cpu: CpuTopology {
         allowed_models: &["mpc750"],
+        allowed_clocks: &GOSSAMER_CPU_CLOCKS,
+        default_clock_mhz: GOSSAMER_DEFAULT_CPU_MHZ,
         min_cpus: 1,
         max_cpus: 1,
         default_bus_clock: BUS_CLOCK,
@@ -324,35 +542,6 @@ impl MmioDevice for GossamerBoardId {
     fn reset(&mut self, _hard: bool) {}
 }
 
-/// Converts Gossamer 266.67 MHz (`800_000_000 / 3` Hz) core cycles to exact ceiling nanoseconds,
-/// matching `CPU_CLOCK.time_for_ticks(cycles)` without `u128` division on the hot path.
-#[inline(always)]
-const fn cpu_cycles_to_ns(cycles: u64) -> VirtTime {
-    const FAST_LIMIT: u64 = (u64::MAX - 3) / 15;
-    if cycles <= FAST_LIMIT {
-        VirtTime::from_nanos((cycles * 15 + 3) >> 2)
-    } else {
-        CPU_CLOCK.time_for_ticks(cycles)
-    }
-}
-
-/// Returns the earliest core cycle `c` for which `cpu_cycles_to_ns(c).as_nanos() >= deadline_ns`.
-#[inline]
-const fn deadline_ns_to_cpu_cycles(deadline_ns: u64) -> u64 {
-    if deadline_ns == 0 {
-        return 0;
-    }
-    if deadline_ns == u64::MAX {
-        return u64::MAX;
-    }
-    let cycles = ((deadline_ns as u128) * 4 + 11) / 15;
-    if cycles > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        cycles as u64
-    }
-}
-
 /// Direct RAM/ROM bus adapter used inside [`GossamerBoard::step_batch`].
 ///
 /// Routes installed SDRAM and the 8 MiB `RCS0#` ROM window directly without scanning
@@ -366,6 +555,7 @@ struct GossamerBus<'a> {
     bus: &'a mut AddressSpace,
     grackle: &'a Grackle,
     irq: &'a HeathrowIrq,
+    clock: GossamerClock,
     now: VirtTime,
     cpu_cycles: u64,
     mmio_touched: bool,
@@ -375,7 +565,7 @@ impl GossamerBus<'_> {
     #[cold]
     #[inline(never)]
     fn sync_mmio(&mut self) {
-        let target = cpu_cycles_to_ns(self.cpu_cycles);
+        let target = self.clock.cycles_to_ns(self.cpu_cycles);
         if target > self.now {
             self.now = target;
         }
@@ -572,6 +762,7 @@ pub struct GossamerBoard {
     nvram: Arc<Mutex<HeathrowNvram>>,
     pram: Arc<Mutex<[u8; PRAM_SIZE]>>,
     trace: Arc<dyn TraceSink>,
+    clock: GossamerClock,
     now: VirtTime,
     cpu_cycles: u64,
     last_tb_tick: u64,
@@ -707,7 +898,7 @@ impl Machine for GossamerBoard {
         };
         if step_cycles > 0 {
             self.cpu_cycles = self.cpu_cycles.saturating_add(step_cycles);
-            let target = cpu_cycles_to_ns(self.cpu_cycles);
+            let target = self.clock.cycles_to_ns(self.cpu_cycles);
             if target > self.now {
                 self.now = target;
             }
@@ -739,11 +930,15 @@ impl Machine for GossamerBoard {
             self.grackle.tick(self.now);
         }
 
-        let mut next_event_cycle = deadline_ns_to_cpu_cycles(self.grackle.next_deadline_ns());
+        let mut next_event_cycle = self
+            .clock
+            .deadline_ns_to_cycles(self.grackle.next_deadline_ns());
         if self.grackle.is_tick_due(self.now) {
             self.irq.set_now(self.now);
             self.grackle.tick(self.now);
-            next_event_cycle = deadline_ns_to_cpu_cycles(self.grackle.next_deadline_ns());
+            next_event_cycle = self
+                .clock
+                .deadline_ns_to_cycles(self.grackle.next_deadline_ns());
         }
 
         let mut steps_retired = 0u32;
@@ -753,6 +948,7 @@ impl Machine for GossamerBoard {
 
         let Cpu::Ppc32(core) = &mut self.cpu;
         let ram_len = self.ram.len() as u64;
+        let clock = self.clock;
         let mut gbus = GossamerBus {
             ram: &self.ram,
             ram_len,
@@ -760,6 +956,7 @@ impl Machine for GossamerBoard {
             bus: &mut self.bus,
             grackle: &self.grackle,
             irq: &self.irq,
+            clock,
             now: self.now,
             cpu_cycles: self.cpu_cycles,
             mmio_touched: false,
@@ -771,7 +968,7 @@ impl Machine for GossamerBoard {
 
             let mut stop_batch = false;
             for _ in 0..chunk {
-                let pre_now = gbus.now.max(cpu_cycles_to_ns(gbus.cpu_cycles));
+                let pre_now = gbus.now.max(clock.cycles_to_ns(gbus.cpu_cycles));
                 core.set_now(pre_now);
 
                 let status = core.step(&mut gbus, &*self.irq);
@@ -795,7 +992,7 @@ impl Machine for GossamerBoard {
 
                 if step_cycles > 0 {
                     gbus.cpu_cycles = gbus.cpu_cycles.saturating_add(step_cycles);
-                    let tb_tick = gbus.cpu_cycles >> 4;
+                    let tb_tick = clock.cycles_to_tb_ticks(gbus.cpu_cycles);
                     if tb_tick > self.last_tb_tick {
                         let delta = tb_tick - self.last_tb_tick;
                         self.last_tb_tick = tb_tick;
@@ -810,7 +1007,7 @@ impl Machine for GossamerBoard {
                 }
             }
 
-            let target = cpu_cycles_to_ns(gbus.cpu_cycles);
+            let target = clock.cycles_to_ns(gbus.cpu_cycles);
             if target > gbus.now {
                 gbus.now = target;
             }
@@ -838,7 +1035,7 @@ impl Machine for GossamerBoard {
                 if stop_batch {
                     break;
                 }
-                next_event_cycle = deadline_ns_to_cpu_cycles(self.grackle.next_deadline_ns());
+                next_event_cycle = clock.deadline_ns_to_cycles(self.grackle.next_deadline_ns());
             }
         }
 
@@ -863,7 +1060,7 @@ impl Machine for GossamerBoard {
             return;
         }
         self.now = target;
-        self.cpu_cycles = CPU_CLOCK.ticks_at(self.now);
+        self.cpu_cycles = self.clock.clock_domain().ticks_at(self.now);
         self.sync_timebase_and_devices();
     }
 
@@ -1058,6 +1255,12 @@ impl MachineBuilder for GossamerBuilder {
         spec: &MachineSpec,
         mut resources: BuildResources,
     ) -> Result<Box<dyn Machine>, BuildError> {
+        let cpu_mhz = spec.cpu_clock_mhz.unwrap_or(GOSSAMER_DEFAULT_CPU_MHZ);
+        let clock = GossamerClock::from_mhz(cpu_mhz).ok_or_else(|| {
+            BuildError::InvalidResource(format!(
+                "unsupported CPU clock {cpu_mhz} MHz on apple.gossamer-rev-bc"
+            ))
+        })?;
         let mut ide0_drives: [Option<IdeDevice>; 2] = [None, None];
         let mut ide1_drives: [Option<IdeDevice>; 2] = [None, None];
         let mut scsi_targets: [Option<ScsiDevice>; SCSI_MAX_TARGETS] =
@@ -1066,6 +1269,9 @@ impl MachineBuilder for GossamerBuilder {
         let mut has_removable_drive = false;
         let mut vram_size = RageProVramSize::Mib6;
         let mut monitor = MonitorPreset::DdcMultisync;
+        let mut has_whisper_personality = false;
+        let mut pci_slot_attachments: Vec<(PciAddress, Box<dyn rustyppc_devices::pci::PciDevice>)> =
+            Vec::new();
 
         for attach in &spec.slots {
             if attach.slot_id == ONBOARD_VIDEO_SLOT {
@@ -1100,6 +1306,29 @@ impl MachineBuilder for GossamerBuilder {
                         ))
                     })?;
                 }
+                continue;
+            }
+            if attach.slot_id == PERSONALITY_SLOT {
+                if attach.device_id != WHISPER_AUDIO_CARD_ID.0 {
+                    return Err(BuildError::InvalidResource(format!(
+                        "unsupported personality card '{}' in slot '{}'",
+                        attach.device_id, attach.slot_id
+                    )));
+                }
+                has_whisper_personality = true;
+                continue;
+            }
+            if let Some((pci_addr, _irq_line)) = gossamer_pci_slot_route(&attach.slot_id) {
+                let device = resources
+                    .pci_devices
+                    .remove(&attach.slot_id)
+                    .ok_or_else(|| {
+                        BuildError::InvalidResource(format!(
+                            "missing PCI device instance for '{}' in slot '{}'",
+                            attach.device_id, attach.slot_id
+                        ))
+                    })?;
+                pci_slot_attachments.push((pci_addr, device));
                 continue;
             }
             if attach.slot_id == GOSSAMER_FLOPPY_SLOT {
@@ -1227,10 +1456,19 @@ impl MachineBuilder for GossamerBuilder {
                 "Gossamer DIMM SPD I2C address 0x{addr7:02x} must be unique"
             );
         }
-        assert!(
-            i2c_bus.attach(TDA7433_ADDR7, Box::new(Tda7433::new())),
-            "Gossamer TDA7433 I2C address 0x{TDA7433_ADDR7:02x} must be unique"
-        );
+        let davbus_codec: Option<Box<dyn DavBusCodec>> = if has_whisper_personality {
+            assert!(
+                i2c_bus.attach(TDA7433_ADDR7, Box::new(Tda7433::new())),
+                "Gossamer TDA7433 I2C address 0x{TDA7433_ADDR7:02x} must be unique"
+            );
+            assert!(
+                i2c_bus.attach(PERCH_EEPROM_ADDR7, Box::new(PerchEeprom::whisper_audio())),
+                "Gossamer PERCH EEPROM I2C address 0x{PERCH_EEPROM_ADDR7:02x} must be unique"
+            );
+            Some(Box::new(ScreamerCodec::new(resources.audio.take())))
+        } else {
+            None
+        };
 
         let mut adb = AdbBus::new();
         adb.attach(Box::new(AdbKeyboard::new()));
@@ -1263,7 +1501,7 @@ impl MachineBuilder for GossamerBuilder {
             ide1_drives,
             scsi_targets,
             floppy_media,
-            audio_sink: resources.audio.take(),
+            davbus_codec,
             net_backend,
             mac_address,
             trace: Arc::clone(&trace),
@@ -1303,6 +1541,25 @@ impl MachineBuilder for GossamerBuilder {
             grackle.attach_device(ATI_RAGE_PRO_PCI_ADDR, Box::new(ati_gpu)),
             "Onboard ATI 3D RAGE PRO PCI slot 00:12.0 must be free"
         );
+        // Attach validated PCI expansion cards (and any pre-supplied test/custom PCI slot devices).
+        for (pci_addr, device) in pci_slot_attachments {
+            assert!(
+                grackle.attach_device(pci_addr, device),
+                "Gossamer PCI expansion slot {pci_addr:?} must be free"
+            );
+        }
+        for (slot_id, device) in resources.pci_devices {
+            let (pci_addr, _) = gossamer_pci_slot_route(&slot_id).ok_or_else(|| {
+                BuildError::InvalidResource(format!(
+                    "unknown PCI expansion slot '{slot_id}' on apple.gossamer-rev-bc"
+                ))
+            })?;
+            if !grackle.attach_device(pci_addr, device) {
+                return Err(BuildError::InvalidResource(format!(
+                    "duplicate PCI device attached to slot '{slot_id}'"
+                )));
+            }
+        }
 
         let mut bus = AddressSpace::new();
 
@@ -1357,7 +1614,7 @@ impl MachineBuilder for GossamerBuilder {
             false,
         );
 
-        let hid1_pll = mpc750::hid1_from_pll_cfg(GOSSAMER_PLL_4X);
+        let hid1_pll = mpc750::hid1_from_pll_cfg(clock.pll_cfg());
         let mut cpu = Cpu::ppc32(Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, hid1_pll));
         cpu.set_trace(Arc::clone(&trace));
 
@@ -1368,9 +1625,15 @@ impl MachineBuilder for GossamerBuilder {
                 TraceSubsystem::MACHINE,
                 TraceLevel::Info,
                 TraceKind::Text(format!(
-                    "Gossamer board assembled: MPC750 @ 266.67 MHz, {total_ram_mib} MiB SDRAM, {} MiB ATI Rage Pro ({})",
+                    "Gossamer board assembled: MPC750 @ {}, {total_ram_mib} MiB SDRAM, {} MiB ATI Rage Pro ({}){}",
+                    clock.display_mhz(),
                     vram_size as usize,
-                    monitor.label()
+                    monitor.label(),
+                    if has_whisper_personality {
+                        ", Audio I/O Card"
+                    } else {
+                        ""
+                    }
                 )),
             );
         }
@@ -1393,6 +1656,7 @@ impl MachineBuilder for GossamerBuilder {
             nvram,
             pram,
             trace,
+            clock,
             now: VirtTime::ZERO,
             cpu_cycles: 0,
             last_tb_tick: 0,
@@ -1421,19 +1685,31 @@ mod tests {
 
     #[test]
     fn fast_clock_math_matches_clock_domain_and_deadline_boundaries() {
-        for cycles in 0..4096u64 {
-            assert_eq!(cpu_cycles_to_ns(cycles), CPU_CLOCK.time_for_ticks(cycles));
+        for clock in [
+            GossamerClock::Mhz233,
+            GossamerClock::Mhz266,
+            GossamerClock::Mhz300,
+            GossamerClock::Mhz333,
+        ] {
+            let domain = clock.clock_domain();
+            for cycles in 0..4096u64 {
+                assert_eq!(clock.cycles_to_ns(cycles), domain.time_for_ticks(cycles));
+                assert_eq!(
+                    clock.cycles_to_tb_ticks(cycles),
+                    TIMEBASE_CLOCK.ticks_at(clock.cycles_to_ns(cycles))
+                );
+            }
+            for cycles in [1_000_000u64, 1_000_000_000, 100_000_000_000] {
+                assert_eq!(clock.cycles_to_ns(cycles), domain.time_for_ticks(cycles));
+            }
+            for deadline_ns in 1..4096u64 {
+                let c = clock.deadline_ns_to_cycles(deadline_ns);
+                assert!(clock.cycles_to_ns(c).as_nanos() >= deadline_ns);
+                assert!(clock.cycles_to_ns(c - 1).as_nanos() < deadline_ns);
+            }
+            assert_eq!(clock.deadline_ns_to_cycles(0), 0);
+            assert_eq!(clock.deadline_ns_to_cycles(u64::MAX), u64::MAX);
         }
-        for cycles in [1_000_000u64, 1_000_000_000, 100_000_000_000] {
-            assert_eq!(cpu_cycles_to_ns(cycles), CPU_CLOCK.time_for_ticks(cycles));
-        }
-        for deadline_ns in 1..4096u64 {
-            let c = deadline_ns_to_cpu_cycles(deadline_ns);
-            assert!(cpu_cycles_to_ns(c).as_nanos() >= deadline_ns);
-            assert!(cpu_cycles_to_ns(c - 1).as_nanos() < deadline_ns);
-        }
-        assert_eq!(deadline_ns_to_cpu_cycles(0), 0);
-        assert_eq!(deadline_ns_to_cpu_cycles(u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -1651,5 +1927,214 @@ mod tests {
                 .is_ok()
         );
         assert!(board.eject_media(GOSSAMER_FLOPPY_SLOT).is_ok());
+    }
+
+    #[test]
+    fn cpu_clocks_personality_and_pci_expansion_slots_wire_on_gossamer() {
+        use crate::catalog::device::{DeviceCatalog, DeviceDescriptor, DeviceId};
+        use crate::catalog::register_default_devices;
+        use crate::machine::MachineFactory;
+        use crate::spec::SlotAttachment;
+        use crate::validate::{ValidationError, validate_spec};
+        use rustyppc_devices::pci::{PciConfigSpace, PciDevice, PciHeaderInit};
+
+        struct DummyPciCard {
+            cfg: PciConfigSpace,
+        }
+
+        impl DummyPciCard {
+            fn new(vendor: u16, device: u16) -> Self {
+                Self {
+                    cfg: PciConfigSpace::new(
+                        PciHeaderInit {
+                            vendor_id: vendor,
+                            device_id: device,
+                            revision_id: 0x01,
+                            prog_if: 0x00,
+                            subclass: 0x00,
+                            class_code: 0x02,
+                            header_type: 0x00,
+                            subsystem_vendor_id: vendor,
+                            subsystem_id: device,
+                            interrupt_pin: 1,
+                        },
+                        &[],
+                        None,
+                    ),
+                }
+            }
+        }
+
+        impl Snapshotable for DummyPciCard {
+            fn snapshot_id(&self) -> &'static str {
+                "test.dummy_pci"
+            }
+
+            fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+                self.cfg.save_state(writer)
+            }
+
+            fn load_state(
+                &mut self,
+                version: u32,
+                reader: &mut dyn SnapshotReader,
+            ) -> SnapshotResult<()> {
+                self.cfg.load_state(version, reader)
+            }
+        }
+
+        impl PciDevice for DummyPciCard {
+            fn config(&self) -> &PciConfigSpace {
+                &self.cfg
+            }
+
+            fn config_mut(&mut self) -> &mut PciConfigSpace {
+                &mut self.cfg
+            }
+
+            fn read_bar(
+                &mut self,
+                _bar_index: u8,
+                _offset: u64,
+                _size: AccessSize,
+            ) -> BusResult<u64> {
+                Ok(0)
+            }
+
+            fn write_bar(
+                &mut self,
+                _bar_index: u8,
+                _offset: u64,
+                _size: AccessSize,
+                _value: u64,
+            ) -> BusResult<()> {
+                Ok(())
+            }
+
+            fn reset(&mut self, _hard: bool) {
+                self.cfg.reset();
+            }
+        }
+
+        static TEST_PCI_CARD: DeviceDescriptor = DeviceDescriptor {
+            id: DeviceId("expansion.test-pci"),
+            name: "Test PCI Card",
+            category: DeviceCategory::Expansion,
+            bus: BusKind::PCI32,
+            params: &[],
+        };
+
+        let mut devices = DeviceCatalog::new();
+        register_default_devices(&mut devices);
+        assert!(devices.register(&TEST_PCI_CARD));
+        let mut factory = MachineFactory::new();
+        crate::boards::register_default_boards(&mut factory);
+
+        // Verify all 4 CPU clock options set exact MPC750 HID1 PLL_CFG straps.
+        let rom: Arc<[u8]> = Arc::from(vec![0u8; GOSSAMER_ROM_SIZE]);
+        for (mhz, expected_hid1) in [
+            (233u32, mpc750::hid1_from_pll_cfg(0b1110)),
+            (266u32, mpc750::hid1_from_pll_cfg(0b1010)),
+            (300u32, mpc750::hid1_from_pll_cfg(0b0111)),
+            (333u32, mpc750::hid1_from_pll_cfg(0b1011)),
+        ] {
+            let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+            spec.cpu_clock_mhz = Some(mhz);
+            spec.dimm_mib = vec![128];
+            spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+            spec.slots.push(SlotAttachment::new(
+                PERSONALITY_SLOT,
+                WHISPER_AUDIO_CARD_ID.0,
+            ));
+            assert!(validate_spec(&spec, factory.catalog(), &devices).is_ok());
+
+            let board = factory
+                .build(&spec, &devices, BuildResources::with_rom(Arc::clone(&rom)))
+                .expect("build with valid CPU clock");
+            let Cpu::Ppc32(core) = board.cpu(CpuId(0)).unwrap();
+            assert_eq!(core.state().hid1, expected_hid1);
+        }
+
+        // Unsupported CPU clock is rejected by validation.
+        let mut bad_clock = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+        bad_clock.cpu_clock_mhz = Some(400);
+        bad_clock.dimm_mib = vec![128];
+        bad_clock.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+        let errs = validate_spec(&bad_clock, factory.catalog(), &devices).unwrap_err();
+        assert!(errs.contains(&ValidationError::UnsupportedCpuClock {
+            machine_id: GOSSAMER_ID.0,
+            mhz: 400,
+        }));
+
+        // All 3 PCI expansion slots enumerate at 00:0D.0, 00:0E.0, and 00:0F.0 via Grackle.
+        let mut spec = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+        spec.dimm_mib = vec![128];
+        spec.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+        spec.slots
+            .push(SlotAttachment::new("pci-slot-a", TEST_PCI_CARD.id.0));
+        spec.slots
+            .push(SlotAttachment::new("pci-slot-b", TEST_PCI_CARD.id.0));
+        spec.slots
+            .push(SlotAttachment::new("pci-slot-c", TEST_PCI_CARD.id.0));
+        assert!(validate_spec(&spec, factory.catalog(), &devices).is_ok());
+
+        let resources = BuildResources::with_rom(rom)
+            .with_pci_device("pci-slot-a", Box::new(DummyPciCard::new(0x1011, 0x0019)))
+            .with_pci_device("pci-slot-b", Box::new(DummyPciCard::new(0x10EC, 0x8139)))
+            .with_pci_device("pci-slot-c", Box::new(DummyPciCard::new(0x1095, 0x0646)));
+        let mut board = factory
+            .build(&spec, &devices, resources)
+            .expect("build with all 3 PCI expansion slots populated");
+
+        let (_, bus) = board.cpu_and_bus_mut(CpuId(0)).unwrap();
+        for (slot_id, expected_dev, expected_irq, expected_id_word) in [
+            ("pci-slot-a", 0x0Du32, line::PCI_SLOT_A, 0x0019_1011u32),
+            ("pci-slot-b", 0x0Eu32, line::PCI_SLOT_B, 0x8139_10ECu32),
+            ("pci-slot-c", 0x0Fu32, line::PCI_SLOT_C, 0x0646_1095u32),
+        ] {
+            let (addr, irq_line) = gossamer_pci_slot_route(slot_id).expect("PCI slot route");
+            assert_eq!(u32::from(addr.device), expected_dev);
+            assert_eq!(irq_line, expected_irq);
+            let cfg_addr = 0x8000_0000 | (expected_dev << 11);
+            bus.write_u32(PhysAddr(0xFEC0_0000), cfg_addr.swap_bytes())
+                .unwrap();
+            let id_be = bus.read_u32(PhysAddr(0xFEE0_0000)).unwrap();
+            assert_eq!(id_be.swap_bytes(), expected_id_word);
+        }
+
+        // Verify Whisper personality card presence gates Screamer CODEC_STATUS on Heathrow BAR0.
+        let probe_screamer_status = |with_whisper: bool| -> u32 {
+            let mut s = MachineSpec::new(GOSSAMER_ID.0, "mpc750");
+            s.dimm_mib = vec![128];
+            s.rom_size_bytes = Some(GOSSAMER_ROM_SIZE);
+            if with_whisper {
+                s.slots.push(SlotAttachment::new(
+                    PERSONALITY_SLOT,
+                    WHISPER_AUDIO_CARD_ID.0,
+                ));
+            }
+            let mut b = factory
+                .build(
+                    &s,
+                    &devices,
+                    BuildResources::with_rom(Arc::from(vec![0u8; GOSSAMER_ROM_SIZE])),
+                )
+                .expect("build board for Whisper probe");
+            let (_, mem) = b.cpu_and_bus_mut(CpuId(0)).unwrap();
+            // Program Heathrow (00:10.0) BAR0 = 0xF300_0000 and enable MEM decoding.
+            let heathrow_bar0_cfg = 0x8000_0000u32 | (16 << 11) | 0x10;
+            mem.write_u32(PhysAddr(0xFEC0_0000), heathrow_bar0_cfg.swap_bytes())
+                .unwrap();
+            mem.write_u32(PhysAddr(0xFEE0_0000), 0xF300_0000u32.swap_bytes())
+                .unwrap();
+            let heathrow_cmd_cfg = 0x8000_0000u32 | (16 << 11) | 0x04;
+            mem.write_u32(PhysAddr(0xFEC0_0000), heathrow_cmd_cfg.swap_bytes())
+                .unwrap();
+            mem.write_u32(PhysAddr(0xFEE0_0000), 0x0000_0002u32.swap_bytes())
+                .unwrap();
+            mem.read_u32(PhysAddr(0xF301_4020)).unwrap().swap_bytes()
+        };
+        assert_eq!(probe_screamer_status(true), 0x0040_3100);
+        assert_eq!(probe_screamer_status(false), 0x0000_0000);
     }
 }

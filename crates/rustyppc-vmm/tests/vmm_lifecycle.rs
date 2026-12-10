@@ -41,6 +41,8 @@ const TEST_BOARD_DESC: MachineDescriptor = MachineDescriptor {
     family: MachineFamily::OldWorld,
     cpu: CpuTopology {
         allowed_models: &["mpc750"],
+        allowed_clocks: &[],
+        default_clock_mhz: 266,
         min_cpus: 1,
         max_cpus: 1,
         default_bus_clock: ClockDomain::new(200_000_000, 3).unwrap(),

@@ -26,6 +26,10 @@ pub enum ValidationError {
         machine_id: &'static str,
         model: String,
     },
+    UnsupportedCpuClock {
+        machine_id: &'static str,
+        mhz: u32,
+    },
     CpuCountOutOfRange {
         count: u16,
         min: u16,
@@ -115,6 +119,9 @@ impl fmt::Display for ValidationError {
             Self::UnknownMachine { machine_id } => write!(f, "unknown machine '{machine_id}'"),
             Self::UnsupportedCpuModel { machine_id, model } => {
                 write!(f, "CPU model '{model}' is not supported by '{machine_id}'")
+            }
+            Self::UnsupportedCpuClock { machine_id, mhz } => {
+                write!(f, "CPU clock {mhz} MHz is not supported by '{machine_id}'")
             }
             Self::CpuCountOutOfRange { count, min, max } => {
                 write!(f, "CPU count {count} outside allowed range {min}..={max}")
@@ -261,6 +268,15 @@ fn validate_cpu(
         errors.push(ValidationError::UnsupportedCpuModel {
             machine_id: machine.id.0,
             model: spec.cpu_model.clone(),
+        });
+    }
+    if let Some(mhz) = spec.cpu_clock_mhz
+        && !machine.cpu.allowed_clocks.is_empty()
+        && machine.cpu.find_clock(mhz).is_none()
+    {
+        errors.push(ValidationError::UnsupportedCpuClock {
+            machine_id: machine.id.0,
+            mhz,
         });
     }
     if spec.cpu_count < machine.cpu.min_cpus || spec.cpu_count > machine.cpu.max_cpus {
@@ -486,6 +502,8 @@ mod tests {
         family: MachineFamily::OldWorld,
         cpu: CpuTopology {
             allowed_models: &["mpc750"],
+            allowed_clocks: &[],
+            default_clock_mhz: 266,
             min_cpus: 1,
             max_cpus: 1,
             default_bus_clock: ClockDomain::new(200_000_000, 3).unwrap(),

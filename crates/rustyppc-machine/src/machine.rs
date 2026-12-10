@@ -16,6 +16,7 @@ use rustyppc_debug::trace::TraceSink;
 use rustyppc_devices::audio::AudioSink;
 use rustyppc_devices::input::HostInputEvent;
 use rustyppc_devices::net::NetBackend;
+use rustyppc_devices::pci::PciDevice;
 use rustyppc_devices::serial::SerialBackend;
 use rustyppc_devices::storage::BlockBackend;
 use rustyppc_devices::video::DisplaySink;
@@ -67,6 +68,8 @@ pub struct BuildResources {
     pub net_backends: BTreeMap<String, Box<dyn NetBackend>>,
     /// Factory station MAC addresses keyed by board NIC slot identifier.
     pub net_mac_addresses: BTreeMap<String, [u8; 6]>,
+    /// Pre-built expansion PCI devices keyed by board slot identifier (for example `"pci-slot-a"`).
+    pub pci_devices: BTreeMap<String, Box<dyn PciDevice>>,
     /// Optional per-VM hardware trace sink shared across CPUs, buses, and devices.
     pub trace: Option<Arc<dyn TraceSink>>,
 }
@@ -129,6 +132,15 @@ impl BuildResources {
 
     pub fn with_net_mac(mut self, slot_id: impl Into<String>, mac: [u8; 6]) -> Self {
         self.net_mac_addresses.insert(slot_id.into(), mac);
+        self
+    }
+
+    pub fn with_pci_device(
+        mut self,
+        slot_id: impl Into<String>,
+        device: Box<dyn PciDevice>,
+    ) -> Self {
+        self.pci_devices.insert(slot_id.into(), device);
         self
     }
 
@@ -380,6 +392,8 @@ mod tests {
         family: MachineFamily::OldWorld,
         cpu: CpuTopology {
             allowed_models: &["mpc750"],
+            allowed_clocks: &[],
+            default_clock_mhz: 266,
             min_cpus: 1,
             max_cpus: 1,
             default_bus_clock: ClockDomain::new(200_000_000, 3).unwrap(),

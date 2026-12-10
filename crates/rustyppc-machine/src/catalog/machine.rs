@@ -24,14 +24,32 @@ pub enum MachineFamily {
     NewWorld,
 }
 
-/// Allowed CPU models, core count bounds, and default bus/timebase clock domains for a board.
+/// One board-supported CPU core clock speed option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuClockOption {
+    pub mhz: u32,
+    pub label: &'static str,
+    pub clock: ClockDomain,
+}
+
+/// Allowed CPU models, clock speeds, core count bounds, and default bus/timebase clock domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTopology {
     pub allowed_models: &'static [&'static str],
+    /// Permitted CPU core clock options; an empty slice uses the board's built-in default clock.
+    pub allowed_clocks: &'static [CpuClockOption],
+    pub default_clock_mhz: u32,
     pub min_cpus: u16,
     pub max_cpus: u16,
     pub default_bus_clock: ClockDomain,
     pub default_timebase_clock: ClockDomain,
+}
+
+impl CpuTopology {
+    /// Looks up a supported clock option by nominal megahertz.
+    pub fn find_clock(&self, mhz: u32) -> Option<&'static CpuClockOption> {
+        self.allowed_clocks.iter().find(|opt| opt.mhz == mhz)
+    }
 }
 
 /// Physical RAM DIMM slot constraints for a board.

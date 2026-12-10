@@ -39,6 +39,8 @@ pub struct MachineSpec {
     pub schema_version: u32,
     pub machine_id: String,
     pub cpu_model: String,
+    /// Optional nominal CPU clock in MHz (`None` selects the board's default speed).
+    pub cpu_clock_mhz: Option<u32>,
     pub cpu_count: u16,
     /// Per-DIMM RAM capacities in MiB (`0` represents an unpopulated DIMM slot).
     pub dimm_mib: Vec<u32>,
@@ -53,6 +55,7 @@ impl MachineSpec {
             schema_version: CURRENT_SCHEMA_VERSION,
             machine_id: machine_id.into(),
             cpu_model: cpu_model.into(),
+            cpu_clock_mhz: None,
             cpu_count: 1,
             dimm_mib: Vec::new(),
             rom_size_bytes: None,

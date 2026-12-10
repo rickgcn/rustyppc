@@ -2,6 +2,7 @@
 
 pub mod device;
 pub mod machine;
+pub mod personality;
 pub mod storage;
 pub mod video;
 
@@ -13,4 +14,5 @@ pub fn register_default_devices(catalog: &mut device::DeviceCatalog) {
     let _ = catalog.register(&storage::SCSI_CDROM_DESCRIPTOR);
     let _ = catalog.register(&storage::FLOPPY_DRIVE_DESCRIPTOR);
     let _ = catalog.register(&video::ATI_RAGE_PRO_DESCRIPTOR);
+    let _ = catalog.register(&personality::WHISPER_AUDIO_CARD_DESCRIPTOR);
 }
