@@ -6,3 +6,4 @@
 //! [`rustyppc_cpu`] so architectural state and cycle accounting stay bit-exact.
 pub mod arena;
 pub mod context;
+pub mod helpers;
