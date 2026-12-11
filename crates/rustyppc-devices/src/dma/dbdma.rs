@@ -398,9 +398,14 @@ impl DbdmaChannel {
             }
         }
 
-        // FLUSH bit (bit 13).
+        // FLUSH bit (bit 13): only latches while the channel is running and not DEAD.
+        // Clearing RUN alongside FLUSH=1 (e.g. `IODBDMAStop`) leaves the channel halted with
+        // FLUSH=0 so callers spinning on `(status & (FLUSH | ACTIVE)) == 0` complete immediately.
         if (mask & status::FLUSH) != 0 {
-            if (data & status::FLUSH) != 0 {
+            if (data & status::FLUSH) != 0
+                && (self.status & status::RUN) != 0
+                && (self.status & status::DEAD) == 0
+            {
                 self.status |= status::FLUSH;
             } else {
                 self.status &= !status::FLUSH;
@@ -417,6 +422,34 @@ impl DbdmaChannel {
         }
     }
 
+    /// Completes any pending software `FLUSH` request without advancing descriptors.
+    ///
+    /// When a partial stream descriptor transfer is in flight (`cur_offset > 0`), writes back
+    /// the remaining `resCount` and `xferStatus | FLUSH` before clearing `status::FLUSH`.
+    /// Returns `true` if a partial descriptor status writeback occurred.
+    pub fn flush(&mut self, dma: &dyn DmaBus) -> bool {
+        if (self.status & status::FLUSH) == 0 {
+            return false;
+        }
+        let mut wrote_back = false;
+        if (self.status & status::RUN) != 0
+            && (self.status & status::DEAD) == 0
+            && let Ok(desc) = self.fetch_descriptor(dma)
+            && matches!(
+                desc.cmd,
+                cmd::INPUT_MORE | cmd::INPUT_LAST | cmd::OUTPUT_MORE | cmd::OUTPUT_LAST
+            )
+            && self.cur_offset > 0
+        {
+            let res_count = desc.req_count.saturating_sub(self.cur_offset);
+            let xfer = self.status | status::ACTIVE | status::FLUSH;
+            let _ = self.write_status(dma, res_count, xfer);
+            wrote_back = true;
+        }
+        self.status &= !status::FLUSH;
+        wrote_back
+    }
+
     /// Executes ready descriptors on this channel against `dma` and `target` until a `STOP`,
     /// `PAUSE`, `DEAD`, `WAIT`, or device stall is reached.
     ///
@@ -426,22 +459,8 @@ impl DbdmaChannel {
 
         for _ in 0..MAX_DESCRIPTORS_PER_STEP {
             // Handle pending FLUSH even if a channel is paused or stalled mid-descriptor.
-            if (self.status & status::FLUSH) != 0 {
-                if (self.status & status::RUN) != 0
-                    && (self.status & status::DEAD) == 0
-                    && let Ok(desc) = self.fetch_descriptor(dma)
-                    && matches!(
-                        desc.cmd,
-                        cmd::INPUT_MORE | cmd::INPUT_LAST | cmd::OUTPUT_MORE | cmd::OUTPUT_LAST
-                    )
-                    && self.cur_offset > 0
-                {
-                    let res_count = desc.req_count.saturating_sub(self.cur_offset);
-                    let xfer = self.status | status::ACTIVE | status::FLUSH;
-                    let _ = self.write_status(dma, res_count, xfer);
-                    any_progress = true;
-                }
-                self.status &= !status::FLUSH;
+            if self.flush(dma) {
+                any_progress = true;
             }
 
             if (self.status & status::RUN) == 0
@@ -1720,5 +1739,39 @@ mod tests {
             .unwrap();
         assert_eq!(got1, [0x11, 0x22, 0x33, 0x44]);
         assert_eq!(got2, [0x55, 0x66, 0x77, 0x88]);
+    }
+
+    #[test]
+    fn stop_with_flush_clears_flush_immediately() {
+        let mut ch = DbdmaChannel::new(8, None, IrqId(8));
+        ch.write_reg(
+            reg::CHANNEL_CONTROL,
+            AccessSize::U32,
+            ctrl_word(status::RUN, status::RUN),
+        )
+        .unwrap();
+        assert_ne!(ch.status() & (status::RUN | status::ACTIVE), 0);
+
+        // `IODBDMAStop` clears RUN while asserting FLUSH (0xA000_2000) and polls until
+        // both ACTIVE and FLUSH read 0.
+        ch.write_reg(
+            reg::CHANNEL_CONTROL,
+            AccessSize::U32,
+            ctrl_word(status::RUN | status::FLUSH, status::FLUSH),
+        )
+        .unwrap();
+        assert_eq!(
+            ch.status() & (status::RUN | status::ACTIVE | status::FLUSH),
+            0
+        );
+
+        // Asserting FLUSH while stopped (RUN=0) must also not leave FLUSH latched.
+        ch.write_reg(
+            reg::CHANNEL_CONTROL,
+            AccessSize::U32,
+            ctrl_word(status::FLUSH, status::FLUSH),
+        )
+        .unwrap();
+        assert_eq!(ch.status() & status::FLUSH, 0);
     }
 }

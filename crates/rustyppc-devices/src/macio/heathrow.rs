@@ -863,6 +863,21 @@ impl PciDevice for Heathrow {
                     .dbdma
                     .write(offset - offset::DBDMA_START, size, value)?
                 {
+                    // Service synchronous FLUSH immediately on every channel so callers spinning
+                    // on `(CHANNEL_STATUS & FLUSH) == 0` never hang when paused or between bursts.
+                    if let Some(ch) = self.dbdma.channel_mut(ch_idx)
+                        && (ch.status() & dma_status::FLUSH) != 0
+                    {
+                        if let Some(ref dma) = self.dma {
+                            ch.flush(dma.as_ref());
+                        } else {
+                            let _ = ch.write_reg(
+                                crate::dma::dbdma::reg::CHANNEL_CONTROL,
+                                AccessSize::U32,
+                                u64::from(dma_status::FLUSH) << 16,
+                            );
+                        }
+                    }
                     match ch_idx {
                         dbdma_channel::BMAC_TX => {
                             if self.is_audio_channel_runnable(dbdma_channel::BMAC_TX) {
@@ -2129,6 +2144,7 @@ mod tests {
         let mbcr_after = heathrow.read_bar(0, offset::MBCR, AccessSize::U32).unwrap() as u32;
         assert_eq!(mbcr_after, 0x0000_7009);
     }
+
     #[test]
     fn bmac_tx_dbdma_ch2_handles_load_quad_on_bmac_mmio_without_dead() {
         use crate::net::bmac::{bits as bmac_bits, reg as bmac_reg};
@@ -2231,4 +2247,50 @@ mod tests {
         assert_eq!(heathrow.bmac_handle().lock().unwrap().io_ops(), 1);
     }
 
+    #[test]
+    fn audio_out_dbdma_stop_and_flush_never_leave_flush_stuck() {
+        let ram = Arc::new(TestRam::new(0x4000, 0));
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut cfg = HeathrowConfig::minimal(irq);
+        cfg.dma = Some(ram);
+        let mut heathrow = Heathrow::new(cfg);
+
+        let ch8 = offset::DBDMA_START + (dbdma_channel::AUDIO_OUT as u64) * 0x100;
+        let set_run = (u64::from(dma_status::RUN) << 16) | u64::from(dma_status::RUN);
+        heathrow
+            .write_bar(0, ch8 + dma_reg::CHANNEL_CONTROL, AccessSize::U32, set_run)
+            .unwrap();
+
+        // Pause channel and issue FLUSH=1 (`IODBDMAFlush`): FLUSH must clear synchronously.
+        let pause_and_flush = (u64::from(dma_status::PAUSE | dma_status::FLUSH) << 16)
+            | u64::from(dma_status::PAUSE | dma_status::FLUSH);
+        heathrow
+            .write_bar(
+                0,
+                ch8 + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                pause_and_flush,
+            )
+            .unwrap();
+        let st_paused = heathrow
+            .read_bar(0, ch8 + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(st_paused & dma_status::FLUSH, 0);
+
+        // Issue `IODBDMAStop` (`RUN=0, FLUSH=1` = 0xA000_2000): both ACTIVE and FLUSH clear.
+        let stop_with_flush =
+            (u64::from(dma_status::RUN | dma_status::FLUSH) << 16) | u64::from(dma_status::FLUSH);
+        heathrow
+            .write_bar(
+                0,
+                ch8 + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                stop_with_flush,
+            )
+            .unwrap();
+        let st_stopped = heathrow
+            .read_bar(0, ch8 + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(st_stopped & (dma_status::ACTIVE | dma_status::FLUSH), 0);
+    }
 }
