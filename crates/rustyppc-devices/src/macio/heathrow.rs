@@ -413,16 +413,28 @@ impl Heathrow {
                 Vec::new()
             }
             dbdma_channel::BMAC_TX => {
-                let mut guard = self.bmac.lock().unwrap();
-                let mut target = guard.tx_dma_target(self.now);
+                let mut bmac = self.bmac.lock().unwrap();
+                let mut target = BMacDbdmaTarget {
+                    bmac: &mut bmac,
+                    dir: BMacDbdmaDir::Tx,
+                    bar0_base,
+                    now: self.now,
+                    deferred_mmio_writes: Vec::new(),
+                };
                 ch.step(dma.as_ref(), &mut target, self.now);
-                Vec::new()
+                target.deferred_mmio_writes
             }
             dbdma_channel::BMAC_RX => {
-                let mut guard = self.bmac.lock().unwrap();
-                let mut target = guard.rx_dma_target(self.now);
+                let mut bmac = self.bmac.lock().unwrap();
+                let mut target = BMacDbdmaTarget {
+                    bmac: &mut bmac,
+                    dir: BMacDbdmaDir::Rx,
+                    bar0_base,
+                    now: self.now,
+                    deferred_mmio_writes: Vec::new(),
+                };
                 ch.step(dma.as_ref(), &mut target, self.now);
-                Vec::new()
+                target.deferred_mmio_writes
             }
             dbdma_channel::AUDIO_OUT => {
                 let window = DavBusMmioWindow {
@@ -562,6 +574,93 @@ impl DbdmaTarget for MeshDbdmaTarget<'_> {
             self.deferred_mmio_writes.push((rel, size, value));
         }
         true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BMacDbdmaDir {
+    Tx,
+    Rx,
+}
+
+/// Bridges `BMAC` `DBDMA` Ch 2/3 stream transfers and Heathrow `BAR0` `LOAD_QUAD`/`STORE_QUAD`
+/// register descriptors (used by `AppleBMacEthernet` to read `BMAC` registers inline with TX/RX).
+struct BMacDbdmaTarget<'a> {
+    bmac: &'a mut BMac,
+    dir: BMacDbdmaDir,
+    bar0_base: u32,
+    now: VirtTime,
+    deferred_mmio_writes: Vec<(u64, AccessSize, u32)>,
+}
+
+impl DbdmaTarget for BMacDbdmaTarget<'_> {
+    fn dma_read(&mut self, key: u8, buf: &mut [u8], is_last: bool) -> DbdmaStreamResult {
+        match self.dir {
+            BMacDbdmaDir::Tx => self
+                .bmac
+                .tx_dma_target(self.now)
+                .dma_read(key, buf, is_last),
+            BMacDbdmaDir::Rx => self
+                .bmac
+                .rx_dma_target(self.now)
+                .dma_read(key, buf, is_last),
+        }
+    }
+
+    fn dma_write(&mut self, key: u8, buf: &[u8], is_last: bool) -> DbdmaStreamResult {
+        match self.dir {
+            BMacDbdmaDir::Tx => self
+                .bmac
+                .tx_dma_target(self.now)
+                .dma_write(key, buf, is_last),
+            BMacDbdmaDir::Rx => self
+                .bmac
+                .rx_dma_target(self.now)
+                .dma_write(key, buf, is_last),
+        }
+    }
+
+    fn device_status_bits(&self) -> Option<(u8, u8)> {
+        match self.dir {
+            BMacDbdmaDir::Tx => Some(self.bmac.tx_dma_status_bits()),
+            BMacDbdmaDir::Rx => None,
+        }
+    }
+
+    fn reg_read(&mut self, addr: u32, size: AccessSize) -> Option<u32> {
+        let rel = u64::from(addr.checked_sub(self.bar0_base)?);
+        if rel >= u64::from(HEATHROW_BAR0_SIZE) {
+            return None;
+        }
+        if (offset::BMAC_START..=offset::BMAC_END).contains(&rel) {
+            self.bmac
+                .read_reg(rel - offset::BMAC_START, size, self.now)
+                .ok()
+                .map(|v| v as u32)
+        } else if (offset::ENET_ROM_START..=offset::ENET_ROM_END).contains(&rel) {
+            Some(u32::from(
+                self.bmac.read_enet_rom(rel - offset::ENET_ROM_START),
+            ))
+        } else {
+            Some(0)
+        }
+    }
+
+    fn reg_write(&mut self, addr: u32, size: AccessSize, value: u32) -> bool {
+        let Some(rel) = addr.checked_sub(self.bar0_base).map(u64::from) else {
+            return false;
+        };
+        if rel >= u64::from(HEATHROW_BAR0_SIZE) {
+            return false;
+        }
+        if (offset::BMAC_START..=offset::BMAC_END).contains(&rel) {
+            self.bmac
+                .write_reg(rel - offset::BMAC_START, size, u64::from(value), self.now)
+                .is_ok()
+        } else {
+            self.deferred_mmio_writes.push((rel, size, value));
+            true
+        }
     }
 }
 
@@ -2030,4 +2129,106 @@ mod tests {
         let mbcr_after = heathrow.read_bar(0, offset::MBCR, AccessSize::U32).unwrap() as u32;
         assert_eq!(mbcr_after, 0x0000_7009);
     }
+    #[test]
+    fn bmac_tx_dbdma_ch2_handles_load_quad_on_bmac_mmio_without_dead() {
+        use crate::net::bmac::{bits as bmac_bits, reg as bmac_reg};
+
+        let irq = Arc::new(HeathrowIrq::new());
+        let ram = Arc::new(TestRam::new(0x4000, 0));
+        let mut cfg = HeathrowConfig::minimal(Arc::clone(&irq));
+        cfg.dma = Some(Arc::clone(&ram) as Arc<dyn DmaBus>);
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Assign Heathrow BAR0 to 0xF300_0000 so BMAC STATUS sits at 0xF301_1200.
+        heathrow
+            .config_mut()
+            .write(0x10, AccessSize::U32, 0xF300_0000);
+
+        // Enable BMAC TX + internal loopback + TX/RX MAC so OUTPUT_LAST finishes cleanly.
+        heathrow
+            .write_bar(
+                0,
+                offset::BMAC_START + bmac_reg::XIFC,
+                AccessSize::U16,
+                u64::from(bmac_bits::XIFC_TX_OUTPUT_ENABLE | bmac_bits::XIFC_XIF_LOOPBACK),
+            )
+            .unwrap();
+        heathrow
+            .write_bar(
+                0,
+                offset::BMAC_START + bmac_reg::TXCFG,
+                AccessSize::U16,
+                u64::from(bmac_bits::TXCFG_MAC_ENABLE),
+            )
+            .unwrap();
+        heathrow
+            .write_bar(
+                0,
+                offset::BMAC_START + bmac_reg::TXFIFOCSR,
+                AccessSize::U16,
+                u64::from(bmac_bits::TXFIFO_ENABLE),
+            )
+            .unwrap();
+
+        // Populate a 60-byte broadcast Ethernet frame at 0x1000.
+        let mut tx_frame = [0u8; 60];
+        tx_frame[0..6].fill(0xFF);
+        tx_frame[6..12].copy_from_slice(&DEFAULT_MAC_ADDRESS);
+        tx_frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x1000), &tx_frame)
+            .unwrap();
+
+        // Build Ch 2 descriptor ring at 0x0200:
+        //   0x0200: LOAD_QUAD (key=SYSTEM, 2 bytes) from 0xF301_1170 (BMAC CHIPID = 0x0001)
+        //   0x0210: OUTPUT_LAST 60B from 0x1000
+        //   0x0220: STOP
+        let load_cmd = (u16::from(cmd::LOAD_QUAD) << 12) | (u16::from(key::SYSTEM) << 8);
+        let mut d0 = [0u8; 16];
+        d0[0..2].copy_from_slice(&2u16.to_le_bytes());
+        d0[2..4].copy_from_slice(&load_cmd.to_le_bytes());
+        d0[4..8].copy_from_slice(
+            &(0xF300_0000u32 + (offset::BMAC_START + bmac_reg::CHIPID) as u32).to_le_bytes(),
+        );
+        ram.write_bytes(PhysAddr::from_u32(0x0200), &d0).unwrap();
+
+        let out_cmd = u16::from(cmd::OUTPUT_LAST) << 12;
+        let mut d1 = [0u8; 16];
+        d1[0..2].copy_from_slice(&60u16.to_le_bytes());
+        d1[2..4].copy_from_slice(&out_cmd.to_le_bytes());
+        d1[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0210), &d1).unwrap();
+
+        let mut d2 = [0u8; 16];
+        d2[2..4].copy_from_slice(&(u16::from(cmd::STOP) << 12).to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0220), &d2).unwrap();
+
+        let ch2 = offset::DBDMA_START + (dbdma_channel::BMAC_TX as u64) * 0x100;
+        heathrow
+            .write_bar(0, ch2 + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0200)
+            .unwrap();
+        let run_wake = u64::from(dma_status::RUN | dma_status::WAKE);
+        heathrow
+            .write_bar(
+                0,
+                ch2 + dma_reg::CHANNEL_CONTROL,
+                AccessSize::U32,
+                (run_wake << 16) | run_wake,
+            )
+            .unwrap();
+
+        heathrow.tick(VirtTime::from_nanos(BMAC_TX_LATENCY_NS));
+
+        let ch2_status = heathrow
+            .read_bar(0, ch2 + dma_reg::CHANNEL_STATUS, AccessSize::U32)
+            .unwrap() as u16;
+        assert_eq!(ch2_status & dma_status::DEAD, 0);
+
+        // Verify LOAD_QUAD wrote CHIPID (0x0001) into descriptor 0's cmdDep (+0x08).
+        let mut cmd_dep = [0u8; 4];
+        ram.read_bytes(PhysAddr::from_u32(0x0208), &mut cmd_dep)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(cmd_dep), 0x0001);
+        assert_eq!(heathrow.bmac_handle().lock().unwrap().io_ops(), 1);
+    }
+
 }

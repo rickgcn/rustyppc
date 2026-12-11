@@ -755,6 +755,11 @@ impl BMac {
         BMacTxTarget { mac: self, now }
     }
 
+    /// Returns the `DBDMA` hardware status bit mask/value `(mask, value)` for TX channel 2.
+    pub const fn tx_dma_status_bits(&self) -> (u8, u8) {
+        (TX_DMA_READY_BIT, TX_DMA_READY_BIT)
+    }
+
     /// Returns the `DBDMA` RX target view for Heathrow channel 3.
     pub fn rx_dma_target(&mut self, now: VirtTime) -> BMacRxTarget<'_> {
         BMacRxTarget { mac: self, now }
@@ -1130,7 +1135,7 @@ impl DbdmaTarget for BMacTxTarget<'_> {
     }
 
     fn device_status_bits(&self) -> Option<(u8, u8)> {
-        Some((TX_DMA_READY_BIT, TX_DMA_READY_BIT))
+        Some(self.mac.tx_dma_status_bits())
     }
 }
 
