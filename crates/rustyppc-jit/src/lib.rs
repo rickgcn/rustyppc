@@ -8,4 +8,5 @@ pub mod arena;
 pub mod cache;
 pub mod compiler;
 pub mod context;
+pub mod engine;
 pub mod helpers;
