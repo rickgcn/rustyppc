@@ -156,6 +156,17 @@ impl DebugTarget for WorkerDebugTarget<'_> {
     }
 }
 
+/// Minimum virtual-ahead lead before parking the worker thread during [`IdlePolicy::RealtimePark`].
+///
+/// Wall-clock pacing only decides whether the host thread sleeps to throttle virtual time to 1x;
+/// `advance_idle` itself always steps by deterministic virtual-time bounds. Coalescing leads under
+/// `2 ms` keeps Windows timer quantization (up to `15.6 ms`) from stalling sub-millisecond naps.
+const MIN_REALTIME_PARK_NS: u128 = 2_000_000;
+
+/// Maximum lag behind wall-clock time tolerated before re-anchoring the idle pacer, preventing
+/// large virtual-time catch-up jumps after prolonged busy periods running below 1x real time.
+const MAX_IDLE_BEHIND_NS: u128 = 50_000_000;
+
 struct VmWorker {
     id: VmId,
     machine: Box<dyn Machine>,
@@ -171,6 +182,8 @@ struct VmWorker {
     idle_fast_forwards: u64,
     last_sample_wall: Instant,
     last_sample_virt: VirtTime,
+    idle_wall_anchor: Instant,
+    idle_virt_anchor: VirtTime,
     last_sample_steps: u64,
     last_sample_frames: u64,
     guest_fps_x10: u32,
@@ -192,6 +205,7 @@ impl VmWorker {
         event_tx: Sender<VmmEvent>,
     ) -> Self {
         let init_virt = machine.now();
+        let init_wall = Instant::now();
         let init_frames = display.as_ref().map_or(0, DisplayChannel::presented_frames);
         Self {
             id,
@@ -206,8 +220,10 @@ impl VmWorker {
             retired_steps: 0,
             total_cycles: 0,
             idle_fast_forwards: 0,
-            last_sample_wall: Instant::now(),
+            last_sample_wall: init_wall,
             last_sample_virt: init_virt,
+            idle_wall_anchor: init_wall,
+            idle_virt_anchor: init_virt,
             last_sample_steps: 0,
             last_sample_frames: init_frames,
             guest_fps_x10: 0,
@@ -225,8 +241,12 @@ impl VmWorker {
     }
 
     fn reset_rate_window(&mut self, clear_rates: bool) {
-        self.last_sample_wall = Instant::now();
-        self.last_sample_virt = self.machine.now();
+        let now_wall = Instant::now();
+        let now_virt = self.machine.now();
+        self.last_sample_wall = now_wall;
+        self.last_sample_virt = now_virt;
+        self.idle_wall_anchor = now_wall;
+        self.idle_virt_anchor = now_virt;
         self.last_sample_steps = self.retired_steps;
         self.last_sample_frames = self.display_presented_frames();
         if clear_rates {
@@ -781,19 +801,38 @@ impl VmWorker {
                 }
             }
             (IdlePolicy::RealtimePark { max_park }, Some(wake)) => {
-                let delta_ns = wake.checked_sub(now).unwrap_or(0);
-                let park_dur = Duration::from_nanos(delta_ns).min(max_park);
-                match cmd_rx.recv_timeout(park_dur) {
-                    Ok(cmd) => self.handle_command(cmd),
-                    Err(RecvTimeoutError::Timeout) => {
-                        let advance_ns = park_dur.as_nanos().min(u128::from(u64::MAX)) as u64;
-                        let target = now.saturating_add(advance_ns).min(wake);
-                        self.idle_fast_forwards = self.idle_fast_forwards.saturating_add(1);
-                        self.machine.advance_idle(target);
-                        false
+                // Host-side pacing only: wall time decides whether the worker thread sleeps,
+                // never what virtual timestamp `advance_idle` steps to.
+                let wall_now = Instant::now();
+                let wall_elapsed_ns = wall_now
+                    .saturating_duration_since(self.idle_wall_anchor)
+                    .as_nanos();
+                let virt_elapsed_ns = now.checked_sub(self.idle_virt_anchor).map_or(0, u128::from);
+                if wall_elapsed_ns > virt_elapsed_ns.saturating_add(MAX_IDLE_BEHIND_NS) {
+                    self.idle_wall_anchor = wall_now;
+                    self.idle_virt_anchor = now;
+                } else {
+                    let ahead_ns = virt_elapsed_ns.saturating_sub(wall_elapsed_ns);
+                    if ahead_ns >= MIN_REALTIME_PARK_NS && !max_park.is_zero() {
+                        let park_ns =
+                            ahead_ns.min(max_park.as_nanos()).min(u128::from(u64::MAX)) as u64;
+                        return match cmd_rx.recv_timeout(Duration::from_nanos(park_ns)) {
+                            Ok(cmd) => self.handle_command(cmd),
+                            Err(RecvTimeoutError::Timeout) => false,
+                            Err(RecvTimeoutError::Disconnected) => true,
+                        };
                     }
-                    Err(RecvTimeoutError::Disconnected) => true,
                 }
+
+                let step_ns = max_park.as_nanos().min(u128::from(u64::MAX)) as u64;
+                let target = if step_ns == 0 {
+                    wake
+                } else {
+                    now.saturating_add(step_ns).min(wake)
+                };
+                self.idle_fast_forwards = self.idle_fast_forwards.saturating_add(1);
+                self.machine.advance_idle(target);
+                false
             }
             (IdlePolicy::RealtimePark { max_park }, None) => match cmd_rx.recv_timeout(max_park) {
                 Ok(cmd) => self.handle_command(cmd),
