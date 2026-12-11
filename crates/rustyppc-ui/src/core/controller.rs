@@ -2372,6 +2372,13 @@ impl AppController {
                     st.profile.hardware.cpu_clock_mhz = Some(opt.mhz);
                 }
             }
+            (FieldId::CpuEngine, FieldValue::Index(idx)) => {
+                st.profile.hardware.cpu_engine = if idx == 1 {
+                    "interpreter".to_owned()
+                } else {
+                    "jit".to_owned()
+                };
+            }
             (FieldId::DimmSlots, FieldValue::DimmSlot { slot, mib }) => {
                 if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
                     && slot < desc.memory.dimm_slots

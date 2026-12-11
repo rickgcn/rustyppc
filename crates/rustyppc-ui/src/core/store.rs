@@ -18,7 +18,7 @@ use rustyppc_machine::catalog::personality::WHISPER_AUDIO_CARD_ID;
 use rustyppc_machine::catalog::storage::{
     ATA_DISK_ID, ATAPI_CDROM_ID, FLOPPY_DRIVE_ID, SCSI_CDROM_ID, SCSI_DISK_ID,
 };
-use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, MachineSpec, SlotAttachment};
+use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, CpuEngine, MachineSpec, SlotAttachment};
 use rustyppc_vmm::net::nat::{
     DEFAULT_DHCP_END, DEFAULT_DHCP_START, DEFAULT_GATEWAY_IP, DEFAULT_GATEWAY_MAC,
     DEFAULT_PREFIX_LEN, NatConfig,
@@ -395,6 +395,7 @@ pub struct HardwareSection {
     pub machine_id: String,
     pub cpu_model: String,
     pub cpu_clock_mhz: Option<u32>,
+    pub cpu_engine: String,
     pub cpu_count: u16,
     pub dimm_mib: Vec<u32>,
     pub slots: Vec<StoredSlotAttachment>,
@@ -406,6 +407,7 @@ impl Default for HardwareSection {
             machine_id: String::new(),
             cpu_model: String::new(),
             cpu_clock_mhz: None,
+            cpu_engine: CpuEngine::default().as_str().to_owned(),
             cpu_count: 1,
             dimm_mib: vec![128],
             slots: Vec::new(),
@@ -656,6 +658,7 @@ impl VmProfile {
             machine_id: self.hardware.machine_id.clone(),
             cpu_model: self.hardware.cpu_model.clone(),
             cpu_clock_mhz: self.hardware.cpu_clock_mhz,
+            cpu_engine: CpuEngine::parse(&self.hardware.cpu_engine).unwrap_or_default(),
             cpu_count: self.hardware.cpu_count,
             dimm_mib: self.hardware.dimm_mib.clone(),
             rom_size_bytes,

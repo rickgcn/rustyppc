@@ -52,6 +52,7 @@ pub enum FieldId {
     MachineBoard,
     CpuModel,
     CpuClockMhz,
+    CpuEngine,
     DimmSlots,
     RomPath,
     ScaleMode,
@@ -894,6 +895,33 @@ pub fn build_settings_sections(
             {
                 cpu_fields.push(clock_field);
             }
+            let engine_sel = usize::from(
+                draft
+                    .hardware
+                    .cpu_engine
+                    .eq_ignore_ascii_case("interpreter"),
+            );
+            cpu_fields.push(FormField {
+                id: FieldId::CpuEngine,
+                label: "Execution Engine",
+                help: "",
+                enabled: hw_enabled,
+                kind: FieldKind::Select {
+                    options: vec![
+                        SelectOption {
+                            value: "jit".to_owned(),
+                            label: "JIT (Cranelift)".to_owned(),
+                            subtitle: None,
+                        },
+                        SelectOption {
+                            value: "interpreter".to_owned(),
+                            label: "Interpreter".to_owned(),
+                            subtitle: None,
+                        },
+                    ],
+                    selected: engine_sel,
+                },
+            });
 
             vec![
                 FormSection {
