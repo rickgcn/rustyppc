@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
 use rustyppc_machine::catalog::machine::MemoryTopology;
+use rustyppc_machine::spec::CpuEngine;
 
 /// Headless command-line client driving `rustyppc-vmm`.
 #[derive(Debug, Parser)]
@@ -45,6 +46,10 @@ pub struct RunArgs {
     /// Optional nominal CPU clock speed in MHz (for example `233`, `266`, `300`, or `333`).
     #[arg(long)]
     pub cpu_mhz: Option<u32>,
+
+    /// CPU execution engine (`jit` or `interpreter`).
+    #[arg(long = "cpu-engine", default_value = "jit")]
+    pub cpu_engine: CpuEngineArg,
 
     /// Optional personality card device ID (or `none` to leave the personality slot empty).
     #[arg(long)]
@@ -129,6 +134,20 @@ pub struct RunArgs {
     /// Fast-forward idle periods immediately instead of real-time parking.
     #[arg(long, default_value_t = false)]
     pub fast_idle: bool,
+}
+
+/// Parsed `--cpu-engine` CLI argument (`jit` or `interpreter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuEngineArg(pub CpuEngine);
+
+impl FromStr for CpuEngineArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        CpuEngine::parse(s)
+            .map(Self)
+            .ok_or_else(|| format!("invalid CPU engine '{s}'; expected 'jit' or 'interpreter'"))
+    }
 }
 
 /// Parsed `<id>:<path>` SCSI target attachment CLI argument (`id` in `0..=6`).
@@ -327,6 +346,15 @@ mod tests {
             [0x00, 0x05, 0x02, 0xAA, 0xBB, 0xCC]
         );
         assert!(MacAddrArg::from_str("00:05:02").is_err());
+        assert_eq!(
+            CpuEngineArg::from_str("jit").unwrap(),
+            CpuEngineArg(CpuEngine::Jit)
+        );
+        assert_eq!(
+            CpuEngineArg::from_str("interpreter").unwrap(),
+            CpuEngineArg(CpuEngine::Interpreter)
+        );
+        assert!(CpuEngineArg::from_str("aot").is_err());
 
         let cli = Cli::try_parse_from([
             "rustyppc-cli",
@@ -337,6 +365,8 @@ mod tests {
             "256",
             "--cpu-mhz",
             "333",
+            "--cpu-engine",
+            "interpreter",
             "--personality",
             "none",
             "--vram",
@@ -373,6 +403,7 @@ mod tests {
                 assert_eq!(args.machine, "apple.gossamer-rev-bc");
                 assert_eq!(args.ram, 256);
                 assert_eq!(args.cpu_mhz, Some(333));
+                assert_eq!(args.cpu_engine, CpuEngineArg(CpuEngine::Interpreter));
                 assert_eq!(args.personality.as_deref(), Some("none"));
                 assert_eq!(args.vram, Some(4));
                 assert_eq!(args.monitor.as_deref(), Some("apple-ms17"));

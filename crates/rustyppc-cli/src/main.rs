@@ -114,6 +114,7 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
 
     let mut spec = MachineSpec::new(desc.id.0, cpu_model);
     spec.cpu_clock_mhz = args.cpu_mhz;
+    spec.cpu_engine = args.cpu_engine.0;
     spec.dimm_mib = dimm_mib;
     spec.rom_size_bytes = Some(rom_len);
     if let Some(path) = &args.hda {
