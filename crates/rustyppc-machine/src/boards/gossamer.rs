@@ -39,8 +39,8 @@ use rustyppc_devices::adb::mouse::AdbMouse;
 use rustyppc_devices::audio::davbus::DavBusCodec;
 use rustyppc_devices::audio::screamer::ScreamerCodec;
 use rustyppc_devices::bridge::grackle::{
-    DEFAULT_REVISION_ID, Grackle, config_addr_range, config_data_range, pci_io_range,
-    pci_low_mem_range, pci_mem_range,
+    DEFAULT_REVISION_ID, Grackle, PCI_MEM_BASE, PCI_MEM_SIZE, config_addr_range, config_data_range,
+    pci_io_range, pci_low_mem_range, pci_mem_range,
 };
 use rustyppc_devices::i2c::I2cBus;
 use rustyppc_devices::i2c::perch::{PERCH_EEPROM_ADDR7, PerchEeprom};
@@ -68,6 +68,8 @@ use rustyppc_devices::video::ati_rage_pro::{
     ATI_RAGE_PRO_PCI_ADDR, AtiRagePro, AtiRageProConfig, RageProVramSize,
 };
 use rustyppc_devices::video::monitor::MonitorPreset;
+use rustyppc_jit::context::{GuestMemoryView, JitBus};
+use rustyppc_jit::engine::Ppc32Jit;
 
 use crate::catalog::device::{BusKind, DeviceCategory, ParamValue};
 use crate::catalog::machine::{
@@ -85,7 +87,7 @@ use crate::machine::{
 use crate::runtime::address_space::AddressSpace;
 use crate::runtime::memory::GuestMemory;
 use crate::runtime::power::PowerControl;
-use crate::spec::MachineSpec;
+use crate::spec::{CpuEngine, MachineSpec};
 
 /// Stable machine registry identifier for Power Macintosh G3 (Beige) Rev B/C.
 pub const GOSSAMER_ID: MachineId = MachineId("apple.gossamer-rev-bc");
@@ -562,9 +564,21 @@ struct GossamerBus<'a> {
 }
 
 impl GossamerBus<'_> {
-    #[cold]
-    #[inline(never)]
-    fn sync_mmio(&mut self) {
+    #[inline]
+    fn sync_mmio_read_fallback(&mut self) {
+        let target = self.clock.cycles_to_ns(self.cpu_cycles);
+        if target > self.now {
+            self.now = target;
+        }
+        self.irq.set_now(self.now);
+        self.grackle.set_now(self.now);
+        if self.grackle.is_tick_due(self.now) {
+            self.mmio_touched = true;
+        }
+    }
+
+    #[inline]
+    fn sync_mmio_write(&mut self) {
         let target = self.clock.cycles_to_ns(self.cpu_cycles);
         if target > self.now {
             self.now = target;
@@ -574,59 +588,114 @@ impl GossamerBus<'_> {
         self.mmio_touched = true;
     }
 
+    #[inline]
+    fn read_pci_mem_direct(&mut self, pa: u32, size: AccessSize) -> BusResult<u64> {
+        let target = self.clock.cycles_to_ns(self.cpu_cycles);
+        if target > self.now {
+            self.now = target;
+        }
+        let (val, dl_changed) = self.grackle.read_pci_mem_fast(pa, size, self.now)?;
+        if dl_changed {
+            self.mmio_touched = true;
+        }
+        Ok(val)
+    }
+
     #[cold]
     #[inline(never)]
     fn read_u8_mmio(&mut self, addr: PhysAddr) -> BusResult<u8> {
-        self.sync_mmio();
-        self.bus.read_u8(addr)
+        let pa = addr.raw();
+        if (PCI_MEM_BASE..PCI_MEM_BASE + PCI_MEM_SIZE).contains(&pa) {
+            return self
+                .read_pci_mem_direct(pa as u32, AccessSize::U8)
+                .map(|v| v as u8);
+        }
+        let prev_dl = self.grackle.next_deadline_ns();
+        self.sync_mmio_read_fallback();
+        let res = self.bus.read_u8(addr);
+        if self.grackle.next_deadline_ns() != prev_dl {
+            self.mmio_touched = true;
+        }
+        res
     }
 
     #[cold]
     #[inline(never)]
     fn read_u16_mmio(&mut self, addr: PhysAddr) -> BusResult<u16> {
-        self.sync_mmio();
-        self.bus.read_u16(addr)
+        let pa = addr.raw();
+        if pa >= PCI_MEM_BASE && pa + 2 <= PCI_MEM_BASE + PCI_MEM_SIZE {
+            return self
+                .read_pci_mem_direct(pa as u32, AccessSize::U16)
+                .map(|v| v as u16);
+        }
+        let prev_dl = self.grackle.next_deadline_ns();
+        self.sync_mmio_read_fallback();
+        let res = self.bus.read_u16(addr);
+        if self.grackle.next_deadline_ns() != prev_dl {
+            self.mmio_touched = true;
+        }
+        res
     }
 
     #[cold]
     #[inline(never)]
     fn read_u32_mmio(&mut self, addr: PhysAddr) -> BusResult<u32> {
-        self.sync_mmio();
-        self.bus.read_u32(addr)
+        let pa = addr.raw();
+        if pa >= PCI_MEM_BASE && pa + 4 <= PCI_MEM_BASE + PCI_MEM_SIZE {
+            return self
+                .read_pci_mem_direct(pa as u32, AccessSize::U32)
+                .map(|v| v as u32);
+        }
+        let prev_dl = self.grackle.next_deadline_ns();
+        self.sync_mmio_read_fallback();
+        let res = self.bus.read_u32(addr);
+        if self.grackle.next_deadline_ns() != prev_dl {
+            self.mmio_touched = true;
+        }
+        res
     }
 
     #[cold]
     #[inline(never)]
     fn read_u64_mmio(&mut self, addr: PhysAddr) -> BusResult<u64> {
-        self.sync_mmio();
-        self.bus.read_u64(addr)
+        let pa = addr.raw();
+        if pa >= PCI_MEM_BASE && pa + 8 <= PCI_MEM_BASE + PCI_MEM_SIZE {
+            return self.read_pci_mem_direct(pa as u32, AccessSize::U64);
+        }
+        let prev_dl = self.grackle.next_deadline_ns();
+        self.sync_mmio_read_fallback();
+        let res = self.bus.read_u64(addr);
+        if self.grackle.next_deadline_ns() != prev_dl {
+            self.mmio_touched = true;
+        }
+        res
     }
 
     #[cold]
     #[inline(never)]
     fn write_u8_mmio(&mut self, addr: PhysAddr, val: u8) -> BusResult<()> {
-        self.sync_mmio();
+        self.sync_mmio_write();
         self.bus.write_u8(addr, val)
     }
 
     #[cold]
     #[inline(never)]
     fn write_u16_mmio(&mut self, addr: PhysAddr, val: u16) -> BusResult<()> {
-        self.sync_mmio();
+        self.sync_mmio_write();
         self.bus.write_u16(addr, val)
     }
 
     #[cold]
     #[inline(never)]
     fn write_u32_mmio(&mut self, addr: PhysAddr, val: u32) -> BusResult<()> {
-        self.sync_mmio();
+        self.sync_mmio_write();
         self.bus.write_u32(addr, val)
     }
 
     #[cold]
     #[inline(never)]
     fn write_u64_mmio(&mut self, addr: PhysAddr, val: u64) -> BusResult<()> {
-        self.sync_mmio();
+        self.sync_mmio_write();
         self.bus.write_u64(addr, val)
     }
 }
@@ -743,9 +812,27 @@ impl MemoryBus for GossamerBus<'_> {
     }
 }
 
+impl JitBus for GossamerBus<'_> {
+    #[inline]
+    fn sync_jit_cycles(&mut self, pending_cycles: u64) {
+        let target = self
+            .clock
+            .cycles_to_ns(self.cpu_cycles.saturating_add(pending_cycles));
+        if target > self.now {
+            self.now = target;
+        }
+    }
+
+    #[inline]
+    fn jit_mmio_touched(&self) -> bool {
+        self.mmio_touched
+    }
+}
+
 /// Executable Power Macintosh G3 (Beige) board instance.
 pub struct GossamerBoard {
     cpu: Cpu,
+    jit: Option<Ppc32Jit>,
     ram: Arc<GuestMemory>,
     rom: Arc<[u8]>,
     bus: AddressSpace,
@@ -846,6 +933,10 @@ impl Snapshotable for GossamerBoard {
         self.bus.load_state(bus_ver, reader)?;
         self.grackle.tick(self.now);
         self.power.clear();
+        if let Some(ref mut jit) = self.jit {
+            jit.flush_all();
+        }
+        let _ = self.ram.take_dma_dirty_pages();
         Ok(())
     }
 }
@@ -946,9 +1037,23 @@ impl Machine for GossamerBoard {
         let mut last_status = StepStatus::Idle;
         let mut remaining = max_steps;
 
+        if let Some(ref mut jit) = self.jit
+            && self.ram.has_dma_dirty()
+        {
+            for page in self.ram.take_dma_dirty_pages() {
+                jit.invalidate_code_page(page as u32);
+            }
+        }
+
         let Cpu::Ppc32(core) = &mut self.cpu;
         let ram_len = self.ram.len() as u64;
         let clock = self.clock;
+        let tb_div = match clock {
+            GossamerClock::Mhz233 => 14u64,
+            GossamerClock::Mhz266 => 16u64,
+            GossamerClock::Mhz300 => 18u64,
+            GossamerClock::Mhz333 => 20u64,
+        };
         let mut gbus = GossamerBus {
             ram: &self.ram,
             ram_len,
@@ -967,43 +1072,107 @@ impl Machine for GossamerBoard {
             let chunk = u64::from(remaining).min(cycles_to_event) as u32;
 
             let mut stop_batch = false;
-            for _ in 0..chunk {
-                let pre_now = gbus.now.max(clock.cycles_to_ns(gbus.cpu_cycles));
-                core.set_now(pre_now);
-
-                let status = core.step(&mut gbus, &*self.irq);
-                last_status = status;
-
-                let step_cycles = match status {
-                    StepStatus::Retired { cycles } => {
-                        steps_retired = steps_retired.saturating_add(1);
-                        cycles_retired = cycles_retired.saturating_add(u64::from(cycles));
-                        u64::from(cycles.max(1))
-                    }
-                    StepStatus::Idle => {
-                        stop_batch = true;
-                        1
-                    }
-                    StepStatus::Checkstop => {
-                        stop_batch = true;
-                        0
-                    }
+            if let Some(ref mut jit) = self.jit {
+                let mut chunk_rem = chunk;
+                let mem_view = GuestMemoryView {
+                    ram: self.ram.raw_atomic_slice(),
+                    rom: &self.rom,
+                    rom_phys_base: ROM_MAIN_BASE as u32,
                 };
+                while chunk_rem > 0 {
+                    let pre_now = gbus.now.max(clock.cycles_to_ns(gbus.cpu_cycles));
+                    core.set_now(pre_now);
 
-                if step_cycles > 0 {
-                    gbus.cpu_cycles = gbus.cpu_cycles.saturating_add(step_cycles);
-                    let tb_tick = clock.cycles_to_tb_ticks(gbus.cpu_cycles);
-                    if tb_tick > self.last_tb_tick {
-                        let delta = tb_tick - self.last_tb_tick;
-                        self.last_tb_tick = tb_tick;
-                        core.tick_timebase(delta);
+                    let cycles_to_dec = {
+                        let st = core.state();
+                        if (st.msr & msr::EE) != 0 && !st.dec_pending && (st.dec & 0x8000_0000) == 0
+                        {
+                            let target_tb = self.last_tb_tick.saturating_add(u64::from(st.dec) + 1);
+                            target_tb
+                                .saturating_mul(tb_div)
+                                .saturating_sub(gbus.cpu_cycles)
+                                .max(1)
+                        } else {
+                            u64::MAX
+                        }
+                    };
+                    let budget = u64::from(chunk_rem).min(cycles_to_dec) as u32;
+
+                    let out = jit.step_block(core, &mut gbus, &*self.irq, budget, mem_view);
+                    last_status = out.last_status;
+
+                    let (step_cycles, consumed) = match out.last_status {
+                        StepStatus::Retired { .. } => {
+                            steps_retired = steps_retired.saturating_add(out.steps_retired);
+                            cycles_retired = cycles_retired.saturating_add(out.cycles_retired);
+                            (out.cycles_retired.max(1), out.steps_retired.max(1))
+                        }
+                        StepStatus::Idle => {
+                            stop_batch = true;
+                            (1, 1)
+                        }
+                        StepStatus::Checkstop => {
+                            stop_batch = true;
+                            (out.cycles_retired, out.steps_retired.max(1))
+                        }
+                    };
+
+                    if step_cycles > 0 {
+                        gbus.cpu_cycles = gbus.cpu_cycles.saturating_add(step_cycles);
+                        let tb_tick = clock.cycles_to_tb_ticks(gbus.cpu_cycles);
+                        if tb_tick > self.last_tb_tick {
+                            let delta = tb_tick - self.last_tb_tick;
+                            self.last_tb_tick = tb_tick;
+                            core.tick_timebase(delta);
+                        }
+                    }
+
+                    remaining = remaining.saturating_sub(consumed);
+                    chunk_rem = chunk_rem.saturating_sub(consumed);
+
+                    if stop_batch || gbus.mmio_touched || gbus.cpu_cycles >= next_event_cycle {
+                        break;
                     }
                 }
+            } else {
+                for _ in 0..chunk {
+                    let pre_now = gbus.now.max(clock.cycles_to_ns(gbus.cpu_cycles));
+                    core.set_now(pre_now);
 
-                remaining -= 1;
+                    let status = core.step(&mut gbus, &*self.irq);
+                    last_status = status;
 
-                if stop_batch || gbus.mmio_touched || gbus.cpu_cycles >= next_event_cycle {
-                    break;
+                    let step_cycles = match status {
+                        StepStatus::Retired { cycles } => {
+                            steps_retired = steps_retired.saturating_add(1);
+                            cycles_retired = cycles_retired.saturating_add(u64::from(cycles));
+                            u64::from(cycles.max(1))
+                        }
+                        StepStatus::Idle => {
+                            stop_batch = true;
+                            1
+                        }
+                        StepStatus::Checkstop => {
+                            stop_batch = true;
+                            0
+                        }
+                    };
+
+                    if step_cycles > 0 {
+                        gbus.cpu_cycles = gbus.cpu_cycles.saturating_add(step_cycles);
+                        let tb_tick = clock.cycles_to_tb_ticks(gbus.cpu_cycles);
+                        if tb_tick > self.last_tb_tick {
+                            let delta = tb_tick - self.last_tb_tick;
+                            self.last_tb_tick = tb_tick;
+                            core.tick_timebase(delta);
+                        }
+                    }
+
+                    remaining -= 1;
+
+                    if stop_batch || gbus.mmio_touched || gbus.cpu_cycles >= next_event_cycle {
+                        break;
+                    }
                 }
             }
 
@@ -1020,6 +1189,13 @@ impl Machine for GossamerBoard {
                 self.grackle.set_now(now);
                 if self.grackle.is_tick_due(now) {
                     self.grackle.tick(now);
+                }
+                if let Some(ref mut jit) = self.jit
+                    && self.ram.has_dma_dirty()
+                {
+                    for page in self.ram.take_dma_dirty_pages() {
+                        jit.invalidate_code_page(page as u32);
+                    }
                 }
                 if let Some(power) = self.power.take() {
                     self.now = gbus.now;
@@ -1089,6 +1265,10 @@ impl Machine for GossamerBoard {
             self.irq.set_now(VirtTime::ZERO);
             self.cpu.hard_reset();
             self.bus.reset_devices(true);
+            if let Some(ref mut jit) = self.jit {
+                jit.flush_all();
+            }
+            let _ = self.ram.take_dma_dirty_pages();
         } else {
             self.cpu.soft_reset();
         }
@@ -1618,6 +1798,14 @@ impl MachineBuilder for GossamerBuilder {
         let mut cpu = Cpu::ppc32(Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, hid1_pll));
         cpu.set_trace(Arc::clone(&trace));
 
+        let jit = match spec.cpu_engine {
+            CpuEngine::Jit => Some(
+                Ppc32Jit::new(total_ram_bytes)
+                    .map_err(|e| BuildError::InvalidResource(format!("JIT init failed: {e}")))?,
+            ),
+            CpuEngine::Interpreter => None,
+        };
+
         if trace.is_enabled(TraceSubsystem::MACHINE, TraceLevel::Info) {
             trace.record(
                 VirtTime::ZERO,
@@ -1625,8 +1813,9 @@ impl MachineBuilder for GossamerBuilder {
                 TraceSubsystem::MACHINE,
                 TraceLevel::Info,
                 TraceKind::Text(format!(
-                    "Gossamer board assembled: MPC750 @ {}, {total_ram_mib} MiB SDRAM, {} MiB ATI Rage Pro ({}){}",
+                    "Gossamer board assembled: MPC750 @ {} ({}), {total_ram_mib} MiB SDRAM, {} MiB ATI Rage Pro ({}){}",
                     clock.display_mhz(),
+                    spec.cpu_engine.as_str(),
                     vram_size as usize,
                     monitor.label(),
                     if has_whisper_personality {
@@ -1640,6 +1829,7 @@ impl MachineBuilder for GossamerBuilder {
 
         let board = GossamerBoard {
             cpu,
+            jit,
             ram,
             rom,
             bus,

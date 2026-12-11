@@ -11,6 +11,7 @@ rustyppc-core = { path = "../rustyppc-core" }
 rustyppc-cpu = { path = "../rustyppc-cpu" }
 rustyppc-debug = { path = "../rustyppc-debug" }
 rustyppc-devices = { path = "../rustyppc-devices" }
+rustyppc-jit = { path = "../rustyppc-jit" }
 
 [lints]
 workspace = true
