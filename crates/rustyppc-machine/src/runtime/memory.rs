@@ -4,7 +4,7 @@
 //! devices (DBDMA, PCI bus masters, display scanout) access physical RAM concurrently
 //! without `unsafe` code or coarse locks.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use rustyppc_core::addr::PhysAddr;
 use rustyppc_core::bus::{BusFault, BusResult, DmaBus};
@@ -22,6 +22,8 @@ pub struct GuestMemory {
     snapshot_id: &'static str,
     bytes: Box<[AtomicU8]>,
     dirty_words: Box<[AtomicU64]>,
+    dma_dirty_any: AtomicBool,
+    dma_dirty_words: Box<[AtomicU64]>,
     page_count: usize,
 }
 
@@ -39,10 +41,14 @@ impl GuestMemory {
         let word_count = page_count.div_ceil(64);
         let mut dirty_words = Vec::with_capacity(word_count);
         dirty_words.resize_with(word_count, || AtomicU64::new(0));
+        let mut dma_dirty_words = Vec::with_capacity(word_count);
+        dma_dirty_words.resize_with(word_count, || AtomicU64::new(0));
         Self {
             snapshot_id,
             bytes: bytes.into_boxed_slice(),
             dirty_words: dirty_words.into_boxed_slice(),
+            dma_dirty_any: AtomicBool::new(false),
+            dma_dirty_words: dma_dirty_words.into_boxed_slice(),
             page_count,
         }
     }
@@ -57,6 +63,39 @@ impl GuestMemory {
 
     pub fn page_count(&self) -> usize {
         self.page_count
+    }
+
+    /// Returns a read-only view of the backing atomic RAM byte slice (for single-threaded JIT
+    /// fast-path access without requiring `unsafe` in board crates).
+    #[inline(always)]
+    pub fn raw_atomic_slice(&self) -> &[AtomicU8] {
+        &self.bytes
+    }
+
+    /// Returns `true` if any DMA write touched RAM since the last [`Self::take_dma_dirty_pages`].
+    #[inline(always)]
+    pub fn has_dma_dirty(&self) -> bool {
+        self.dma_dirty_any.load(Ordering::Relaxed)
+    }
+
+    /// Drains all 4 KiB physical page indices written by [`DmaBus::write_bytes`] since the last call.
+    pub fn take_dma_dirty_pages(&self) -> Vec<usize> {
+        if !self.dma_dirty_any.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (word_idx, atom) in self.dma_dirty_words.iter().enumerate() {
+            let mut bits = atom.swap(0, Ordering::Relaxed);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let page = word_idx * 64 + tz;
+                if page < self.page_count {
+                    out.push(page);
+                }
+                bits &= bits - 1;
+            }
+        }
+        out
     }
 
     /// Copies bytes starting at `offset` into `dst`, returning [`BusFault::Unmapped`] if out of bounds.
@@ -311,6 +350,24 @@ impl GuestMemory {
             self.mark_page_dirty(page);
         }
     }
+
+    fn mark_dma_range_dirty(&self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first_page = offset / DIRTY_PAGE_SIZE;
+        let last_page = (offset + len - 1) / DIRTY_PAGE_SIZE;
+        for page in first_page..=last_page {
+            if page < self.page_count {
+                let word = page >> 6;
+                let mask = 1u64 << (page & 63);
+                if (self.dma_dirty_words[word].load(Ordering::Relaxed) & mask) == 0 {
+                    self.dma_dirty_words[word].fetch_or(mask, Ordering::Relaxed);
+                }
+            }
+        }
+        self.dma_dirty_any.store(true, Ordering::Release);
+    }
 }
 
 impl DmaBus for GuestMemory {
@@ -321,7 +378,9 @@ impl DmaBus for GuestMemory {
 
     fn write_bytes(&self, addr: PhysAddr, src: &[u8]) -> BusResult<()> {
         let offset = usize::try_from(addr.raw()).map_err(|_| BusFault::Unmapped)?;
-        self.write_slice(offset, src)
+        self.write_slice(offset, src)?;
+        self.mark_dma_range_dirty(offset, src.len());
+        Ok(())
     }
 }
 
