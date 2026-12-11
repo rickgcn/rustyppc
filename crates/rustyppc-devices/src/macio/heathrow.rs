@@ -38,7 +38,10 @@ use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSu
 
 use crate::adb::AdbBus;
 use crate::audio::davbus::{AUDIO_CHUNK_BYTES, DavBusCodec, DavBusController, DavBusMmioWindow};
-use crate::dma::dbdma::{DbdmaChannel, DbdmaController, NullDbdmaTarget, status as dma_status};
+use crate::dma::dbdma::{
+    DbdmaChannel, DbdmaController, DbdmaStreamResult, DbdmaTarget, NullDbdmaTarget,
+    status as dma_status,
+};
 use crate::i2c::I2cBus;
 use crate::irq::heathrow::{HeathrowIrq, line};
 use crate::macio::nvram::{HeathrowNvram, NVRAM_WINDOW_SIZE};
@@ -394,9 +397,15 @@ impl Heathrow {
         };
         let deferred = match channel_idx {
             dbdma_channel::MESH_SCSI => {
-                let mut target = self.mesh.lock().unwrap();
-                ch.step(dma.as_ref(), &mut *target, self.now);
-                Vec::new()
+                let mut mesh = self.mesh.lock().unwrap();
+                let mut target = MeshDbdmaTarget {
+                    mesh: &mut mesh,
+                    bar0_base,
+                    now: self.now,
+                    deferred_mmio_writes: Vec::new(),
+                };
+                ch.step(dma.as_ref(), &mut target, self.now);
+                target.deferred_mmio_writes
             }
             dbdma_channel::SWIM3 => {
                 let mut target = self.swim3.lock().unwrap();
@@ -506,6 +515,53 @@ impl Heathrow {
         } else {
             self.scc.write_control(channel, byte);
         }
+    }
+}
+
+/// Bridges `MESH` `DBDMA` Ch 0 stream transfers and Heathrow `BAR0` `LOAD_QUAD`/`STORE_QUAD`
+/// register descriptors (used by `AppleMesh` to program MESH registers inline with DMA programs).
+struct MeshDbdmaTarget<'a> {
+    mesh: &'a mut MeshScsi,
+    bar0_base: u32,
+    now: VirtTime,
+    deferred_mmio_writes: Vec<(u64, AccessSize, u32)>,
+}
+
+impl DbdmaTarget for MeshDbdmaTarget<'_> {
+    fn dma_read(&mut self, key: u8, buf: &mut [u8], is_last: bool) -> DbdmaStreamResult {
+        self.mesh.dma_read(key, buf, is_last)
+    }
+
+    fn dma_write(&mut self, key: u8, buf: &[u8], is_last: bool) -> DbdmaStreamResult {
+        self.mesh.dma_write(key, buf, is_last)
+    }
+
+    fn reg_read(&mut self, addr: u32, _size: AccessSize) -> Option<u32> {
+        let rel = u64::from(addr.checked_sub(self.bar0_base)?);
+        if rel >= u64::from(HEATHROW_BAR0_SIZE) {
+            return None;
+        }
+        if (offset::MESH_START..=offset::MESH_END).contains(&rel) {
+            Some(self.mesh.read(rel - offset::MESH_START) as u32)
+        } else {
+            Some(0)
+        }
+    }
+
+    fn reg_write(&mut self, addr: u32, size: AccessSize, value: u32) -> bool {
+        let Some(rel) = addr.checked_sub(self.bar0_base).map(u64::from) else {
+            return false;
+        };
+        if rel >= u64::from(HEATHROW_BAR0_SIZE) {
+            return false;
+        }
+        if (offset::MESH_START..=offset::MESH_END).contains(&rel) {
+            self.mesh
+                .write(rel - offset::MESH_START, u64::from(value), self.now);
+        } else {
+            self.deferred_mmio_writes.push((rel, size, value));
+        }
+        true
     }
 }
 
