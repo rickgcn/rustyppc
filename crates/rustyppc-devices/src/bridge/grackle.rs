@@ -195,11 +195,18 @@ impl GrackleState {
         }
     }
 
-    fn sync_before_access(&mut self, clock_ns: &AtomicU64) -> VirtTime {
+    fn sync_before_access(
+        &mut self,
+        clock_ns: &AtomicU64,
+        next_deadline_ns: &AtomicU64,
+    ) -> VirtTime {
         let now = VirtTime::from_nanos(clock_ns.load(Ordering::Relaxed));
-        if now > self.last_tick_now {
+        if now.as_nanos() >= next_deadline_ns.load(Ordering::Relaxed) {
             self.pci_bus.tick(now);
             self.last_tick_now = now;
+            self.refresh_deadline(now, next_deadline_ns);
+        } else if now > self.last_tick_now {
+            self.pci_bus.set_now(now);
         }
         now
     }
@@ -284,15 +291,23 @@ impl GrackleState {
         }
     }
 
-    fn read_pci_mem(&mut self, now: VirtTime, pci_addr: u32, size: AccessSize) -> BusResult<u64> {
+    fn read_pci_mem_timed(
+        &mut self,
+        now: VirtTime,
+        pci_addr: u32,
+        size: AccessSize,
+    ) -> BusResult<(u64, bool)> {
         if size == AccessSize::U64 {
-            let hi = self.read_pci_mem(now, pci_addr, AccessSize::U32)?;
-            let lo = self.read_pci_mem(now, pci_addr.wrapping_add(4), AccessSize::U32)?;
-            return Ok((hi << 32) | lo);
+            let (hi, d0) = self.read_pci_mem_timed(now, pci_addr, AccessSize::U32)?;
+            let (lo, d1) =
+                self.read_pci_mem_timed(now, pci_addr.wrapping_add(4), AccessSize::U32)?;
+            return Ok(((hi << 32) | lo, d0 || d1));
         }
-        match self.pci_bus.read_memory(pci_addr, size) {
-            Ok(pci_val) => Ok(endian::swap_for_size(pci_val, size)),
-            Err(BusFault::Unmapped) => self.master_abort_read(now, u64::from(pci_addr), size),
+        match self.pci_bus.read_memory_timed(pci_addr, size, now) {
+            Ok((pci_val, dirty)) => Ok((endian::swap_for_size(pci_val, size), dirty)),
+            Err(BusFault::Unmapped) => self
+                .master_abort_read(now, u64::from(pci_addr), size)
+                .map(|v| (v, false)),
             Err(err) => Err(err),
         }
     }
@@ -441,6 +456,31 @@ impl Grackle {
         self.state.lock().unwrap().host_read_u32(0xA8)
     }
 
+    /// Direct PCI Memory-space read (`0x8000_0000..0xFD00_0000`) bypassing `AddressSpace` region
+    /// lookup. Returns `(host_60x_value, deadline_changed)` with exact lazy deadline refresh.
+    #[inline]
+    pub fn read_pci_mem_fast(
+        &self,
+        pci_addr: u32,
+        size: AccessSize,
+        now: VirtTime,
+    ) -> BusResult<(u64, bool)> {
+        let mut st = self.state.lock().unwrap();
+        let mut dl_changed = false;
+        if now.as_nanos() >= self.next_deadline_ns.load(Ordering::Relaxed) {
+            st.pci_bus.tick(now);
+            st.last_tick_now = now;
+            st.refresh_deadline(now, &self.next_deadline_ns);
+            dl_changed = true;
+        }
+        let (val, dirty) = st.read_pci_mem_timed(now, pci_addr, size)?;
+        if dirty {
+            st.refresh_deadline(now, &self.next_deadline_ns);
+            dl_changed = true;
+        }
+        Ok((val, dl_changed))
+    }
+
     pub fn mccr1(&self) -> u32 {
         self.state.lock().unwrap().host_read_u32(0xF0)
     }
@@ -587,25 +627,27 @@ impl MmioDevice for GrackleWindow {
                 Ok(endian::swap_for_size(u64::from(pci_val), size))
             }
             WindowKind::PciMem => {
-                let now = st.sync_before_access(&self.clock_ns);
+                let now = st.sync_before_access(&self.clock_ns, &self.next_deadline_ns);
                 let pci_addr = (PCI_MEM_BASE + offset) as u32;
-                let res = st.read_pci_mem(now, pci_addr, size);
-                st.refresh_deadline(now, &self.next_deadline_ns);
-                res
+                let (val, dirty) = st.read_pci_mem_timed(now, pci_addr, size)?;
+                if dirty {
+                    st.refresh_deadline(now, &self.next_deadline_ns);
+                }
+                Ok(val)
             }
             WindowKind::PciLowMem => {
-                let now = st.sync_before_access(&self.clock_ns);
+                let now = st.sync_before_access(&self.clock_ns, &self.next_deadline_ns);
                 let pci_addr = offset as u32;
-                let res = st.read_pci_mem(now, pci_addr, size);
-                st.refresh_deadline(now, &self.next_deadline_ns);
-                res
+                let (val, dirty) = st.read_pci_mem_timed(now, pci_addr, size)?;
+                if dirty {
+                    st.refresh_deadline(now, &self.next_deadline_ns);
+                }
+                Ok(val)
             }
             WindowKind::PciIo => {
-                let now = st.sync_before_access(&self.clock_ns);
+                let now = st.sync_before_access(&self.clock_ns, &self.next_deadline_ns);
                 let pci_io_addr = offset as u32;
-                let res = st.read_pci_io(now, pci_io_addr, size);
-                st.refresh_deadline(now, &self.next_deadline_ns);
-                res
+                st.read_pci_io(now, pci_io_addr, size)
             }
             WindowKind::Unmapped => {
                 let now = VirtTime::from_nanos(self.clock_ns.load(Ordering::Relaxed));
@@ -694,21 +736,21 @@ impl MmioDevice for GrackleWindow {
                 Ok(())
             }
             WindowKind::PciMem => {
-                let now = st.sync_before_access(&self.clock_ns);
+                let now = st.sync_before_access(&self.clock_ns, &self.next_deadline_ns);
                 let pci_addr = (PCI_MEM_BASE + offset) as u32;
                 let res = st.write_pci_mem(now, pci_addr, size, value);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
             WindowKind::PciLowMem => {
-                let now = st.sync_before_access(&self.clock_ns);
+                let now = st.sync_before_access(&self.clock_ns, &self.next_deadline_ns);
                 let pci_addr = offset as u32;
                 let res = st.write_pci_mem(now, pci_addr, size, value);
                 st.refresh_deadline(now, &self.next_deadline_ns);
                 res
             }
             WindowKind::PciIo => {
-                let now = st.sync_before_access(&self.clock_ns);
+                let now = st.sync_before_access(&self.clock_ns, &self.next_deadline_ns);
                 let pci_io_addr = offset as u32;
                 let res = st.write_pci_io(now, pci_io_addr, size, value);
                 st.refresh_deadline(now, &self.next_deadline_ns);

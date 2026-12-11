@@ -1,7 +1,5 @@
 //! Reusable PCI bus fabric routing configuration cycles and active BAR memory/I/O accesses.
 
-use std::collections::BTreeMap;
-
 use rustyppc_core::addr::AddrRange;
 use rustyppc_core::bus::{BusFault, BusResult};
 use rustyppc_core::endian::AccessSize;
@@ -12,10 +10,21 @@ use rustyppc_core::time::VirtTime;
 
 use crate::pci::{BarKind, PciAddress, PciDevice};
 
+/// Cached active PCI Memory BAR entry `(device_index, bar_index, start_addr, end_addr)`.
+#[derive(Clone, Copy)]
+struct CachedMemBar {
+    dev_idx: usize,
+    bar_idx: u8,
+    start: u64,
+    end: u64,
+}
+
 /// PCI bus instance owned by a host bridge (such as Grackle, Bandit, or `UniNorth`).
 #[derive(Default)]
 pub struct PciBus {
-    devices: BTreeMap<PciAddress, Box<dyn PciDevice>>,
+    /// Attached PCI devices kept sorted by [`PciAddress`] for deterministic iteration and snapshots.
+    devices: Vec<(PciAddress, Box<dyn PciDevice>)>,
+    last_mem_bar: Option<CachedMemBar>,
 }
 
 impl PciBus {
@@ -29,29 +38,36 @@ impl PciBus {
 
     /// Attaches `device` at `addr`, returning `false` without overwriting if the slot is occupied.
     pub fn attach(&mut self, addr: PciAddress, device: Box<dyn PciDevice>) -> bool {
-        if self.devices.contains_key(&addr) {
-            return false;
+        match self.devices.binary_search_by_key(&addr, |&(a, _)| a) {
+            Ok(_) => false,
+            Err(pos) => {
+                self.devices.insert(pos, (addr, device));
+                self.last_mem_bar = None;
+                true
+            }
         }
-        self.devices.insert(addr, device);
-        true
     }
 
     pub fn detach(&mut self, addr: PciAddress) -> Option<Box<dyn PciDevice>> {
-        self.devices.remove(&addr)
+        let pos = self.devices.binary_search_by_key(&addr, |&(a, _)| a).ok()?;
+        self.last_mem_bar = None;
+        Some(self.devices.remove(pos).1)
     }
 
     pub fn device(&self, addr: PciAddress) -> Option<&dyn PciDevice> {
-        self.devices.get(&addr).map(Box::as_ref)
+        let pos = self.devices.binary_search_by_key(&addr, |&(a, _)| a).ok()?;
+        Some(self.devices[pos].1.as_ref())
     }
 
     pub fn device_mut(&mut self, addr: PciAddress) -> Option<&mut (dyn PciDevice + 'static)> {
-        self.devices.get_mut(&addr).map(Box::as_mut)
+        let pos = self.devices.binary_search_by_key(&addr, |&(a, _)| a).ok()?;
+        Some(self.devices[pos].1.as_mut())
     }
 
     /// Routes a PCI configuration read; empty slots float high (`0xFF`/`0xFFFF`/`0xFFFF_FFFF`)
     /// per PCI Master Abort semantics so firmware bus enumeration never faults.
     pub fn read_config(&mut self, addr: PciAddress, offset: u8, size: AccessSize) -> u32 {
-        match self.devices.get_mut(&addr) {
+        match self.device_mut(addr) {
             Some(dev) => dev.read_config(offset, size),
             None => size.mask() as u32,
         }
@@ -59,9 +75,62 @@ impl PciBus {
 
     /// Routes a PCI configuration write; writes to empty slots are silently ignored.
     pub fn write_config(&mut self, addr: PciAddress, offset: u8, size: AccessSize, value: u32) {
-        if let Some(dev) = self.devices.get_mut(&addr) {
+        if let Some(dev) = self.device_mut(addr) {
             dev.write_config(offset, size, value);
+            self.last_mem_bar = None;
         }
+    }
+
+    /// Fast-path PCI Memory-space read updating `now` only on the target device and reporting
+    /// whether the read armed or changed any device deadline.
+    pub fn read_memory_timed(
+        &mut self,
+        pci_addr: u32,
+        size: AccessSize,
+        now: VirtTime,
+    ) -> BusResult<(u64, bool)> {
+        let addr64 = u64::from(pci_addr);
+        let end64 = addr64 + size.byte_len() as u64;
+        if let Some(hit) = self.last_mem_bar
+            && addr64 >= hit.start
+            && end64 <= hit.end
+        {
+            let dev = &mut self.devices[hit.dev_idx].1;
+            dev.set_now(now);
+            let val = dev.read_bar(hit.bar_idx, addr64 - hit.start, size)?;
+            return Ok((val, dev.take_deadline_dirty()));
+        }
+
+        let access = AddrRange::new(addr64, size.byte_len() as u64).ok_or(BusFault::Unmapped)?;
+        for (dev_idx, (_, dev)) in self.devices.iter_mut().enumerate() {
+            for bar_idx in 0..6u8 {
+                if let Some((BarKind::Memory32 { .. }, range)) =
+                    dev.config().active_bar_range(bar_idx)
+                    && range.contains_range(access)
+                {
+                    let start = range.start();
+                    let end = start.saturating_add(range.size());
+                    self.last_mem_bar = Some(CachedMemBar {
+                        dev_idx,
+                        bar_idx,
+                        start,
+                        end,
+                    });
+                    dev.set_now(now);
+                    let val = dev.read_bar(bar_idx, addr64 - start, size)?;
+                    return Ok((val, dev.take_deadline_dirty()));
+                }
+            }
+            if let Some(rom_range) = dev.config().active_rom_range()
+                && rom_range.contains_range(access)
+            {
+                let offset = addr64 - rom_range.start();
+                dev.set_now(now);
+                let val = dev.read_rom(offset, size)?;
+                return Ok((val, dev.take_deadline_dirty()));
+            }
+        }
+        Err(BusFault::Unmapped)
     }
 
     /// Routes a PCI Memory-space read to the first matching active Memory BAR or Expansion ROM.
@@ -69,22 +138,39 @@ impl PciBus {
     /// Returns [`BusFault::Unmapped`] if no device claims `pci_addr` so the host bridge can apply
     /// its own Master Abort policy (bus float all-ones vs `TEA#`).
     pub fn read_memory(&mut self, pci_addr: u32, size: AccessSize) -> BusResult<u64> {
-        let access = AddrRange::new(u64::from(pci_addr), size.byte_len() as u64)
-            .ok_or(BusFault::Unmapped)?;
-        for dev in self.devices.values_mut() {
+        let addr64 = u64::from(pci_addr);
+        let end64 = addr64 + size.byte_len() as u64;
+        if let Some(hit) = self.last_mem_bar
+            && addr64 >= hit.start
+            && end64 <= hit.end
+        {
+            return self.devices[hit.dev_idx]
+                .1
+                .read_bar(hit.bar_idx, addr64 - hit.start, size);
+        }
+
+        let access = AddrRange::new(addr64, size.byte_len() as u64).ok_or(BusFault::Unmapped)?;
+        for (dev_idx, (_, dev)) in self.devices.iter_mut().enumerate() {
             for bar_idx in 0..6u8 {
                 if let Some((BarKind::Memory32 { .. }, range)) =
                     dev.config().active_bar_range(bar_idx)
                     && range.contains_range(access)
                 {
-                    let offset = u64::from(pci_addr) - range.start();
-                    return dev.read_bar(bar_idx, offset, size);
+                    let start = range.start();
+                    let end = start.saturating_add(range.size());
+                    self.last_mem_bar = Some(CachedMemBar {
+                        dev_idx,
+                        bar_idx,
+                        start,
+                        end,
+                    });
+                    return dev.read_bar(bar_idx, addr64 - start, size);
                 }
             }
             if let Some(rom_range) = dev.config().active_rom_range()
                 && rom_range.contains_range(access)
             {
-                let offset = u64::from(pci_addr) - rom_range.start();
+                let offset = addr64 - rom_range.start();
                 return dev.read_rom(offset, size);
             }
         }
@@ -93,16 +179,36 @@ impl PciBus {
 
     /// Routes a PCI Memory-space write to the first matching active Memory BAR.
     pub fn write_memory(&mut self, pci_addr: u32, size: AccessSize, value: u64) -> BusResult<()> {
-        let access = AddrRange::new(u64::from(pci_addr), size.byte_len() as u64)
-            .ok_or(BusFault::Unmapped)?;
-        for dev in self.devices.values_mut() {
+        let addr64 = u64::from(pci_addr);
+        let end64 = addr64 + size.byte_len() as u64;
+        if let Some(hit) = self.last_mem_bar
+            && addr64 >= hit.start
+            && end64 <= hit.end
+        {
+            return self.devices[hit.dev_idx].1.write_bar(
+                hit.bar_idx,
+                addr64 - hit.start,
+                size,
+                value,
+            );
+        }
+
+        let access = AddrRange::new(addr64, size.byte_len() as u64).ok_or(BusFault::Unmapped)?;
+        for (dev_idx, (_, dev)) in self.devices.iter_mut().enumerate() {
             for bar_idx in 0..6u8 {
                 if let Some((BarKind::Memory32 { .. }, range)) =
                     dev.config().active_bar_range(bar_idx)
                     && range.contains_range(access)
                 {
-                    let offset = u64::from(pci_addr) - range.start();
-                    return dev.write_bar(bar_idx, offset, size, value);
+                    let start = range.start();
+                    let end = start.saturating_add(range.size());
+                    self.last_mem_bar = Some(CachedMemBar {
+                        dev_idx,
+                        bar_idx,
+                        start,
+                        end,
+                    });
+                    return dev.write_bar(bar_idx, addr64 - start, size, value);
                 }
             }
         }
@@ -113,7 +219,7 @@ impl PciBus {
     pub fn read_io(&mut self, pci_io_addr: u32, size: AccessSize) -> BusResult<u64> {
         let access = AddrRange::new(u64::from(pci_io_addr), size.byte_len() as u64)
             .ok_or(BusFault::Unmapped)?;
-        for dev in self.devices.values_mut() {
+        for (_, dev) in &mut self.devices {
             for bar_idx in 0..6u8 {
                 if let Some((BarKind::Io, range)) = dev.config().active_bar_range(bar_idx)
                     && range.contains_range(access)
@@ -130,7 +236,7 @@ impl PciBus {
     pub fn write_io(&mut self, pci_io_addr: u32, size: AccessSize, value: u64) -> BusResult<()> {
         let access = AddrRange::new(u64::from(pci_io_addr), size.byte_len() as u64)
             .ok_or(BusFault::Unmapped)?;
-        for dev in self.devices.values_mut() {
+        for (_, dev) in &mut self.devices {
             for bar_idx in 0..6u8 {
                 if let Some((BarKind::Io, range)) = dev.config().active_bar_range(bar_idx)
                     && range.contains_range(access)
@@ -144,14 +250,22 @@ impl PciBus {
     }
 
     pub fn reset(&mut self, hard: bool) {
-        for dev in self.devices.values_mut() {
+        self.last_mem_bar = None;
+        for (_, dev) in &mut self.devices {
             dev.reset(hard);
+        }
+    }
+
+    /// Propagates the current virtual timestamp `now` to all attached devices without polling timers.
+    pub fn set_now(&mut self, now: VirtTime) {
+        for (_, dev) in &mut self.devices {
+            dev.set_now(now);
         }
     }
 
     /// Advances all attached PCI devices up to virtual timestamp `now`.
     pub fn tick(&mut self, now: VirtTime) {
-        for dev in self.devices.values_mut() {
+        for (_, dev) in &mut self.devices {
             dev.tick(now);
         }
     }
@@ -159,8 +273,8 @@ impl PciBus {
     /// Returns the earliest scheduled event deadline across all attached PCI devices.
     pub fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
         self.devices
-            .values()
-            .filter_map(|dev| dev.next_deadline(now))
+            .iter()
+            .filter_map(|(_, dev)| dev.next_deadline(now))
             .min()
     }
 }
@@ -172,7 +286,7 @@ impl Snapshotable for PciBus {
 
     fn save_state(&self, writer: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
         writer.write_u32(self.devices.len() as u32)?;
-        for (&addr, dev) in &self.devices {
+        for (addr, dev) in &self.devices {
             writer.write_u8(addr.bus)?;
             writer.write_u8(addr.device)?;
             writer.write_u8(addr.function)?;
@@ -191,11 +305,12 @@ impl Snapshotable for PciBus {
                 found: version,
             });
         }
+        self.last_mem_bar = None;
         let count = reader.read_u32()? as usize;
         if count != self.devices.len() {
             return Err(SnapshotError::CorruptData("pci device count mismatch"));
         }
-        for (&addr, dev) in &mut self.devices {
+        for (addr, dev) in &mut self.devices {
             let bus = reader.read_u8()?;
             let device = reader.read_u8()?;
             let func = reader.read_u8()?;

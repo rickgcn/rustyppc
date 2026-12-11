@@ -534,6 +534,15 @@ pub trait PciDevice: Snapshotable + Send {
         self.config_mut().reset();
     }
 
+    /// Updates the device's cached virtual timestamp without running deadline/host-I/O polling.
+    fn set_now(&mut self, _now: VirtTime) {}
+
+    /// Returns `true` (and clears the flag) if a recent register read armed or changed an internal
+    /// virtual-time deadline (such as ATA PIO sector-completion `INTRQ` latency).
+    fn take_deadline_dirty(&mut self) -> bool {
+        false
+    }
+
     /// Advances device timers and polls external host I/O up to virtual timestamp `now`.
     fn tick(&mut self, _now: VirtTime) {}
 

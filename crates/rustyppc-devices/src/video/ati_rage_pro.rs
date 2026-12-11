@@ -2276,6 +2276,10 @@ impl PciDevice for AtiRagePro {
         self.reset_registers();
     }
 
+    fn set_now(&mut self, now: VirtTime) {
+        self.now = now;
+    }
+
     fn tick(&mut self, now: VirtTime) {
         self.now = now;
 

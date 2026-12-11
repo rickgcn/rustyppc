@@ -217,6 +217,7 @@ pub struct Heathrow {
     ide1: Arc<Mutex<AppleIdeChannel>>,
     ide_dma_deadline: [Option<VirtTime>; 2],
     nvram: Arc<Mutex<HeathrowNvram>>,
+    deadline_dirty: bool,
     trace: Arc<dyn TraceSink>,
 }
 
@@ -327,6 +328,7 @@ impl Heathrow {
             ide1: Arc::new(Mutex::new(ide1)),
             ide_dma_deadline: [None, None],
             nvram,
+            deadline_dirty: false,
             trace: cfg.trace,
         }
     }
@@ -729,6 +731,9 @@ impl PciDevice for Heathrow {
                 Ok(self.mesh.lock().unwrap().read(offset - offset::MESH_START))
             }
             offset::BMAC_START..=offset::BMAC_END => {
+                if self.bmac.lock().unwrap().poll_backend(self.now) {
+                    self.step_dbdma_channel(dbdma_channel::BMAC_RX);
+                }
                 self.bmac
                     .lock()
                     .unwrap()
@@ -743,28 +748,37 @@ impl PciDevice for Heathrow {
                 Ok(u64::from(byte))
             }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
+                self.scc.poll_rx();
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 Ok(self.read_escc(ch, is_data))
             }
             offset::ESCC_START..=offset::ESCC_END => {
+                self.scc.poll_rx();
                 let (ch, is_data) = decode_escc_macrisc(offset - offset::ESCC_START);
                 Ok(self.read_escc(ch, is_data))
             }
             offset::VIA1_START..=offset::VIA1_END => {
+                self.via_cuda.tick(self.now);
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
                 Ok(u64::from(self.via_cuda.read_reg(reg_idx, self.now)))
             }
             offset::IDE0_START..=offset::IDE0_END => {
-                self.ide0
-                    .lock()
-                    .unwrap()
-                    .read(offset - offset::IDE0_START, size, self.now)
+                let rel = offset - offset::IDE0_START;
+                let mut ide = self.ide0.lock().unwrap();
+                let res = ide.read(rel, size, self.now);
+                if rel < 4 && ide.next_deadline(self.now).is_some() {
+                    self.deadline_dirty = true;
+                }
+                res
             }
             offset::IDE1_START..=offset::IDE1_END => {
-                self.ide1
-                    .lock()
-                    .unwrap()
-                    .read(offset - offset::IDE1_START, size, self.now)
+                let rel = offset - offset::IDE1_START;
+                let mut ide = self.ide1.lock().unwrap();
+                let res = ide.read(rel, size, self.now);
+                if rel < 4 && ide.next_deadline(self.now).is_some() {
+                    self.deadline_dirty = true;
+                }
+                res
             }
             offset::AUDIO_START..=offset::AUDIO_END => {
                 self.audio.read(offset - offset::AUDIO_START, size)
@@ -996,6 +1010,7 @@ impl PciDevice for Heathrow {
                 Ok(())
             }
             offset::VIA1_START..=offset::VIA1_END => {
+                self.via_cuda.tick(self.now);
                 let reg_idx = (((offset - offset::VIA1_START) >> 9) & 0x0F) as u8;
                 self.via_cuda.write_reg(reg_idx, value as u8, self.now);
                 Ok(())
@@ -1056,6 +1071,16 @@ impl PciDevice for Heathrow {
         self.ide0.lock().unwrap().reset();
         self.ide1.lock().unwrap().reset();
         self.ide_dma_deadline = [None, None];
+    }
+
+    fn set_now(&mut self, now: VirtTime) {
+        self.now = now;
+        self.scc.set_now(now);
+        self.audio.set_now(now);
+    }
+
+    fn take_deadline_dirty(&mut self) -> bool {
+        core::mem::take(&mut self.deadline_dirty)
     }
 
     fn tick(&mut self, now: VirtTime) {
