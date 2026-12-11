@@ -11,13 +11,11 @@
 //! Byte shifts complete after a deterministic virtual delay ([`CUDA_SR_DELAY_NS`]) via
 //! [`Cuda::tick`] and [`Cuda::next_deadline`], preventing re-entrant `SR` interrupts inside the
 //! host's `ORB` write instruction while allowing idle fast-forwarding through the scheduler.
-//! Explicit `ADB` transactions (`PKT_ADB`) and event-driven `ADB` autopoll dispatch over an
-//! attached [`AdbBus`].
+//! Explicit `ADB` transactions (`PKT_ADB`), event-driven `ADB` autopoll over an attached
+//! [`AdbBus`], and 1 Hz RTC timer packets (`SET_ONE_SECOND_MODE`, `0x1B`) are supported.
 //!
 //! # Unimplemented Hardware Scope
 //!
-//! - **1 Hz RTC tick interrupts**: `SET_ONE_SECOND_MODE` (`0x1B`) stores the requested mode for
-//!   compatibility, but periodic unsolicited 1-second packets are not emitted.
 //! - **Personality Card `I2C` peripherals**: `GET_SET_IIC` (`0x22`) and `COMBINED_FORMAT_IIC`
 //!   (`0x25`) dispatch over an attached [`I2cBus`]; board builders mount `SDRAM` `SPD` `EEPROM`s
 //!   and future audio/video `I2C` codecs on that bus, while unpopulated addresses return `NACK`.
@@ -60,6 +58,9 @@ const BIT_TIP: u8 = 1 << 5;
 const PKT_ADB: u8 = 0x00;
 const PKT_CUDA: u8 = 0x01;
 const PKT_ERROR: u8 = 0x02;
+const PKT_TIMER: u8 = 0x03;
+
+const ONE_SEC_NS: u64 = 1_000_000_000;
 
 // Cuda command opcodes within `PKT_CUDA` (byte 1).
 const CMD_WARM_START: u8 = 0x00;
@@ -156,6 +157,7 @@ pub struct Cuda {
     device_list: u16,
     file_server_flag: u8,
     one_second_mode: u8,
+    last_one_sec_sent: Option<u64>,
     power_messages: u8,
     power_sink: Option<Arc<dyn PowerSink>>,
     i2c_bus: I2cBus,
@@ -215,6 +217,7 @@ impl Cuda {
             device_list: 0,
             file_server_flag: 0,
             one_second_mode: 0,
+            last_one_sec_sent: None,
             power_messages: 0,
             power_sink,
             i2c_bus,
@@ -257,6 +260,8 @@ impl Cuda {
         self.out_buf.clear();
         self.out_idx = 0;
         self.autopoll = false;
+        self.one_second_mode = 0;
+        self.last_one_sec_sent = None;
         self.i2c_stream_addr7 = None;
         self.i2c_bus.reset();
         self.adb_bus.lock().unwrap().reset();
@@ -284,12 +289,32 @@ impl Cuda {
         self.rtc_base_secs.wrapping_add(elapsed_secs)
     }
 
-    pub fn next_deadline(&self) -> Option<VirtTime> {
-        match (self.pending_sr_at, self.autopoll_at) {
+    pub fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        let mut earliest = match (self.pending_sr_at, self.autopoll_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
+        };
+        if let Some(one_sec) = self.next_one_second_deadline(now) {
+            earliest = Some(earliest.map_or(one_sec, |e| e.min(one_sec)));
+        }
+        earliest
+    }
+
+    fn next_one_second_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        if (self.one_second_mode & 0x03) == 0
+            || self.phase != TransferPhase::Idle
+            || !self.out_buf.is_empty()
+        {
+            return None;
+        }
+        let cur_sec = now.as_nanos() / ONE_SEC_NS;
+        match self.last_one_sec_sent {
+            Some(last) if cur_sec > last => Some(now),
+            _ => Some(VirtTime::from_nanos(
+                cur_sec.saturating_add(1).saturating_mul(ONE_SEC_NS),
+            )),
         }
     }
 
@@ -453,6 +478,39 @@ impl Cuda {
             && self.phase == TransferPhase::Idle
             && self.out_buf.is_empty()
         {
+            if (self.one_second_mode & 0x03) != 0 {
+                let cur_sec = now.as_nanos() / ONE_SEC_NS;
+                match self.last_one_sec_sent {
+                    None => {
+                        self.last_one_sec_sent = Some(cur_sec);
+                    }
+                    Some(last) if cur_sec > last => {
+                        self.last_one_sec_sent = Some(cur_sec);
+                        self.out_buf.clear();
+                        self.out_idx = 0;
+                        if (self.one_second_mode & 0x02) != 0 {
+                            let secs = self.current_rtc_secs(now).to_be_bytes();
+                            self.out_buf.extend_from_slice(&[
+                                PKT_CUDA,
+                                0x00,
+                                CMD_GET_TIME,
+                                secs[0],
+                                secs[1],
+                                secs[2],
+                                secs[3],
+                            ]);
+                        } else {
+                            self.out_buf.extend_from_slice(&[PKT_TIMER, 0x00, 0x00]);
+                        }
+                        self.autopoll_at = None;
+                        via.set_input_b_bit(TREQ_BIT_INDEX, false);
+                        self.phase = TransferPhase::ResponsePending;
+                        self.schedule(PendingSrAction::NotifyResponseReady, now);
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
             if let Some(ap_deadline) = self.autopoll_at {
                 if !self.autopoll {
                     self.autopoll_at = None;
@@ -727,6 +785,11 @@ impl Cuda {
             CMD_SET_ONE_SECOND_MODE => {
                 if let Some(&mode) = args.first() {
                     self.one_second_mode = mode;
+                    self.last_one_sec_sent = if (mode & 0x03) != 0 {
+                        Some(now.as_nanos() / ONE_SEC_NS)
+                    } else {
+                        None
+                    };
                 }
                 self.out_buf.extend_from_slice(&[PKT_CUDA, 0x00, cmd]);
             }
@@ -828,9 +891,34 @@ impl Cuda {
                 }
             }
             _ => {
+                if self.trace.is_enabled(TraceSubsystem::PMU, TraceLevel::Warn) {
+                    self.trace.record(
+                        now,
+                        None,
+                        TraceSubsystem::PMU,
+                        TraceLevel::Warn,
+                        TraceKind::Text(format!("Cuda unknown cmd={cmd:#04X} args={args:02X?}")),
+                    );
+                }
                 self.out_buf
                     .extend_from_slice(&[PKT_ERROR, ERR_UNKNOWN_CMD, PKT_CUDA, cmd]);
             }
+        }
+        if !matches!(cmd, CMD_GET_SET_IIC | CMD_COMBINED_FORMAT_IIC)
+            && self
+                .trace
+                .is_enabled(TraceSubsystem::PMU, TraceLevel::Debug)
+        {
+            self.trace.record(
+                now,
+                None,
+                TraceSubsystem::PMU,
+                TraceLevel::Debug,
+                TraceKind::Text(format!(
+                    "Cuda cmd={cmd:#04X} args={args:02X?} -> {:02X?}",
+                    self.out_buf
+                )),
+            );
         }
     }
 }
@@ -934,6 +1022,7 @@ impl Snapshotable for Cuda {
         self.device_list = reader.read_u16()?;
         self.file_server_flag = reader.read_u8()?;
         self.one_second_mode = reader.read_u8()?;
+        self.last_one_sec_sent = None;
         self.power_messages = reader.read_u8()?;
         self.i2c_stream_addr7 = if reader.read_bool()? {
             Some(reader.read_u8()?)
@@ -1066,7 +1155,7 @@ impl ViaCuda {
 
     /// Returns the earliest `VirtTime` deadline across `VIA1` timers and Cuda `SR` handshakes.
     pub fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
-        match (self.via.next_deadline(now), self.cuda.next_deadline()) {
+        match (self.via.next_deadline(now), self.cuda.next_deadline(now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -1473,5 +1562,73 @@ mod tests {
         let reply = exchange_packet(&mut vc, &[PKT_CUDA, CMD_GET_TIME], &mut now);
         assert_eq!(reply.len(), 7);
         assert_eq!(&reply[0..3], &[PKT_CUDA, 0x00, CMD_GET_TIME]);
+    }
+
+    #[test]
+    fn cuda_one_second_mode_emits_time_and_timer_packets() {
+        let pic = Arc::new(HeathrowIrq::new());
+        let mut vc = ViaCuda::new(Some(pic), line::VIA_CUDA, None, DEFAULT_RTC_MAC_SECS);
+        let mut now = VirtTime::from_nanos(250_000_000);
+        init_via_cuda(&mut vc, now);
+
+        // Mode 3: 1 Hz unsolicited time packets carrying the 4-byte Macintosh-epoch RTC.
+        assert_eq!(
+            exchange_packet(
+                &mut vc,
+                &[PKT_CUDA, CMD_SET_ONE_SECOND_MODE, 0x03],
+                &mut now
+            ),
+            vec![PKT_CUDA, 0x00, CMD_SET_ONE_SECOND_MODE]
+        );
+        let tick1 = vc.next_deadline(now).expect("first 1 Hz deadline");
+        assert_eq!(tick1, VirtTime::from_nanos(ONE_SEC_NS));
+        now = tick1;
+        vc.tick(now);
+        now = vc.next_deadline(now).expect("response ready deadline");
+        vc.tick(now);
+        let expected = (DEFAULT_RTC_MAC_SECS + 1).to_be_bytes();
+        assert_eq!(
+            receive_unsolicited_packet(&mut vc, &mut now),
+            vec![
+                PKT_CUDA,
+                0x00,
+                CMD_GET_TIME,
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+            ]
+        );
+
+        // Mode 1: 1 Hz timer-only packets without time payload.
+        assert_eq!(
+            exchange_packet(
+                &mut vc,
+                &[PKT_CUDA, CMD_SET_ONE_SECOND_MODE, 0x01],
+                &mut now
+            ),
+            vec![PKT_CUDA, 0x00, CMD_SET_ONE_SECOND_MODE]
+        );
+        let tick2 = vc.next_deadline(now).expect("second 1 Hz deadline");
+        assert_eq!(tick2, VirtTime::from_nanos(2 * ONE_SEC_NS));
+        now = tick2;
+        vc.tick(now);
+        now = vc.next_deadline(now).expect("response ready deadline");
+        vc.tick(now);
+        assert_eq!(
+            receive_unsolicited_packet(&mut vc, &mut now),
+            vec![PKT_TIMER, 0x00, 0x00]
+        );
+
+        // Mode 0: disables periodic 1 Hz deadlines cleanly.
+        assert_eq!(
+            exchange_packet(
+                &mut vc,
+                &[PKT_CUDA, CMD_SET_ONE_SECOND_MODE, 0x00],
+                &mut now
+            ),
+            vec![PKT_CUDA, 0x00, CMD_SET_ONE_SECOND_MODE]
+        );
+        assert_eq!(vc.next_deadline(now), None);
     }
 }
