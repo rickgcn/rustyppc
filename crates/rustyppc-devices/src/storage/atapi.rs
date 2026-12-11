@@ -17,8 +17,16 @@ use crate::storage::ata::{
 /// Standard CD-ROM user data sector size in bytes (ISO-9660 / HFS Mode 1).
 pub const ATAPI_SECTOR_SIZE: usize = 2048;
 
-/// Maximum bytes allocated for a single `READ(10)`/`READ(12)` command (64 MiB guard).
+/// Maximum bytes allocated for a single `READ(10)`/`READ(12)`/`READ CD` command (64 MiB guard).
 const MAX_READ_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// MMC-3 Media Event codes reported by `GET EVENT STATUS NOTIFICATION` (`0x4A`, class `0x04`).
+mod media_event {
+    pub const NO_CHANGE: u8 = 0x00;
+    pub const NEW_MEDIA: u8 = 0x02;
+    pub const MEDIA_REMOVAL: u8 = 0x03;
+    pub const MEDIA_CHANGED: u8 = 0x04;
+}
 
 /// ATAPI Interrupt Reason register bits (mapped onto the ATA Sector Count register, `ATA4 §7.14`).
 pub mod ireason {
@@ -95,6 +103,7 @@ pub struct AtapiCdrom {
     asc: u8,
     ascq: u8,
     unit_attention: bool,
+    pending_media_event: u8,
     prevent_removal: bool,
     guest_ejected: bool,
     irq_pending: bool,
@@ -124,6 +133,7 @@ impl AtapiCdrom {
             asc: 0,
             ascq: 0,
             unit_attention: false,
+            pending_media_event: media_event::NO_CHANGE,
             prevent_removal: false,
             guest_ejected: false,
             irq_pending: false,
@@ -135,15 +145,22 @@ impl AtapiCdrom {
 
     /// Inserts or replaces the optical medium, raising `UNIT ATTENTION` for the next guest command.
     pub fn insert_media(&mut self, backend: Box<dyn BlockBackend>) {
+        let had_media = self.backend.is_some();
         self.backend = Some(backend);
         self.unit_attention = true;
         self.guest_ejected = false;
+        self.pending_media_event = if had_media {
+            media_event::MEDIA_CHANGED
+        } else {
+            media_event::NEW_MEDIA
+        };
     }
 
     /// Ejects any inserted optical medium from the host side (bypasses guest tray lock).
     pub fn eject_media(&mut self) {
         if self.backend.take().is_some() {
             self.unit_attention = true;
+            self.pending_media_event = media_event::MEDIA_REMOVAL;
         }
         self.prevent_removal = false;
     }
@@ -191,6 +208,7 @@ impl AtapiCdrom {
     /// Resets the drive and loads the standard ATAPI reset signature (`0x14`/`0xEB`).
     pub fn reset(&mut self, dev_index: u8) {
         self.clear_transfer();
+        self.pending_media_event = media_event::NO_CHANGE;
         self.prevent_removal = false;
         self.sense_key = sense::NO_SENSE;
         self.asc = 0;
@@ -451,6 +469,7 @@ impl AtapiCdrom {
                     } else {
                         if self.backend.take().is_some() {
                             self.guest_ejected = true;
+                            self.pending_media_event = media_event::NO_CHANGE;
                         }
                         self.finish_packet_ok();
                     }
@@ -531,6 +550,8 @@ impl AtapiCdrom {
                 buf.truncate(alloc);
                 self.start_data_in(buf);
             }
+            // READ CD
+            0xBE => self.cmd_read_cd(&cdb),
             _ => self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x20, 0x00),
         }
     }
@@ -566,6 +587,131 @@ impl AtapiCdrom {
         }
         self.io_ops = self.io_ops.saturating_add(1);
         self.start_data_in(buf);
+    }
+
+    fn cmd_read_cd(&mut self, cdb: &[u8; 12]) {
+        let Some(total) = self.total_sectors() else {
+            self.fail_check_condition(sense::NOT_READY, 0x3A, 0x00);
+            return;
+        };
+        let expected_type = (cdb[1] >> 2) & 0x07;
+        match expected_type {
+            // All types (0) or Mode 1 (2) match an ISO-9660 / HFS Mode 1 data disc.
+            0 | 2 => {}
+            // Audio / Mode 2 sector types do not match a Mode 1 data track.
+            1 | 3 | 4 | 5 => {
+                self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x64, 0x00);
+                return;
+            }
+            _ => {
+                self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x24, 0x00);
+                return;
+            }
+        }
+
+        let lba = u64::from(u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]));
+        let blocks = (u32::from(cdb[6]) << 16) | (u32::from(cdb[7]) << 8) | u32::from(cdb[8]);
+        let flags = cdb[9];
+        let subch = cdb[10] & 0x07;
+
+        let include_sync = (flags & 0x80) != 0;
+        let header_code = (flags >> 5) & 0x03;
+        let include_header = matches!(header_code, 1 | 3);
+        let include_user = (flags & 0x10) != 0;
+        let include_edc_ecc = (flags & 0x08) != 0;
+        let c2_bytes = match (flags >> 1) & 0x03 {
+            0 => 0usize,
+            1 => 294,
+            2 => 296,
+            _ => {
+                self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x24, 0x00);
+                return;
+            }
+        };
+        let subch_bytes = match subch {
+            0 => 0usize,
+            1 | 4 => 96,
+            2 => 16,
+            _ => {
+                self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x24, 0x00);
+                return;
+            }
+        };
+
+        if blocks == 0 {
+            self.finish_packet_ok();
+            return;
+        }
+        let end = lba.saturating_add(u64::from(blocks));
+        if end > total {
+            self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x21, 0x00);
+            return;
+        }
+
+        let sector_stride = (if include_sync { 12 } else { 0 })
+            + (if include_header { 4 } else { 0 })
+            + (if include_user { ATAPI_SECTOR_SIZE } else { 0 })
+            + (if include_edc_ecc { 288 } else { 0 })
+            + c2_bytes
+            + subch_bytes;
+        if sector_stride == 0 {
+            self.finish_packet_ok();
+            return;
+        }
+
+        let Some(total_bytes) = (blocks as usize).checked_mul(sector_stride) else {
+            self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x21, 0x00);
+            return;
+        };
+        if total_bytes > MAX_READ_TRANSFER_BYTES {
+            self.fail_check_condition(sense::ILLEGAL_REQUEST, 0x21, 0x00);
+            return;
+        }
+
+        let user_data = if include_user {
+            let byte_len = (blocks as usize) * ATAPI_SECTOR_SIZE;
+            let mut raw = vec![0u8; byte_len];
+            let Some(ref mut backend) = self.backend else {
+                self.fail_check_condition(sense::NOT_READY, 0x3A, 0x00);
+                return;
+            };
+            if backend
+                .read_at(lba * (ATAPI_SECTOR_SIZE as u64), &mut raw)
+                .is_err()
+            {
+                self.fail_check_condition(sense::MEDIUM_ERROR, 0x11, 0x00);
+                return;
+            }
+            raw
+        } else {
+            Vec::new()
+        };
+
+        const SYNC_PATTERN: [u8; 12] = [
+            0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
+        let mut out = Vec::with_capacity(total_bytes);
+        for idx in 0..(blocks as usize) {
+            if include_sync {
+                out.extend_from_slice(&SYNC_PATTERN);
+            }
+            if include_header {
+                let cur_lba = lba.saturating_add(idx as u64).min(u64::from(u32::MAX)) as u32;
+                let [_, m, s, f] = lba_to_msf(cur_lba);
+                out.extend_from_slice(&[to_bcd(m), to_bcd(s), to_bcd(f), 0x01]);
+            }
+            if include_user {
+                let start = idx * ATAPI_SECTOR_SIZE;
+                out.extend_from_slice(&user_data[start..start + ATAPI_SECTOR_SIZE]);
+            }
+            let trailing_zeros = (if include_edc_ecc { 288 } else { 0 }) + c2_bytes + subch_bytes;
+            if trailing_zeros > 0 {
+                out.resize(out.len() + trailing_zeros, 0);
+            }
+        }
+
+        self.io_ops = self.io_ops.saturating_add(1);
+        self.start_data_in(out);
     }
 
     fn cmd_read_toc(&mut self, cdb: &[u8; 12]) {
@@ -690,8 +836,12 @@ impl AtapiCdrom {
         let mut buf = Vec::with_capacity(8);
         if media_requested {
             buf.extend_from_slice(&[0x00, 0x06, 0x04, 0x10]);
+            let event = self.pending_media_event;
+            if alloc >= 5 {
+                self.pending_media_event = media_event::NO_CHANGE;
+            }
             let media_status = if self.backend.is_some() { 0x02 } else { 0x00 };
-            buf.extend_from_slice(&[0x00, media_status, 0x00, 0x00]);
+            buf.extend_from_slice(&[event, media_status, 0x00, 0x00]);
         } else {
             buf.extend_from_slice(&[0x00, 0x02, 0x80, 0x10]);
         }
@@ -874,6 +1024,7 @@ impl Snapshotable for AtapiCdrom {
         self.asc = reader.read_u8()?;
         self.ascq = reader.read_u8()?;
         self.unit_attention = reader.read_bool()?;
+        self.pending_media_event = media_event::NO_CHANGE;
         self.prevent_removal = reader.read_bool()?;
         self.guest_ejected = reader.read_bool()?;
         self.irq_pending = reader.read_bool()?;
@@ -897,6 +1048,11 @@ const fn lba_to_msf(lba: u32) -> [u8; 4] {
     let mins_raw = secs_total / 60;
     let m = if mins_raw > 99 { 99 } else { mins_raw as u8 };
     [0, m, s, f]
+}
+
+const fn to_bcd(val: u8) -> u8 {
+    let clamped = if val > 99 { 99 } else { val };
+    ((clamped / 10) << 4) | (clamped % 10)
 }
 
 fn push_toc_addr(buf: &mut Vec<u8>, lba: u32, msf: bool) {
@@ -1095,5 +1251,122 @@ mod tests {
         assert_eq!(id.len(), 512);
         assert_eq!(cd.task_file().status, status::DRDY | status::DSC);
         assert!(!cd.irq_pending());
+    }
+
+    #[test]
+    fn read_cd_mode1_raw_and_user_data() {
+        let mut raw = vec![0u8; 3 * ATAPI_SECTOR_SIZE];
+        for (idx, b) in raw.iter_mut().enumerate() {
+            *b = ((idx * 13) ^ 0x5A) as u8;
+        }
+        let mut cd = AtapiCdrom::new(Some(Box::new(MemoryBlock::from_bytes(
+            raw.clone(),
+            ATAPI_SECTOR_SIZE as u32,
+            true,
+        ))));
+
+        // READ CD (0xBE) with flags 0xF8 (Sync + Header + User Data + EDC/ECC) = 2352B/sector.
+        let mut cdb = [0u8; 12];
+        cdb[0] = 0xBE;
+        cdb[1] = 2 << 2; // Expected Sector Type = Mode 1
+        cdb[2..6].copy_from_slice(&1u32.to_be_bytes());
+        cdb[8] = 2; // 2 blocks
+        cdb[9] = 0xF8;
+        send_packet(&mut cd, cdb, false, 0xFFFE);
+        let data = drain_pio_packet(&mut cd);
+        assert_eq!(data.len(), 2 * 2352);
+        // Sync bytes
+        assert_eq!(
+            &data[0..12],
+            &[
+                0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
+            ]
+        );
+        // LBA 1 + 150 pregap = 151 frames = 00:02:01 in BCD + Mode 1 (0x01)
+        assert_eq!(&data[12..16], &[0x00, 0x02, 0x01, 0x01]);
+        assert_eq!(
+            &data[16..16 + ATAPI_SECTOR_SIZE],
+            &raw[ATAPI_SECTOR_SIZE..2 * ATAPI_SECTOR_SIZE]
+        );
+        assert!(data[16 + ATAPI_SECTOR_SIZE..2352].iter().all(|&b| b == 0));
+        // Second sector: LBA 2 -> 00:02:02 in BCD + Mode 1
+        assert_eq!(&data[2352 + 12..2352 + 16], &[0x00, 0x02, 0x02, 0x01]);
+        assert_eq!(
+            &data[2352 + 16..2352 + 16 + ATAPI_SECTOR_SIZE],
+            &raw[2 * ATAPI_SECTOR_SIZE..3 * ATAPI_SECTOR_SIZE]
+        );
+
+        // User-data-only READ CD (flags = 0x10) returns 2048 bytes/sector.
+        cdb[1] = 0; // Expected Sector Type = All
+        cdb[2..6].copy_from_slice(&0u32.to_be_bytes());
+        cdb[8] = 1;
+        cdb[9] = 0x10;
+        send_packet(&mut cd, cdb, false, 0xFFFE);
+        let user_only = drain_pio_packet(&mut cd);
+        assert_eq!(user_only, raw[..ATAPI_SECTOR_SIZE]);
+
+        // CD-DA expected sector type on Mode 1 disc fails with ILLEGAL MODE FOR THIS TRACK (0x64).
+        cdb[1] = 1 << 2;
+        send_packet(&mut cd, cdb, false, 0xFFFE);
+        assert_ne!(cd.task_file().status & status::ERR, 0);
+        assert_eq!(cd.task_file().error >> 4, sense::ILLEGAL_REQUEST);
+        let mut rs = [0u8; 12];
+        rs[0] = 0x03;
+        rs[4] = 18;
+        send_packet(&mut cd, rs, false, 0xFFFE);
+        let sense_bytes = drain_pio_packet(&mut cd);
+        assert_eq!(sense_bytes[12], 0x64);
+    }
+
+    #[test]
+    fn get_event_status_notification_tracks_media_lifecycle() {
+        let mut cd = AtapiCdrom::new(None);
+        let mut gesn = [0u8; 12];
+        gesn[0] = 0x4A;
+        gesn[1] = 0x01; // Polled (IMMD = 1)
+        gesn[4] = 0x10; // Media class
+        gesn[8] = 8;
+
+        // Empty tray, no event.
+        send_packet(&mut cd, gesn, false, 0xFFFE);
+        let resp = drain_pio_packet(&mut cd);
+        assert_eq!(resp, vec![0x00, 0x06, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00]);
+
+        // Insert disc -> NewMedia (0x02), MediaPresent (0x02); second poll clears to NoChange.
+        cd.insert_media(Box::new(MemoryBlock::new(
+            ATAPI_SECTOR_SIZE,
+            ATAPI_SECTOR_SIZE as u32,
+            true,
+        )));
+        send_packet(&mut cd, gesn, false, 0xFFFE);
+        assert_eq!(
+            drain_pio_packet(&mut cd),
+            vec![0x00, 0x06, 0x04, 0x10, 0x02, 0x02, 0x00, 0x00]
+        );
+        send_packet(&mut cd, gesn, false, 0xFFFE);
+        assert_eq!(
+            drain_pio_packet(&mut cd),
+            vec![0x00, 0x06, 0x04, 0x10, 0x00, 0x02, 0x00, 0x00]
+        );
+
+        // Replace disc directly -> MediaChanged (0x04).
+        cd.insert_media(Box::new(MemoryBlock::new(
+            2 * ATAPI_SECTOR_SIZE,
+            ATAPI_SECTOR_SIZE as u32,
+            true,
+        )));
+        send_packet(&mut cd, gesn, false, 0xFFFE);
+        assert_eq!(
+            drain_pio_packet(&mut cd),
+            vec![0x00, 0x06, 0x04, 0x10, 0x04, 0x02, 0x00, 0x00]
+        );
+
+        // Host eject -> MediaRemoval (0x03), MediaPresent cleared.
+        cd.eject_media();
+        send_packet(&mut cd, gesn, false, 0xFFFE);
+        assert_eq!(
+            drain_pio_packet(&mut cd),
+            vec![0x00, 0x06, 0x04, 0x10, 0x03, 0x00, 0x00, 0x00]
+        );
     }
 }
