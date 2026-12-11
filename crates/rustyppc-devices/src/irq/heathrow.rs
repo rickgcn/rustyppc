@@ -56,13 +56,24 @@ pub mod line {
     pub const BMAC: IrqId = IrqId(42);
 }
 
-/// Default level-triggered bitmasks for Heathrow (`IRQ 12..=31` in low bank, `IRQ 34..=63` in high bank).
+/// Default level-triggered bitmasks for Apple Heathrow (`IRQ 20..=28` in low bank, none in high bank).
 ///
-/// Low IRQs `0..=11` and high IRQs `32..=33` (`BMAC_TX`/`BMAC_RX`) correspond to internal
-/// DBDMA/edge sources; device and PCI lines `12..=31` and `34..=63` are level-sensitive and
-/// remain latched in `EVENTS` while their input wire stays asserted.
-pub const DEFAULT_LEVEL_MASK_LOW: u32 = 0xFFFF_F000;
-pub const DEFAULT_LEVEL_MASK_HIGH: u32 = 0xFFFF_FFFC;
+/// Matches Apple Heathrow silicon and `OpenDarwin`'s `AppleHeathrow` interrupt controller:
+/// - External/PCI/video/media-bay lines `20..=28` (`0x1FF0_0000`) are level-sensitive and remain
+///   latched in `EVENTS` on per-bit `CLEAR` while their input wire stays asserted.
+/// - Internal `DBDMA` channels (`0..=11` and `32..=33`) are edge pulses that latch both `EVENTS`
+///   and `LEVELS` until cleared per-bit.
+/// - Onboard device lines (`12..=19`, `29..=31`, `34..=63`, such as `MESH`, `IDE0/1`, `SCC`,
+///   `AUDIO`, `VIA/Cuda`, `SWIM3`, and `BMAC`) reflect live wire state in `LEVELS` while latching
+///   rising `0 -> 1` edges in `EVENTS` until cleared via `CLEAR` (allowing deferred interrupt
+///   handlers to return before servicing the device).
+pub const DEFAULT_LEVEL_MASK_LOW: u32 = 0x1FF0_0000;
+pub const DEFAULT_LEVEL_MASK_HIGH: u32 = 0x0000_0000;
+
+/// Default `DBDMA` pulse-latch bitmasks (`IRQ 0..=11` in low bank, `IRQ 32..=33` in high bank)
+/// whose pulses latch into both `EVENTS` and `LEVELS` until cleared per-bit.
+const DEFAULT_PULSE_LEVEL_MASK_LOW: u32 = 0x0000_0FFF;
+const DEFAULT_PULSE_LEVEL_MASK_HIGH: u32 = 0x0000_0003;
 
 #[derive(Debug)]
 struct IrqBank {
@@ -70,15 +81,17 @@ struct IrqBank {
     mask: AtomicU32,
     levels: AtomicU32,
     level_mask: u32,
+    pulse_level_mask: u32,
 }
 
 impl IrqBank {
-    const fn new(level_mask: u32) -> Self {
+    const fn new(level_mask: u32, pulse_level_mask: u32) -> Self {
         Self {
             events: AtomicU32::new(0),
             mask: AtomicU32::new(0),
             levels: AtomicU32::new(0),
             level_mask,
+            pulse_level_mask,
         }
     }
 
@@ -97,13 +110,27 @@ impl IrqBank {
     }
 
     fn pulse(&self, bit: u32) {
-        // On Apple Heathrow, edge/DBDMA interrupt latches (IRQ 0..=11) are visible in both
+        // On Apple Heathrow, edge/DBDMA interrupt latches (IRQ 0..=11, 32..=33) are visible in both
         // `EVENTS` and `LEVELS` until explicitly acknowledged via a per-bit `CLEAR` write;
         // Classic Mac OS's `heathrow-ata` driver polls `LOW_LEVELS` for DBDMA completion.
-        if (self.level_mask & bit) == 0 {
+        if (self.pulse_level_mask & bit) != 0 {
             self.levels.fetch_or(bit, Ordering::AcqRel);
         }
         self.events.fetch_or(bit, Ordering::AcqRel);
+    }
+
+    fn write_mask(&self, val: u32) -> u32 {
+        let prev = self.mask.swap(val, Ordering::AcqRel);
+        let newly_enabled_levels =
+            (val & !prev) & self.level_mask & self.levels.load(Ordering::Acquire);
+        if newly_enabled_levels != 0 {
+            self.events.fetch_or(newly_enabled_levels, Ordering::AcqRel);
+        }
+        prev
+    }
+
+    fn masked_events(&self) -> u32 {
+        self.events.load(Ordering::Acquire) & self.mask.load(Ordering::Acquire)
     }
 
     fn clear_events(&self, w1c: u32) {
@@ -114,9 +141,9 @@ impl IrqBank {
             self.events.store(0, Ordering::Release);
             return;
         }
-        let edge_clear = w1c & !self.level_mask;
-        if edge_clear != 0 {
-            self.levels.fetch_and(!edge_clear, Ordering::AcqRel);
+        let pulse_clear = w1c & self.pulse_level_mask;
+        if pulse_clear != 0 {
+            self.levels.fetch_and(!pulse_clear, Ordering::AcqRel);
         }
         let levels = self.levels.load(Ordering::Acquire) & self.level_mask;
         let _ = self
@@ -192,8 +219,14 @@ impl HeathrowIrq {
 
     pub const fn with_level_masks(level_mask_low: u32, level_mask_high: u32) -> Self {
         Self {
-            low: IrqBank::new(level_mask_low),
-            high: IrqBank::new(level_mask_high),
+            low: IrqBank::new(
+                level_mask_low,
+                DEFAULT_PULSE_LEVEL_MASK_LOW & !level_mask_low,
+            ),
+            high: IrqBank::new(
+                level_mask_high,
+                DEFAULT_PULSE_LEVEL_MASK_HIGH & !level_mask_high,
+            ),
             any_pending: AtomicBool::new(false),
             clock_ns: AtomicU64::new(0),
             trace: OnceLock::new(),
@@ -224,11 +257,11 @@ impl HeathrowIrq {
             return Err(BusFault::TransferError);
         }
         let val = match offset {
-            0x10 => self.high.events.load(Ordering::Acquire),
+            0x10 => self.high.masked_events(),
             0x14 => self.high.mask.load(Ordering::Acquire),
             0x18 => 0,
             0x1C => self.high.levels.load(Ordering::Acquire),
-            0x20 => self.low.events.load(Ordering::Acquire),
+            0x20 => self.low.masked_events(),
             0x24 => self.low.mask.load(Ordering::Acquire),
             0x28 => 0,
             0x2C => self.low.levels.load(Ordering::Acquire),
@@ -246,7 +279,7 @@ impl HeathrowIrq {
         match offset {
             0x10 | 0x1C | 0x20 | 0x2C => Ok(()), // Events and Levels are read-only.
             0x14 => {
-                let prev = self.high.mask.swap(val, Ordering::AcqRel);
+                let prev = self.high.write_mask(val);
                 self.refresh_pending();
                 if prev != val
                     && let Some(trace) = self.trace.get()
@@ -268,7 +301,7 @@ impl HeathrowIrq {
                 Ok(())
             }
             0x24 => {
-                let prev = self.low.mask.swap(val, Ordering::AcqRel);
+                let prev = self.low.write_mask(val);
                 self.refresh_pending();
                 if prev != val
                     && let Some(trace) = self.trace.get()
@@ -407,58 +440,78 @@ mod tests {
     fn level_and_edge_irqs_mask_and_w1c_clear_behave_accurately() {
         let mut pic = HeathrowIrq::new();
 
-        // Raise level-triggered VIA_CUDA (IRQ 18) while masked -> not pending on CPU yet.
-        pic.raise(line::VIA_CUDA);
+        // Raise level-triggered ATI_VIDEO (IRQ 22, in 0x1FF0_0000) while masked:
+        // LEVELS shows the live wire, while masked EVENTS and CPU INT# remain 0.
+        pic.raise(line::ATI_VIDEO);
         assert!(!pic.is_pending_for(CpuId(0)));
-        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 1 << 18);
-        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 18);
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 22);
 
-        // Enable IRQ 18 in low mask (0x24) -> CPU INT# asserts.
-        pic.write_reg(0x24, AccessSize::U32, 1 << 18).unwrap();
+        // Enable IRQ 22 in low mask (0x24) -> EVENTS exposes it and CPU INT# asserts.
+        pic.write_reg(0x24, AccessSize::U32, 1 << 22).unwrap();
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 1 << 22);
         assert!(pic.is_pending_for(CpuId(0)));
         assert!(!pic.is_pending_for(CpuId(1)));
-        assert_eq!(pic.acknowledge(CpuId(0)), Some(line::VIA_CUDA));
+        assert_eq!(pic.acknowledge(CpuId(0)), Some(line::ATI_VIDEO));
 
-        // Writing CLEAR while level line is still high keeps event asserted.
-        pic.write_reg(0x28, AccessSize::U32, 1 << 18).unwrap();
+        // Writing per-bit CLEAR while level line (20..=28) is still high keeps event asserted.
+        pic.write_reg(0x28, AccessSize::U32, 1 << 22).unwrap();
         assert!(pic.is_pending_for(CpuId(0)));
 
-        // Lowering level line deasserts IRQ 18 cleanly.
-        pic.lower(line::VIA_CUDA);
+        // Masking IRQ 22 deasserts CPU INT# and hides it from EVENTS; re-enabling while
+        // the wire is still asserted re-latches EVENTS immediately.
+        pic.write_reg(0x24, AccessSize::U32, 0).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
+        pic.write_reg(0x24, AccessSize::U32, 1 << 22).unwrap();
+        assert!(pic.is_pending_for(CpuId(0)));
 
-        // Pulse edge-triggered IRQ 2 (DBDMA) -> stays latched until CLEAR is written.
+        // Lowering level line deasserts IRQ 22 cleanly.
+        pic.lower(line::ATI_VIDEO);
+        assert!(!pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 0);
+
+        // Pulse edge-triggered DBDMA IRQ 2 -> latches both EVENTS and LEVELS until CLEAR.
         pic.pulse(IrqId(2));
         pic.write_reg(0x24, AccessSize::U32, 1 << 2).unwrap();
         assert!(pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 1 << 2);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 2);
         pic.write_reg(0x28, AccessSize::U32, 1 << 2).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 0);
 
-        // High bank IRQ 42 (BMAC -> bit 10 in high bank 0x10..0x1C).
+        // High bank IRQ 42 (BMAC -> bit 10 in high bank 0x10..0x1C) is edge-latched in Heathrow:
+        // per-bit CLEAR clears EVENTS while preserving live LEVELS until device lowers its wire.
         pic.raise(line::BMAC);
         pic.write_reg(0x14, AccessSize::U32, 1 << 10).unwrap();
         assert!(pic.is_pending_for(CpuId(0)));
         assert_eq!(pic.acknowledge(CpuId(0)), Some(line::BMAC));
-        pic.lower(line::BMAC);
+        pic.write_reg(0x18, AccessSize::U32, 1 << 10).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
+        assert_eq!(pic.read_reg(0x10, AccessSize::U32).unwrap(), 0);
+        assert_eq!(pic.read_reg(0x1C, AccessSize::U32).unwrap(), 1 << 10);
+        pic.lower(line::BMAC);
+        assert_eq!(pic.read_reg(0x1C, AccessSize::U32).unwrap(), 0);
     }
 
     #[test]
     fn int_mclr_rising_edge_and_edge_level_latch_behave_accurately() {
         let pic = HeathrowIrq::new();
 
-        // Raise level-triggered IDE0 (IRQ 13) and unmask it.
+        // Raise onboard edge-latched IDE0 (IRQ 13) and unmask it.
         pic.raise(line::IDE0);
         pic.write_reg(0x24, AccessSize::U32, 1 << 13).unwrap();
         assert!(pic.is_pending_for(CpuId(0)));
 
-        // Master clear (bit 31, INT_MCLR) clears EVENTS and CPU INT# while keeping LEVELS set.
-        pic.write_reg(0x28, AccessSize::U32, 0x8000_0000).unwrap();
+        // Per-bit CLEAR clears EVENTS and CPU INT# even while IDE0 wire remains high in LEVELS
+        // (matching AppleHeathrow::handleInterrupt deferring work to IOWorkLoop).
+        pic.write_reg(0x28, AccessSize::U32, 0x1FF0_2000).unwrap();
         assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
         assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 13);
         assert!(!pic.is_pending_for(CpuId(0)));
 
-        // Re-asserting an already-high level line does not re-latch EVENTS until a 0->1 edge.
+        // Re-asserting an already-high wire does not re-latch EVENTS until a 0->1 rising edge.
         pic.raise(line::IDE0);
         assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
         assert!(!pic.is_pending_for(CpuId(0)));
@@ -466,9 +519,16 @@ mod tests {
         pic.raise(line::IDE0);
         assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 1 << 13);
         assert!(pic.is_pending_for(CpuId(0)));
+
+        // Master clear (bit 31, INT_MCLR) also clears EVENTS while preserving LEVELS.
+        pic.write_reg(0x28, AccessSize::U32, 0x8000_0000).unwrap();
+        assert_eq!(pic.read_reg(0x20, AccessSize::U32).unwrap(), 0);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap(), 1 << 13);
+        assert!(!pic.is_pending_for(CpuId(0)));
         pic.lower(line::IDE0);
 
-        // Edge/DBDMA pulse (IRQ 2) latches both EVENTS and LEVELS until cleared per-bit.
+        // Edge/DBDMA pulse (IRQ 2) latches both EVENTS (once unmasked) and LEVELS until cleared.
+        pic.write_reg(0x24, AccessSize::U32, 1 << 2).unwrap();
         pic.pulse(IrqId(2));
         assert_eq!(
             pic.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 2),

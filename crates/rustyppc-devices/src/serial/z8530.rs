@@ -670,8 +670,16 @@ mod tests {
             .unwrap();
         assert!(pic.is_pending_for(CpuId(0)));
 
-        // Reset Tx Int Pending via WR0 command 0b101 (0x28).
+        // Reset Tx Int Pending via WR0 command 0b101 (0x28) lowers SCC_A wire (LEVELS bit 15 -> 0).
         scc.write_control(Channel::A, 0x28);
+        assert_eq!(
+            pic.read_reg(0x2C, rustyppc_core::endian::AccessSize::U32)
+                .unwrap()
+                & (1 << 15),
+            0
+        );
+        pic.write_reg(0x28, rustyppc_core::endian::AccessSize::U32, 1 << 15)
+            .unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
 
         // Feed host RX input and verify RR0[RX_AVAIL], IRQ assertion, and data readback.
@@ -683,6 +691,14 @@ mod tests {
         assert_eq!(scc.read_data(Channel::A), b's');
         assert_eq!(scc.read_data(Channel::A), b'\r');
         assert_eq!(scc.read_control(Channel::A) & RR0_RX_AVAIL, 0);
+        assert_eq!(
+            pic.read_reg(0x2C, rustyppc_core::endian::AccessSize::U32)
+                .unwrap()
+                & (1 << 15),
+            0
+        );
+        pic.write_reg(0x28, rustyppc_core::endian::AccessSize::U32, 1 << 15)
+            .unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
 
         // ESCC WR7' extended read: enable WR15[0], set WR7'[6], write WR4=0x44, read back RR4.

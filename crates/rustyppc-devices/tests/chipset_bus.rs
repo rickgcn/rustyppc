@@ -407,6 +407,8 @@ fn grackle_pci_enum_heathrow_subdevices_irq_and_snapshot_roundtrip() {
         heathrow_read_u8(&mut pci_mem, offset::ESCC_START + 0x30),
         b'!'
     );
+    assert_eq!(heathrow_read_le32(&mut pci_mem, 0x2C) & (1 << 15), 0);
+    heathrow_write_le32(&mut pci_mem, 0x28, 1 << 15);
     assert!(!irq.is_pending_for(CpuId(0)));
 
     // 5. VIA1 (512-byte stride at 0x16000) + Cuda PRAM, RTC, and PowerOff.
@@ -591,6 +593,12 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
         offset::IDE0_START + ide_reg::DEVICE_HEAD,
         0x00,
     );
+    // Enable IDE0/IDE1 and their DBDMA IRQs (2, 3, 13, 14) in Heathrow low mask.
+    heathrow_write_le32(
+        &mut pci_mem,
+        0x24,
+        (1 << 2) | (1 << 3) | (1 << 13) | (1 << 14),
+    );
     heathrow_write_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD, 0xEC);
     // Completion is deferred over virtual time (no synchronous IRQ before the deadline).
     assert_eq!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
@@ -601,11 +609,13 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
     advance_ide(&grackle, &mut now);
     // Heathrow IRQ 13 (IDE0) is latched in EVENTS low bank once the command latency elapses.
     assert_ne!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
-    // Reading Status clears IDE0 IRQ line.
+    // Reading Status lowers IDE0's IRQ wire (LEVELS bit 13 -> 0); per-bit CLEAR clears EVENTS.
     assert_eq!(
         heathrow_read_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD),
         0x58
     );
+    assert_eq!(heathrow_read_le32(&mut pci_mem, 0x2C) & (1 << 13), 0);
+    heathrow_write_le32(&mut pci_mem, 0x28, 1 << 13);
     assert_eq!(heathrow_read_le32(&mut pci_mem, 0x20) & (1 << 13), 0);
 
     // Read 256 16-bit LE words via 60x lhbrx-style byte-swapped U16 reads.
@@ -667,7 +677,7 @@ fn heathrow_ide0_ata_and_ide1_atapi_pio_and_dbdma_over_grackle() {
     let ev_low = heathrow_read_le32(&mut pci_mem, 0x20);
     assert_ne!(ev_low & (1 << 2), 0);
     assert_ne!(ev_low & (1 << 13), 0);
-    heathrow_write_le32(&mut pci_mem, 0x28, 1 << 2);
+    heathrow_write_le32(&mut pci_mem, 0x28, (1 << 2) | (1 << 13));
     let _ = heathrow_read_u8(&mut pci_mem, offset::IDE0_START + ide_reg::STATUS_CMD);
 
     // Read those 2 sectors back via READ DMA into 0x3000.

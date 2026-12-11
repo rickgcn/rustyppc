@@ -1271,6 +1271,7 @@ mod tests {
         assert_eq!(sink.0.lock().unwrap()[1].1[0], 2560);
         assert_eq!(sink.0.lock().unwrap()[1].1[1], -2560);
         // Descriptor completed -> IRQ 8 fired and STOP cleared the audio deadline.
+        irq.write_reg(0x24, AccessSize::U32, 1 << 8).unwrap();
         assert_ne!(irq.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 8), 0);
         assert_eq!(heathrow.next_deadline(d2), None);
     }
@@ -1394,6 +1395,7 @@ mod tests {
         ram.read_bytes(PhysAddr::from_u32(0x0800), &mut tag)
             .unwrap();
         assert_eq!(u32::from_le_bytes(tag), 0xCAFE_BABE);
+        irq.write_reg(0x24, AccessSize::U32, 1 << 8).unwrap();
         assert_ne!(irq.read_reg(0x20, AccessSize::U32).unwrap() & (1 << 8), 0);
 
         // FRAME_COUNT incremented by all 512 stereo frames.
@@ -1880,6 +1882,8 @@ mod tests {
         assert_eq!(u16::from_be_bytes([rx_buf[64], rx_buf[65]]), 64);
 
         // High-bank DBDMA edge IRQs 32 (TX) and 33 (RX) are both latched in EVENTS & LEVELS.
+        irq.write_reg(0x14, AccessSize::U32, (1 << 0) | (1 << 1))
+            .unwrap();
         let high_events = irq.read_reg(0x10, AccessSize::U32).unwrap() as u32;
         assert_ne!(high_events & (1 << 0), 0); // IRQ 32 BMAC_TX_DMA
         assert_ne!(high_events & (1 << 1), 0); // IRQ 33 BMAC_RX_DMA
@@ -1956,6 +1960,7 @@ mod tests {
         assert_eq!(&dst, b"FLOPPY01");
 
         // DBDMA Ch 1 IRQ (IRQ 1) latched in low bank EVENTS.
+        irq.write_reg(0x24, AccessSize::U32, 1 << 1).unwrap();
         let low_events = irq.read_reg(0x20, AccessSize::U32).unwrap() as u32;
         assert_ne!(low_events & (1 << 1), 0);
         assert_eq!(heathrow.swim3_handle().lock().unwrap().io_ops(), 1);

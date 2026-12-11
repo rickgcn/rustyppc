@@ -531,9 +531,11 @@ mod tests {
         assert_eq!(via.read_reg(reg::IFR, deadline), irq_bit::ANY | irq_bit::T1);
         assert!(pic.is_pending_for(CpuId(0)));
 
-        // Reading T1C-L clears IFR[6] and lowers IRQ 18.
+        // Reading T1C-L clears IFR[6] and lowers the VIA IRQ 18 wire (LEVELS bit 18 -> 0).
         let _ = via.read_reg(reg::T1C_L, deadline);
         assert_eq!(via.read_reg(reg::IFR, deadline), 0);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << 18), 0);
+        pic.write_reg(0x28, AccessSize::U32, 1 << 18).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
 
         // Free-run mode reloads automatically and fires again on the next period.
@@ -544,6 +546,8 @@ mod tests {
         via.tick(d1);
         assert!(pic.is_pending_for(CpuId(0)));
         via.write_reg(reg::IFR, irq_bit::T1, d1);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << 18), 0);
+        pic.write_reg(0x28, AccessSize::U32, 1 << 18).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
 
         let d2 = via.next_deadline(d1).expect("free-run deadline 2");
@@ -551,9 +555,11 @@ mod tests {
         via.tick(d2);
         assert!(pic.is_pending_for(CpuId(0)));
 
-        // Clear T1 enable via IER (bit 7 = 0 -> clear).
+        // Clear T1 enable via IER (bit 7 = 0 -> clear) lowers the VIA IRQ 18 wire.
         via.write_reg(reg::IER, irq_bit::T1, d2);
         assert_eq!(via.read_reg(reg::IER, d2), irq_bit::ANY);
+        assert_eq!(pic.read_reg(0x2C, AccessSize::U32).unwrap() & (1 << 18), 0);
+        pic.write_reg(0x28, AccessSize::U32, 1 << 18).unwrap();
         assert!(!pic.is_pending_for(CpuId(0)));
     }
 
