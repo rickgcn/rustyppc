@@ -5,6 +5,7 @@
 //! MMIO, soft-float, and self-modifying-code edge cases back to the reference interpreter in
 //! [`rustyppc_cpu`] so architectural state and cycle accounting stay bit-exact.
 pub mod arena;
+pub mod cache;
 pub mod compiler;
 pub mod context;
 pub mod helpers;
