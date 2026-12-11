@@ -27,6 +27,7 @@ use rustyppc_vmm::handle::VmHandle;
 use rustyppc_vmm::manager::Vmm;
 use rustyppc_vmm::net::switch::{PortId, SwitchInfo};
 use rustyppc_vmm::protocol::{IdlePolicy, VmId, VmOptions, VmTelemetry, VmmEvent};
+use rustyppc_vmm::rtc::{RtcClockMode, current_mac_epoch_secs};
 use rustyppc_vmm::snapshot::SnapshotBlob;
 use rustyppc_vmm::state::VmState;
 
@@ -761,6 +762,8 @@ impl VmRuntime {
         if let Some(bytes) = read_optional_bytes(&lib.pram_path(&profile.slug), "PRAM")? {
             resources = resources.with_pram(bytes);
         }
+        let rtc_mode = RtcClockMode::parse(&profile.hardware.rtc_clock).unwrap_or_default();
+        resources = resources.with_rtc(current_mac_epoch_secs(rtc_mode));
 
         let serial_console = match profile.devices.serial_a.backend {
             SerialBackendKind::None => None,

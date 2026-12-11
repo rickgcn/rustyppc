@@ -24,6 +24,7 @@ use rustyppc_vmm::net::nat::{
     DEFAULT_PREFIX_LEN, NatConfig,
 };
 use rustyppc_vmm::net::switch::{SwitchConfig, SwitchMode};
+use rustyppc_vmm::rtc::RtcClockMode;
 use serde::{Deserialize, Serialize};
 
 use crate::core::dock::DockLayoutState;
@@ -396,6 +397,7 @@ pub struct HardwareSection {
     pub cpu_model: String,
     pub cpu_clock_mhz: Option<u32>,
     pub cpu_engine: String,
+    pub rtc_clock: String,
     pub cpu_count: u16,
     pub dimm_mib: Vec<u32>,
     pub slots: Vec<StoredSlotAttachment>,
@@ -408,6 +410,7 @@ impl Default for HardwareSection {
             cpu_model: String::new(),
             cpu_clock_mhz: None,
             cpu_engine: CpuEngine::default().as_str().to_owned(),
+            rtc_clock: RtcClockMode::default().as_str().to_owned(),
             cpu_count: 1,
             dimm_mib: vec![128],
             slots: Vec::new(),

@@ -2379,6 +2379,13 @@ impl AppController {
                     "jit".to_owned()
                 };
             }
+            (FieldId::RtcClock, FieldValue::Index(idx)) => {
+                st.profile.hardware.rtc_clock = if idx == 1 {
+                    "local".to_owned()
+                } else {
+                    "utc".to_owned()
+                };
+            }
             (FieldId::DimmSlots, FieldValue::DimmSlot { slot, mib }) => {
                 if let Some(desc) = catalog.get(&st.profile.hardware.machine_id)
                     && slot < desc.memory.dimm_slots

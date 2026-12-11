@@ -53,6 +53,7 @@ pub enum FieldId {
     CpuModel,
     CpuClockMhz,
     CpuEngine,
+    RtcClock,
     DimmSlots,
     RomPath,
     ScaleMode,
@@ -920,6 +921,28 @@ pub fn build_settings_sections(
                         },
                     ],
                     selected: engine_sel,
+                },
+            });
+            let rtc_sel = usize::from(draft.hardware.rtc_clock.eq_ignore_ascii_case("local"));
+            cpu_fields.push(FormField {
+                id: FieldId::RtcClock,
+                label: "RTC Time",
+                help: "",
+                enabled: hw_enabled,
+                kind: FieldKind::Select {
+                    options: vec![
+                        SelectOption {
+                            value: "utc".to_owned(),
+                            label: "Host UTC".to_owned(),
+                            subtitle: None,
+                        },
+                        SelectOption {
+                            value: "local".to_owned(),
+                            label: "Host Local Time".to_owned(),
+                            subtitle: None,
+                        },
+                    ],
+                    selected: rtc_sel,
                 },
             });
 
