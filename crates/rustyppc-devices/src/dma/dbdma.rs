@@ -424,9 +424,10 @@ impl DbdmaChannel {
 
     /// Completes any pending software `FLUSH` request without advancing descriptors.
     ///
-    /// When a partial stream descriptor transfer is in flight (`cur_offset > 0`), writes back
-    /// the remaining `resCount` and `xferStatus | FLUSH` before clearing `status::FLUSH`.
-    /// Returns `true` if a partial descriptor status writeback occurred.
+    /// Per `CHRPIO §15.4.3` and `§15.6`, asserting `FLUSH` on a running stream descriptor
+    /// (`INPUT_MORE`/`INPUT_LAST`/`OUTPUT_MORE`/`OUTPUT_LAST`) updates `resCount` and
+    /// `xferStatus | ACTIVE | FLUSH` in memory—even when zero bytes have transferred yet—before
+    /// clearing `ChannelStatus.FLUSH`. Returns `true` if a descriptor status writeback occurred.
     pub fn flush(&mut self, dma: &dyn DmaBus) -> bool {
         if (self.status & status::FLUSH) == 0 {
             return false;
@@ -434,12 +435,12 @@ impl DbdmaChannel {
         let mut wrote_back = false;
         if (self.status & status::RUN) != 0
             && (self.status & status::DEAD) == 0
+            && ((self.status & status::ACTIVE) != 0 || self.cur_offset > 0)
             && let Ok(desc) = self.fetch_descriptor(dma)
             && matches!(
                 desc.cmd,
                 cmd::INPUT_MORE | cmd::INPUT_LAST | cmd::OUTPUT_MORE | cmd::OUTPUT_LAST
             )
-            && self.cur_offset > 0
         {
             let res_count = desc.req_count.saturating_sub(self.cur_offset);
             let xfer = self.status | status::ACTIVE | status::FLUSH;
@@ -1773,5 +1774,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ch.status() & status::FLUSH, 0);
+    }
+
+    #[test]
+    fn flush_on_active_zero_byte_input_descriptor_writes_status_and_res_count() {
+        let ram = TestRam::new(0x1000);
+        // Arm an `INPUT_MORE` descriptor with reqCount = 0x0300 and cleared xferStatus/resCount.
+        ram.write_desc(0x0100, cmd::INPUT_MORE, 0, 0, 0, 0, 0x0300, 0x0400, 0);
+
+        let mut ch = DbdmaChannel::new(7, None, IrqId(7));
+        ch.write_reg(reg::COMMAND_PTR_LO, AccessSize::U32, 0x0100)
+            .unwrap();
+        ch.write_reg(
+            reg::CHANNEL_CONTROL,
+            AccessSize::U32,
+            ctrl_word(status::RUN, status::RUN),
+        )
+        .unwrap();
+
+        // Software asserts FLUSH before any device bytes arrive (`cur_offset == 0`).
+        ch.write_reg(
+            reg::CHANNEL_CONTROL,
+            AccessSize::U32,
+            ctrl_word(status::FLUSH, status::FLUSH),
+        )
+        .unwrap();
+        assert!(ch.flush(&ram));
+        assert_eq!(ch.status() & status::FLUSH, 0);
+
+        // Hardware must have written back `resCount = reqCount` and `xferStatus | ACTIVE | FLUSH`.
+        let (res_count, xfer_status) = ram.read_desc_status(0x0100);
+        assert_eq!(res_count, 0x0300);
+        assert_ne!(xfer_status & status::ACTIVE, 0);
+        assert_ne!(xfer_status & status::FLUSH, 0);
     }
 }
