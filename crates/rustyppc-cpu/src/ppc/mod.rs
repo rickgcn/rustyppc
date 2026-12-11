@@ -111,6 +111,65 @@ impl Ppc32Cpu {
         &mut self.state
     }
 
+    /// Returns mutable references to architectural state and the software TLB without flushing
+    /// cached translations (for JIT execution backends that maintain TLB coherence directly).
+    #[inline(always)]
+    pub fn jit_state_and_tlb_mut(&mut self) -> (&mut crate::ppc::state::Ppc32State, &mut SoftTlb) {
+        (&mut self.state, &mut self.tlb)
+    }
+
+    #[inline(always)]
+    pub fn tlb(&self) -> &SoftTlb {
+        &self.tlb
+    }
+
+    #[inline(always)]
+    pub fn tlb_mut(&mut self) -> &mut SoftTlb {
+        &mut self.tlb
+    }
+
+    /// Returns `true` when the next step must be handled by the reference single-step path due to
+    /// checkstop, pending asynchronous exceptions, low-power idle, `IABR`, or `MSR[SE|BE]` tracing.
+    #[inline(always)]
+    pub fn needs_interpreter_step<I: InterruptController + ?Sized>(&self, irq: &I) -> bool {
+        if self.checkstop {
+            return true;
+        }
+        if self.mcp_pending && (self.state.hid0 & HID0_EMCP) != 0 {
+            return true;
+        }
+        if (self.state.msr & msr::EE) != 0
+            && (self.smi_pending || self.state.dec_pending || irq.is_pending_for(self.id))
+        {
+            return true;
+        }
+        if (self.state.msr & msr::POW) != 0 && (self.state.hid0 & HID0_POWER_MODES) != 0 {
+            return true;
+        }
+        if (self.state.iabr & IABR_BE) != 0 {
+            return true;
+        }
+        (self.state.msr & (msr::SE | msr::BE)) != 0
+    }
+
+    /// Translates an instruction fetch address through the software TLB / MMU.
+    #[inline]
+    pub fn translate_fetch_phys<B: MemoryBus>(
+        &mut self,
+        ea: u32,
+        bus: &mut B,
+    ) -> Result<PhysAddr, Exception> {
+        self.tlb
+            .translate_fetch(&self.state, self.profile, ea, bus)
+            .map_err(crate::ppc::exec::translate_err_to_exc)
+    }
+
+    /// Delivers a synchronous exception using the core's normal exception and trace pipeline.
+    #[inline]
+    pub fn deliver_exception(&mut self, exc: Exception, resume_pc: u32) -> StepStatus {
+        self.deliver_and_retire(exc, resume_pc)
+    }
+
     pub fn is_checkstop(&self) -> bool {
         self.checkstop
     }

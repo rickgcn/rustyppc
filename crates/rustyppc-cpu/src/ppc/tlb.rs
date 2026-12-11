@@ -14,33 +14,36 @@ use crate::ppc::mmu::{self, AccessKind, TranslateError, Translation, Wimg};
 use crate::ppc::profile::Ppc32Profile;
 use crate::ppc::state::Ppc32State;
 
-const TLB_ENTRIES: usize = 512;
-const TLB_INDEX_MASK: usize = TLB_ENTRIES - 1;
+pub const TLB_ENTRIES: usize = 512;
+pub const TLB_INDEX_MASK: usize = TLB_ENTRIES - 1;
 const PAGE_OFFSET_MASK: u32 = 0x0FFF;
 const PAGE_BASE_MASK: u32 = !PAGE_OFFSET_MASK;
-const TAG_VALID: u32 = 1;
-const TAG_USER: u32 = 1 << 1;
+pub const TAG_VALID: u32 = 1;
+pub const TAG_USER: u32 = 1 << 1;
 const DABR_ENABLE_MASK: u32 = 0b11;
-const NO_DCBZ_LINE: u32 = u32::MAX;
+pub const NO_DCBZ_LINE: u32 = u32::MAX;
 const CACHE_LINE_MASK: u32 = !31;
 
+/// One direct-mapped 4 KiB software TLB entry with stable C layout for JIT fast-path lookups.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct TlbEntry {
+pub struct TlbEntry {
     /// `(ea & !0xFFF) | TAG_VALID | (PR ? TAG_USER : 0)`; `0` denotes an invalid slot.
-    tag: u32,
+    pub tag: u32,
     /// `(pa & !0xFFF) | (wimg.0 as u32)`.
-    pa_and_wimg: u32,
+    pub pa_and_wimg: u32,
 }
 
 /// Software translation cache split by access kind (`Fetch`, `Load`, `Store`), together with a
 /// single write-back `dcbz` line buffer for coalescing `dcbz -> stmw -> dcbst` bursts.
+#[repr(C)]
 #[derive(Clone)]
 pub struct SoftTlb {
-    itlb: [TlbEntry; TLB_ENTRIES],
-    dtlb_r: [TlbEntry; TLB_ENTRIES],
-    dtlb_w: [TlbEntry; TLB_ENTRIES],
-    dcbz_base_pa: u32,
-    dcbz_bytes: [u8; 32],
+    pub itlb: [TlbEntry; TLB_ENTRIES],
+    pub dtlb_r: [TlbEntry; TLB_ENTRIES],
+    pub dtlb_w: [TlbEntry; TLB_ENTRIES],
+    pub dcbz_base_pa: u32,
+    pub dcbz_bytes: [u8; 32],
 }
 
 impl Default for SoftTlb {

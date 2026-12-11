@@ -222,7 +222,7 @@ pub fn set_xer_ca(state: &mut Ppc32State, carry: bool) {
 }
 
 /// Encodes the architectural `DSISR` bits `15..=31` for an Alignment exception (`MPCFPE32B Table 6-14`).
-pub(crate) const fn alignment_dsisr(insn: Insn) -> u32 {
+pub const fn alignment_dsisr(insn: Insn) -> u32 {
     let w = insn.0;
     let reg_fields = (w >> 16) & 0x3FF; // bits 6..=15 -> DSISR[22..=31]
     if insn.opcd() == 31 {
@@ -400,14 +400,16 @@ pub fn store_u64<B: MemoryBus>(
     bus.write_u32(p_lo, val as u32).map_err(bus_fault_to_exc)
 }
 
-pub(crate) const fn translate_err_to_exc(err: TranslateError) -> Exception {
+/// Converts an MMU translation failure into the corresponding architectural exception.
+pub const fn translate_err_to_exc(err: TranslateError) -> Exception {
     match err {
         TranslateError::Exception(exc) => exc,
         TranslateError::Bus(fault) => bus_fault_to_exc(fault),
     }
 }
 
-pub(crate) const fn bus_fault_to_exc(fault: BusFault) -> Exception {
+/// Converts a physical bus fault into a Machine Check (`TEA`) exception.
+pub const fn bus_fault_to_exc(fault: BusFault) -> Exception {
     match fault {
         BusFault::TransferError | BusFault::Unmapped => Exception::MachineCheck {
             srr1_flags: mcheck_srr1::TEA,
