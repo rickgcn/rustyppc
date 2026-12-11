@@ -1,0 +1,19 @@
+[package]
+name = "rustyppc-jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-native = { workspace = true }
+rustyppc-core = { path = "../rustyppc-core" }
+rustyppc-cpu = { path = "../rustyppc-cpu" }
+
+[lints]
+workspace = true

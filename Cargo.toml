@@ -5,6 +5,7 @@ members = [
     "crates/rustyppc-cpu",
     "crates/rustyppc-debug",
     "crates/rustyppc-devices",
+    "crates/rustyppc-jit",
     "crates/rustyppc-machine",
     "crates/rustyppc-vmm",
     "crates/rustyppc-cli",
@@ -22,6 +23,11 @@ license = "BSD-3-Clause"
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18"
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
 directories = "6"
 embed-resource = "3"
 png = "0.18"
