@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  release:
+    name: Build & Draft Release (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace version
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Tag '$tag' must match vX.Y.Z or vX.Y.Z-prerelease"
+            exit 1
+          }
+          $tagVersion = $Matches[1]
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"') {
+            Write-Error "Failed to parse workspace.package.version from Cargo.toml"
+            exit 1
+          }
+          $cargoVersion = $Matches[1]
+          if ($tagVersion -ne $cargoVersion) {
+            Write-Error "Tag version '$tagVersion' does not match Cargo.toml version '$cargoVersion'"
+            exit 1
+          }
+          Write-Host "Verified tag $tag matches Cargo.toml version $cargoVersion"
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows GUI binary
+        run: cargo build --release --locked -p rustyppc-ui --bin rustyppc
+
+      - name: Package archive and checksum
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $archiveName = "rustyppc-$tag-x86_64-pc-windows-msvc.zip"
+          $stageDir = Join-Path $env:RUNNER_TEMP "release-stage"
+          $distDir = Join-Path $env:RUNNER_TEMP "release-dist"
+          New-Item -ItemType Directory -Force -Path $stageDir, $distDir | Out-Null
+
+          Copy-Item "target/release/rustyppc.exe" -Destination $stageDir
+          Copy-Item "LICENSE" -Destination $stageDir
+
+          $archivePath = Join-Path $distDir $archiveName
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $archivePath -Force
+
+          $hash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = Join-Path $distDir "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($checksumPath, "$hash  $archiveName`n")
+
+          "ARCHIVE_PATH=$archivePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CHECKSUM_PATH=$checksumPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $argsList = @(
+            "release", "create", $tag,
+            $env:ARCHIVE_PATH,
+            $env:CHECKSUM_PATH,
+            "--title", $tag,
+            "--draft",
+            "--verify-tag",
+            "--generate-notes"
+          )
+          if ($tag -match "-") {
+            $argsList += "--prerelease"
+          }
+          & gh @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
