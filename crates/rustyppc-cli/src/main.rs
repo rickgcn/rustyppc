@@ -29,6 +29,7 @@ use rustyppc_vmm::manager::Vmm;
 use rustyppc_vmm::net::nat::NatConfig;
 use rustyppc_vmm::net::switch::SwitchConfig;
 use rustyppc_vmm::protocol::{IdlePolicy, VmOptions, VmmEvent};
+use rustyppc_vmm::rtc::current_mac_epoch_secs;
 use rustyppc_vmm::storage::create_raw_disk_image;
 
 use crate::args::{Cli, Command, NetSpec, RunArgs, SerialSpec, split_dimms_for_ram};
@@ -232,9 +233,10 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
     {
         resources = resources.with_pram(pram_bytes);
     }
-    if let Some(rtc_secs) = args.rtc_mac_secs {
-        resources = resources.with_rtc(rtc_secs);
-    }
+    let rtc_secs = args
+        .rtc_mac_secs
+        .unwrap_or_else(|| current_mac_epoch_secs(args.rtc.0));
+    resources = resources.with_rtc(rtc_secs);
 
     let serial_backend: Box<dyn SerialBackend> = match args.serial {
         SerialSpec::Stdio => Box::new(StdioSerial::spawn()),

@@ -7,6 +7,7 @@ use std::str::FromStr;
 use clap::{Args, Parser, Subcommand};
 use rustyppc_machine::catalog::machine::MemoryTopology;
 use rustyppc_machine::spec::CpuEngine;
+use rustyppc_vmm::rtc::RtcClockMode;
 
 /// Headless command-line client driving `rustyppc-vmm`.
 #[derive(Debug, Parser)]
@@ -103,7 +104,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub monitor: Option<String>,
 
-    /// Optional initial Macintosh-epoch RTC timestamp (seconds since 1904-01-01).
+    /// Host RTC clock source at boot (`utc` or `local`, overridden by `--rtc-mac-secs`).
+    #[arg(long = "rtc", default_value = "utc")]
+    pub rtc: RtcClockArg,
+
+    /// Optional explicit Macintosh-epoch RTC timestamp (seconds since 1904-01-01).
     #[arg(long)]
     pub rtc_mac_secs: Option<u32>,
 
@@ -147,6 +152,20 @@ impl FromStr for CpuEngineArg {
         CpuEngine::parse(s)
             .map(Self)
             .ok_or_else(|| format!("invalid CPU engine '{s}'; expected 'jit' or 'interpreter'"))
+    }
+}
+
+/// Parsed `--rtc` CLI argument (`utc` or `local`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtcClockArg(pub RtcClockMode);
+
+impl FromStr for RtcClockArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        RtcClockMode::parse(s)
+            .map(Self)
+            .ok_or_else(|| format!("invalid RTC mode '{s}'; expected 'utc' or 'local'"))
     }
 }
 
@@ -385,6 +404,8 @@ mod tests {
             "3:scsi3.iso",
             "--floppy",
             "boot.img",
+            "--rtc",
+            "local",
             "--serial",
             "tcp:127.0.0.1:4444",
             "--net",
@@ -425,6 +446,7 @@ mod tests {
                     }]
                 );
                 assert_eq!(args.floppy, Some(PathBuf::from("boot.img")));
+                assert_eq!(args.rtc, RtcClockArg(RtcClockMode::HostLocal));
                 assert_eq!(args.net, NetSpec::Nat);
                 assert_eq!(
                     args.mac,
