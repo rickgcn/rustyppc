@@ -34,7 +34,7 @@ use rustyppc_core::snapshot::{
 use rustyppc_core::time::VirtTime;
 use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSubsystem};
 
-use crate::adb::AdbBus;
+use crate::adb::{AdbBus, AdbCommand};
 use crate::i2c::I2cBus;
 use crate::pmu::via6522::{Via6522, reg};
 use crate::pmu::{PowerSignal, PowerSink};
@@ -48,6 +48,7 @@ pub const DEFAULT_RTC_MAC_SECS: u32 = 2_966_457_600;
 /// Capacity of Cuda's battery-backed Parameter RAM in bytes.
 pub const PRAM_SIZE: usize = 256;
 const MAX_PACKET_LEN: usize = 64;
+const ADB_STATUS_TIMEOUT: u8 = 0x02;
 const ADB_STATUS_AUTOPOLL: u8 = 0x40;
 
 // VIA1 Port B handshake bit assignments (`PB3 = TREQ#`, `PB4 = TACK`, `PB5 = TIP#`).
@@ -526,8 +527,15 @@ impl Cuda {
             PKT_ADB => {
                 let adb_cmd = packet.get(1).copied().unwrap_or(0);
                 let adb_data = if packet.len() > 2 { &packet[2..] } else { &[] };
-                self.out_buf.extend_from_slice(&[PKT_ADB, 0x00, adb_cmd]);
                 let reply = self.adb_bus.lock().unwrap().execute(adb_cmd, adb_data);
+                let flags = if matches!(AdbCommand::decode(adb_cmd), AdbCommand::Talk { .. })
+                    && reply.is_none()
+                {
+                    ADB_STATUS_TIMEOUT
+                } else {
+                    0x00
+                };
+                self.out_buf.extend_from_slice(&[PKT_ADB, flags, adb_cmd]);
                 if let Some(ref bytes) = reply {
                     self.out_buf.extend_from_slice(bytes);
                 }
@@ -1232,7 +1240,7 @@ mod tests {
         // ADB packet with no attached devices returns standard empty timeout response.
         assert_eq!(
             exchange_packet(&mut vc, &[PKT_ADB, 0x2C], &mut now),
-            vec![PKT_ADB, 0x00, 0x2C]
+            vec![PKT_ADB, ADB_STATUS_TIMEOUT, 0x2C]
         );
 
         // Verify Cuda idle sync handshake (TIP#=1, TACK 1->0 pulls TREQ# low; TACK 0->1 releases).
@@ -1385,6 +1393,11 @@ mod tests {
         assert_eq!(reply.len(), 5);
         assert_eq!(&reply[0..3], &[PKT_ADB, 0x00, 0x2F]);
         assert_eq!(reply[4], 0x02);
+
+        // Explicit ADB Talk Register 3 to an unpopulated address (addr 4 -> 0x4F) must report
+        // timeout flag 0x02 so OS probe loops (such as Mac OS X IOADBController) mark the slot free.
+        let empty = exchange_packet(&mut vc, &[PKT_ADB, 0x4F], &mut now);
+        assert_eq!(empty, vec![PKT_ADB, ADB_STATUS_TIMEOUT, 0x4F]);
 
         // Enable autopoll: when no input is queued, no autopoll deadline is armed.
         assert_eq!(
