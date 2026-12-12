@@ -34,6 +34,7 @@ png = "0.18"
 serde = { version = "1", features = ["derive"] }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
 toml = "1"
+vt100 = "0.18"
 windows = "0.62"
 windows-numerics = "0.3"
 

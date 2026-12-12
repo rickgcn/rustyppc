@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -37,7 +38,13 @@ use crate::core::store::{
     deterministic_mac_for_slug, parse_mac_address, write_atomic,
 };
 
-const MAX_SERIAL_LOG_BYTES: usize = 64 * 1024;
+const SERIAL_DEFAULT_ROWS: u16 = 24;
+const SERIAL_DEFAULT_COLS: u16 = 80;
+const SERIAL_MIN_ROWS: u16 = 4;
+const SERIAL_MAX_ROWS: u16 = 200;
+const SERIAL_MIN_COLS: u16 = 20;
+const SERIAL_MAX_COLS: u16 = 300;
+const SERIAL_SCROLLBACK_LINES: usize = 2000;
 const LED_PULSE_DURATION: Duration = Duration::from_millis(180);
 const GOSSAMER_ETH_SLOT: &str = "ethernet0";
 
@@ -62,8 +69,129 @@ pub enum BootMode {
     OpenFirmware,
 }
 
+/// Single rendered character cell extracted from a [`vt100::Screen`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalCell {
+    pub text: String,
+    pub fg: vt100::Color,
+    pub bg: vt100::Color,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub wide: bool,
+    pub wide_continuation: bool,
+}
+
+/// Immutable point-in-time snapshot of the visible VT100 terminal grid and cursor state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalGrid {
+    pub rows: u16,
+    pub cols: u16,
+    pub cells: Vec<TerminalCell>,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub cursor_visible: bool,
+    pub scrollback_len: usize,
+    pub scrollback_offset: usize,
+    pub application_cursor: bool,
+}
+
+impl TerminalGrid {
+    pub fn cell(&self, row: u16, col: u16) -> Option<&TerminalCell> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        self.cells
+            .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+    }
+
+    /// Extracts plain text covered by the inclusive selection endpoints `a..=b`.
+    pub fn extract_selection(&self, a: (u16, u16), b: (u16, u16)) -> String {
+        if self.rows == 0 || self.cols == 0 {
+            return String::new();
+        }
+        let clamp = |(r, c): (u16, u16)| (r.min(self.rows - 1), c.min(self.cols - 1));
+        let (p0, p1) = (clamp(a), clamp(b));
+        let (start, end) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
+
+        let mut lines = Vec::with_capacity(usize::from(end.0 - start.0) + 1);
+        for r in start.0..=end.0 {
+            let c_start = if r == start.0 { start.1 } else { 0 };
+            let c_end = if r == end.0 { end.1 } else { self.cols - 1 };
+            let mut line = String::new();
+            for c in c_start..=c_end {
+                if let Some(cell) = self.cell(r, c) {
+                    if cell.wide_continuation {
+                        continue;
+                    }
+                    if cell.text.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&cell.text);
+                    }
+                }
+            }
+            let trimmed = line.trim_end_matches(' ');
+            lines.push(trimmed.to_owned());
+        }
+        lines.join("\n")
+    }
+
+    /// Returns inclusive `((row, col_start), (row, col_end))` bounds of the token under `(row, col)`.
+    pub fn word_bounds_at(&self, row: u16, col: u16) -> Option<((u16, u16), (u16, u16))> {
+        let cell = self.cell(row, col)?;
+        let is_word = |c: &TerminalCell| {
+            c.text
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace() && !ch.is_control())
+        };
+        if !is_word(cell) {
+            return None;
+        }
+        let mut start = col;
+        while start > 0 && self.cell(row, start - 1).is_some_and(is_word) {
+            start -= 1;
+        }
+        let mut end = col;
+        while end + 1 < self.cols && self.cell(row, end + 1).is_some_and(is_word) {
+            end += 1;
+        }
+        Some(((row, start), (row, end)))
+    }
+}
+
+fn new_vt100_parser(rows: u16, cols: u16) -> vt100::Parser {
+    let r = NonZeroU16::new(rows.clamp(SERIAL_MIN_ROWS, SERIAL_MAX_ROWS))
+        .unwrap_or(vt100::Parser::DEFAULT_ROWS);
+    let c = NonZeroU16::new(cols.clamp(SERIAL_MIN_COLS, SERIAL_MAX_COLS))
+        .unwrap_or(vt100::Parser::DEFAULT_COLS);
+    vt100::Parser::new(r, c, SERIAL_SCROLLBACK_LINES)
+}
+
+fn screen_row_text(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+    let mut line = String::new();
+    for col in 0..cols {
+        if let Some(cell) = screen.cell(row, col) {
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            if cell.has_contents() {
+                line.push_str(cell.contents());
+            } else {
+                line.push(' ');
+            }
+        }
+    }
+    let trimmed_len = line.trim_end_matches(' ').len();
+    line.truncate(trimmed_len);
+    line
+}
+
 struct SerialShared {
-    tx_log: Mutex<VecDeque<u8>>,
+    parser: Mutex<vt100::Parser>,
     rx_queue: Mutex<VecDeque<u8>>,
     rx_notify: Mutex<Option<Arc<AtomicBool>>>,
     tx_seq: AtomicU64,
@@ -71,7 +199,7 @@ struct SerialShared {
     wake: Arc<dyn WakeSink>,
 }
 
-/// UI-side handle to a VM's built-in in-memory serial console stream (SCC Channel A).
+/// UI-side handle to a VM's built-in VT100 in-memory serial console stream (SCC Channel A).
 #[derive(Clone)]
 pub struct SerialConsoleHandle {
     shared: Arc<SerialShared>,
@@ -80,7 +208,7 @@ pub struct SerialConsoleHandle {
 impl SerialConsoleHandle {
     pub fn new(wake: Arc<dyn WakeSink>) -> (Self, Box<dyn SerialBackend>) {
         let shared = Arc::new(SerialShared {
-            tx_log: Mutex::new(VecDeque::with_capacity(4096)),
+            parser: Mutex::new(new_vt100_parser(SERIAL_DEFAULT_ROWS, SERIAL_DEFAULT_COLS)),
             rx_queue: Mutex::new(VecDeque::with_capacity(256)),
             rx_notify: Mutex::new(None),
             tx_seq: AtomicU64::new(0),
@@ -113,80 +241,127 @@ impl SerialConsoleHandle {
         self.shared.tx_seq.load(Ordering::Acquire)
     }
 
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn take_activity(&self) -> bool {
         self.shared.activity.swap(false, Ordering::AcqRel)
     }
 
+    /// Resizes the VT100 viewport (clamped to safe bounds), returning `true` if dimensions changed.
+    pub fn set_size(&self, rows: u16, cols: u16) -> bool {
+        let clamped_r = rows.clamp(SERIAL_MIN_ROWS, SERIAL_MAX_ROWS);
+        let clamped_c = cols.clamp(SERIAL_MIN_COLS, SERIAL_MAX_COLS);
+        let mut parser = self.shared.parser.lock().unwrap();
+        let (cur_r, cur_c) = parser.screen().size();
+        if cur_r.get() == clamped_r && cur_c.get() == clamped_c {
+            return false;
+        }
+        if let (Some(nr), Some(nc)) = (NonZeroU16::new(clamped_r), NonZeroU16::new(clamped_c)) {
+            parser.set_size(nr, nc);
+            self.shared.tx_seq.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
     pub fn clear_output(&self) {
-        self.shared.tx_log.lock().unwrap().clear();
+        let mut parser = self.shared.parser.lock().unwrap();
+        let (rows, cols) = parser.screen().size();
+        *parser = new_vt100_parser(rows.get(), cols.get());
         self.shared.tx_seq.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Formats buffered guest serial TX bytes as displayable text (normalizing CRLF/CR/BS and
-    /// stripping ANSI/VT100 CSI escape sequences emitted by firmware consoles).
-    pub fn output_text(&self) -> String {
-        #[derive(Clone, Copy)]
-        enum EscState {
-            Normal,
-            Esc,
-            Csi,
-        }
+    /// Captures the visible terminal cell grid at `scrollback_offset` rows above the live screen.
+    pub fn snapshot_grid(&self, scrollback_offset: usize) -> TerminalGrid {
+        let mut parser = self.shared.parser.lock().unwrap();
+        let screen = parser.screen_mut();
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let scrollback_len = screen.scrollback_len();
 
-        let guard = self.shared.tx_log.lock().unwrap();
-        let mut out = String::with_capacity(guard.len());
-        let mut prev_cr = false;
-        let mut esc = EscState::Normal;
-        for &b in guard.iter() {
-            match esc {
-                EscState::Esc => {
-                    if b == b'[' {
-                        esc = EscState::Csi;
-                    } else {
-                        esc = EscState::Normal;
-                    }
-                    continue;
-                }
-                EscState::Csi => {
-                    if (0x40..=0x7E).contains(&b) {
-                        esc = EscState::Normal;
-                    }
-                    continue;
-                }
-                EscState::Normal => {}
-            }
-            match b {
-                0x1B => {
-                    esc = EscState::Esc;
-                    prev_cr = false;
-                }
-                b'\r' => {
-                    out.push('\n');
-                    prev_cr = true;
-                }
-                b'\n' => {
-                    if !prev_cr {
-                        out.push('\n');
-                    }
-                    prev_cr = false;
-                }
-                b'\t' => {
-                    out.push('\t');
-                    prev_cr = false;
-                }
-                0x08 => {
-                    let _ = out.pop();
-                    prev_cr = false;
-                }
-                0x20..=0x7E => {
-                    out.push(b as char);
-                    prev_cr = false;
-                }
-                _ => {
-                    prev_cr = false;
+        screen.set_scrollback(scrollback_offset);
+        let actual_offset = screen.scrollback();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let cursor_visible = !screen.hide_cursor() && actual_offset == 0;
+        let application_cursor = screen.application_cursor();
+
+        let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
+        for r in 0..rows {
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    cells.push(TerminalCell {
+                        text: cell.contents().to_owned(),
+                        fg: cell.fgcolor(),
+                        bg: cell.bgcolor(),
+                        bold: cell.bold(),
+                        dim: cell.dim(),
+                        italic: cell.italic(),
+                        underline: cell.underline(),
+                        inverse: cell.inverse(),
+                        wide: cell.is_wide(),
+                        wide_continuation: cell.is_wide_continuation(),
+                    });
+                } else {
+                    cells.push(TerminalCell {
+                        text: String::new(),
+                        fg: vt100::Color::Default,
+                        bg: vt100::Color::Default,
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                        underline: false,
+                        inverse: false,
+                        wide: false,
+                        wide_continuation: false,
+                    });
                 }
             }
         }
-        out
+        screen.set_scrollback(0);
+
+        TerminalGrid {
+            rows,
+            cols,
+            cells,
+            cursor_row,
+            cursor_col,
+            cursor_visible,
+            scrollback_len,
+            scrollback_offset: actual_offset,
+            application_cursor,
+        }
+    }
+
+    /// Exports the full terminal scrollback and live viewport as plain `\n`-separated text.
+    pub fn output_text(&self) -> String {
+        let mut parser = self.shared.parser.lock().unwrap();
+        let screen = parser.screen_mut();
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let sb_len = screen.scrollback_len();
+
+        let mut all_lines = Vec::with_capacity(sb_len + usize::from(rows));
+        let mut remaining = sb_len;
+        while remaining > 0 {
+            let take = remaining.min(usize::from(rows));
+            screen.set_scrollback(remaining);
+            for r in 0..take {
+                all_lines.push(screen_row_text(screen, r as u16, cols));
+            }
+            remaining -= take;
+        }
+        screen.set_scrollback(0);
+        for r in 0..rows {
+            all_lines.push(screen_row_text(screen, r, cols));
+        }
+        while all_lines.last().is_some_and(String::is_empty) {
+            all_lines.pop();
+        }
+        all_lines.join("\n")
     }
 }
 
@@ -196,13 +371,7 @@ struct InMemorySerialBackend {
 
 impl SerialBackend for InMemorySerialBackend {
     fn write_tx(&mut self, byte: u8) {
-        {
-            let mut log = self.shared.tx_log.lock().unwrap();
-            if log.len() >= MAX_SERIAL_LOG_BYTES {
-                log.pop_front();
-            }
-            log.push_back(byte);
-        }
+        self.shared.parser.lock().unwrap().process(&[byte]);
         self.shared.activity.store(true, Ordering::Release);
         self.shared.tx_seq.fetch_add(1, Ordering::AcqRel);
         self.shared.wake.wake();
@@ -1327,7 +1496,7 @@ mod tests {
             backend.write_tx(b);
         }
         assert!(woke.load(Ordering::Acquire));
-        assert_eq!(handle.output_text(), "0 > \n");
+        assert_eq!(handle.output_text(), "0 >");
 
         handle.send_bytes(b"printenv\r");
         assert!(rx_flag.load(Ordering::Acquire));
@@ -1337,5 +1506,69 @@ mod tests {
             got.push(b);
         }
         assert_eq!(got, b"printenv\r");
+    }
+
+    #[test]
+    fn vt100_terminal_handles_cr_cuf_el_ich_dch_colors_and_scrollback() {
+        let woke = Arc::new(AtomicBool::new(false));
+        let (handle, mut backend) = SerialConsoleHandle::new(Arc::new(FlagWake(Arc::clone(&woke))));
+
+        // Simulate Open Firmware 2.4 line editor redrawing the current line using CR + CSI C + CSI K.
+        for &b in b"  ok\r\n0 > " {
+            backend.write_tx(b);
+        }
+        for &b in b"\r\x1b[4Ca\x1b[K" {
+            backend.write_tx(b);
+        }
+        for &b in b"\r\x1b[5Cb\x1b[K" {
+            backend.write_tx(b);
+        }
+        for &b in b"\r\x1b[6Cc\x1b[K" {
+            backend.write_tx(b);
+        }
+        for &b in b"\r\x1b[7Cd\x1b[K" {
+            backend.write_tx(b);
+        }
+        let grid = handle.snapshot_grid(0);
+        assert_eq!(handle.output_text(), "  ok\n0 > abcd");
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 8));
+
+        // Move left 2 columns, insert 'X' with ICH (`CSI @`), then delete 'c' with DCH (`CSI P`).
+        for &b in b"\x1b[2D\x1b[@X\x1b[P" {
+            backend.write_tx(b);
+        }
+        let grid = handle.snapshot_grid(0);
+        assert_eq!(handle.output_text(), "  ok\n0 > abXd");
+        assert_eq!((grid.cursor_row, grid.cursor_col), (1, 7));
+
+        // Verify ANSI SGR attributes, selection extraction, and double-click word bounds.
+        for &b in b"\r\n\x1b[1;32;7mREADY\x1b[0m" {
+            backend.write_tx(b);
+        }
+        let grid = handle.snapshot_grid(0);
+        let c0 = grid.cell(2, 0).unwrap();
+        assert_eq!(c0.text, "R");
+        assert!(c0.bold);
+        assert!(c0.inverse);
+        assert_eq!(c0.fg, vt100::Color::Idx(2));
+        assert_eq!(grid.word_bounds_at(2, 2), Some(((2, 0), (2, 4))));
+        assert_eq!(grid.extract_selection((2, 0), (2, 4)), "READY");
+
+        // Verify scrollback history accumulation and offset snapshots.
+        assert!(handle.set_size(4, 40));
+        for i in 0..8 {
+            for b in format!("\r\nline-{i}").bytes() {
+                backend.write_tx(b);
+            }
+        }
+        let live = handle.snapshot_grid(0);
+        assert!(live.scrollback_len >= 4);
+        assert!(live.cursor_visible);
+        let scrolled = handle.snapshot_grid(4);
+        assert_eq!(scrolled.scrollback_offset, 4);
+        assert!(!scrolled.cursor_visible);
+        let full = handle.output_text();
+        assert!(full.contains("line-0"));
+        assert!(full.contains("line-7"));
     }
 }

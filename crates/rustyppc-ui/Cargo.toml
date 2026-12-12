@@ -16,6 +16,7 @@ directories = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+vt100 = { workspace = true }
 rustyppc-debug = { path = "../rustyppc-debug" }
 rustyppc-devices = { path = "../rustyppc-devices" }
 rustyppc-machine = { path = "../rustyppc-machine" }
