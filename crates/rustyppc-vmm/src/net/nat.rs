@@ -2,7 +2,9 @@
 //!
 //! Attaches to a [`crate::net::switch::VirtualSwitch`] as a Layer 2 gateway port providing:
 //! - ARP resolution for the virtual gateway IP;
-//! - RFC 2131 `DHCPv4` server (assigning leases within a configurable pool);
+//! - RFC 951 `BOOTP` and RFC 2131 `DHCPv4` server (assigning leases within a configurable pool);
+//! - Optional `TFTP` server (`gateway_ip:69`) and read-only `Portmap`/`MOUNT`/`NFS` v2/v3 server
+//!   (`gateway_ip:111/2049/2050`) with IPv4 UDP fragmentation and reassembly;
 //! - `ICMPv4` Echo replies for the virtual gateway;
 //! - Built-in DNS proxy on `gateway_ip:53` (resolving IPv4 `A` records via the host OS resolver
 //!   and relaying non-`A` queries over upstream UDP);
@@ -13,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,7 +33,10 @@ use smoltcp::wire::{
     UdpPacket, UdpRepr,
 };
 
+use crate::net::nfs::vfs::{DEFAULT_NFS_EXPORT_PATH, normalize_export_path};
+use crate::net::nfs::{NfsReply, NfsRequest, NfsWorker};
 use crate::net::switch::{SwitchUplink, VirtualSwitch};
+use crate::net::tftp::TftpServer;
 
 /// Default virtual gateway MAC address (locally administered).
 pub const DEFAULT_GATEWAY_MAC: [u8; 6] = [0x02, 0x52, 0x50, 0x00, 0x00, 0x01];
@@ -50,7 +56,35 @@ const MAX_TCP_SESSIONS: usize = 128;
 const MAX_UDP_SESSIONS: usize = 128;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IP_FRAG_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IP_FRAG_BUCKETS: usize = 16;
+const MAX_IP_REASSEMBLY_BYTES: usize = 65_535;
+/// Maximum IPv4 payload per Ethernet frame (MTU 1500 minus 20-byte IPv4 header; 8-byte aligned).
+const MAX_IPV4_FRAG_PAYLOAD: usize = 1480;
 const FALLBACK_UPSTREAM_DNS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
+
+/// Optional network-boot services served from the virtual NAT gateway IP.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetbootConfig {
+    /// Host directory served over `TFTP` (UDP 69).
+    pub tftp_root: Option<PathBuf>,
+    /// Default boot filename advertised in `BOOTP`/`DHCPv4` `file` field (up to 127 bytes).
+    pub boot_file: Option<String>,
+    /// Host directory exported read-only over `Portmap`/`MOUNT`/`NFS` v2/v3 (UDP 111/2049/2050).
+    pub nfs_root: Option<PathBuf>,
+    /// Export path advertised in `MOUNT::EXPORT` and `BOOTP`/`DHCPv4` Option 17 (`root-path`).
+    pub nfs_export_path: Option<String>,
+}
+
+impl NetbootConfig {
+    /// Returns the normalized `NFS` export path (defaults to `"/export"`).
+    pub fn effective_nfs_export_path(&self) -> String {
+        match self.nfs_export_path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => normalize_export_path(raw),
+            _ => DEFAULT_NFS_EXPORT_PATH.to_owned(),
+        }
+    }
+}
 
 /// Configuration for a NAT virtual router uplink attached to a [`VirtualSwitch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +95,7 @@ pub struct NatConfig {
     pub dhcp_enabled: bool,
     pub dhcp_range_start: [u8; 4],
     pub dhcp_range_end: [u8; 4],
+    pub netboot: NetbootConfig,
 }
 
 impl Default for NatConfig {
@@ -72,6 +107,7 @@ impl Default for NatConfig {
             dhcp_enabled: true,
             dhcp_range_start: DEFAULT_DHCP_START,
             dhcp_range_end: DEFAULT_DHCP_END,
+            netboot: NetbootConfig::default(),
         }
     }
 }
@@ -92,6 +128,7 @@ impl NatConfig {
 
 enum NatCmd {
     GuestFrame(Vec<u8>),
+    GatewayUdpReply(NfsReply),
     Shutdown,
 }
 
@@ -120,9 +157,10 @@ impl NatUplink {
     /// Spawns a background NAT router worker connected to `switch`.
     pub fn spawn(switch: VirtualSwitch, config: NatConfig) -> Self {
         let (tx, rx) = mpsc::channel();
+        let worker_tx = tx.clone();
         let join = thread::Builder::new()
             .name(format!("rustyppc-nat-{}", switch.id().0))
-            .spawn(move || run_nat_worker(switch, config, rx))
+            .spawn(move || run_nat_worker(switch, config, rx, worker_tx))
             .expect("failed to spawn NAT router thread");
         Self {
             tx: Some(tx),
@@ -262,6 +300,20 @@ impl Device for SwitchVirtualDevice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FragKey {
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ident: u16,
+    proto: u8,
+}
+
+struct FragBucket {
+    chunks: BTreeMap<usize, Vec<u8>>,
+    total_len: Option<usize>,
+    created: Instant,
+}
+
 struct NatRouter {
     switch: VirtualSwitch,
     config: NatConfig,
@@ -271,6 +323,10 @@ struct NatRouter {
     sockets: SocketSet<'static>,
     arp_table: HashMap<[u8; 4], [u8; 6]>,
     dhcp_leases: BTreeMap<[u8; 6], [u8; 4]>,
+    tftp: Option<TftpServer>,
+    nfs: Option<NfsWorker>,
+    next_ip_id: u16,
+    ip_frags: HashMap<FragKey, FragBucket>,
     tcp_sessions: HashMap<TcpFlowKey, TcpSession>,
     udp_sessions: HashMap<UdpFlowKey, UdpSession>,
     async_tx: Sender<AsyncResult>,
@@ -278,7 +334,7 @@ struct NatRouter {
 }
 
 impl NatRouter {
-    fn new(switch: VirtualSwitch, config: NatConfig) -> Self {
+    fn new(switch: VirtualSwitch, config: NatConfig, wake_tx: Sender<NatCmd>) -> Self {
         let epoch = Instant::now();
         let mut dev = SwitchVirtualDevice::new(switch.clone());
         let hw = HardwareAddress::Ethernet(EthernetAddress(config.gateway_mac));
@@ -290,6 +346,13 @@ impl NatRouter {
         });
         iface.set_any_ip(true);
 
+        let tftp = config.netboot.tftp_root.clone().map(TftpServer::new);
+        let nfs = config.netboot.nfs_root.clone().map(|root| {
+            let export_path = config.netboot.effective_nfs_export_path();
+            NfsWorker::spawn(root, export_path, move |reply| {
+                let _ = wake_tx.send(NatCmd::GatewayUdpReply(reply));
+            })
+        });
         let (async_tx, async_rx) = mpsc::channel();
         Self {
             switch,
@@ -300,6 +363,10 @@ impl NatRouter {
             sockets: SocketSet::new(Vec::new()),
             arp_table: HashMap::new(),
             dhcp_leases: BTreeMap::new(),
+            tftp,
+            nfs,
+            next_ip_id: 1,
+            ip_frags: HashMap::new(),
             tcp_sessions: HashMap::new(),
             udp_sessions: HashMap::new(),
             async_tx,
@@ -364,7 +431,8 @@ impl NatRouter {
         let Ok(eth) = EthernetFrame::new_checked(&raw_frame) else {
             return;
         };
-        let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
+        let ip_bytes = eth.payload();
+        let Ok(ip) = Ipv4Packet::new_checked(ip_bytes) else {
             return;
         };
         let src_ip = ip.src_addr().octets();
@@ -373,7 +441,35 @@ impl NatRouter {
             self.arp_table.insert(src_ip, src_mac);
         }
 
-        match ip.next_header() {
+        // Check RFC 791 fragmentation fields directly from bytes 4..8 of the IPv4 header.
+        let ident = u16::from_be_bytes([ip_bytes[4], ip_bytes[5]]);
+        let flags_frag = u16::from_be_bytes([ip_bytes[6], ip_bytes[7]]);
+        let more_frags = (flags_frag & 0x2000) != 0;
+        let frag_offset = usize::from(flags_frag & 0x1FFF) * 8;
+        let next_header = ip.next_header();
+
+        if more_frags || frag_offset != 0 {
+            let frag_payload = ip.payload().to_vec();
+            let Some(reassembled) = self.reassemble_ipv4_fragment(
+                src_ip,
+                dst_ip,
+                ident,
+                u8::from(next_header),
+                frag_offset,
+                more_frags,
+                frag_payload,
+            ) else {
+                return;
+            };
+            match next_header {
+                IpProtocol::Icmp => self.handle_icmp(src_mac, src_ip, dst_ip, &reassembled),
+                IpProtocol::Udp => self.handle_udp(src_mac, src_ip, dst_ip, &reassembled),
+                _ => {}
+            }
+            return;
+        }
+
+        match next_header {
             IpProtocol::Icmp => self.handle_icmp(src_mac, src_ip, dst_ip, ip.payload()),
             IpProtocol::Udp => self.handle_udp(src_mac, src_ip, dst_ip, ip.payload()),
             IpProtocol::Tcp => {
@@ -386,6 +482,76 @@ impl NatRouter {
             }
             _ => {}
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reassemble_ipv4_fragment(
+        &mut self,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        ident: u16,
+        proto: u8,
+        offset: usize,
+        more_frags: bool,
+        payload: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        self.ip_frags
+            .retain(|_, b| now.duration_since(b.created) < IP_FRAG_TIMEOUT);
+
+        let end = offset.checked_add(payload.len())?;
+        if end > MAX_IP_REASSEMBLY_BYTES {
+            return None;
+        }
+
+        let key = FragKey {
+            src_ip,
+            dst_ip,
+            ident,
+            proto,
+        };
+        if !self.ip_frags.contains_key(&key)
+            && self.ip_frags.len() >= MAX_IP_FRAG_BUCKETS
+            && let Some(&oldest) = self
+                .ip_frags
+                .iter()
+                .min_by_key(|(_, b)| b.created)
+                .map(|(k, _)| k)
+        {
+            self.ip_frags.remove(&oldest);
+        }
+
+        let bucket = self.ip_frags.entry(key).or_insert_with(|| FragBucket {
+            chunks: BTreeMap::new(),
+            total_len: None,
+            created: now,
+        });
+        if !more_frags {
+            bucket.total_len = Some(end);
+        }
+        bucket.chunks.insert(offset, payload);
+
+        let total = bucket.total_len?;
+        let mut cursor = 0usize;
+        for (&off, chunk) in &bucket.chunks {
+            if off > cursor {
+                return None;
+            }
+            cursor = cursor.max(off + chunk.len());
+        }
+        if cursor < total {
+            return None;
+        }
+
+        let bucket = self.ip_frags.remove(&key)?;
+        let mut assembled = vec![0u8; total];
+        for (off, chunk) in bucket.chunks {
+            let copy_end = (off + chunk.len()).min(total);
+            if off < copy_end {
+                assembled[off..copy_end].copy_from_slice(&chunk[..copy_end - off]);
+            }
+        }
+        Some(assembled)
     }
 
     fn handle_icmp(&mut self, src_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], payload: &[u8]) {
@@ -423,9 +589,9 @@ impl NatRouter {
         let dst_port = udp.dst_port();
         let udp_data = udp.payload();
 
-        // 1. Built-in DHCPv4 server (UDP 67).
+        // 1. Built-in BOOTP / DHCPv4 server (UDP 67).
         if dst_port == 67 && self.config.dhcp_enabled {
-            self.handle_dhcp(src_mac, udp_data);
+            self.handle_bootp_or_dhcp(src_mac, udp_data);
             return;
         }
 
@@ -435,7 +601,53 @@ impl NatRouter {
             return;
         }
 
-        // 3. Do not relay loopback/broadcast/multicast/gateway-local UDP onto host sockets.
+        // 3. Built-in read-only TFTP server on gateway:69 and active TID ports.
+        if dst_ip == self.config.gateway_ip
+            && self
+                .tftp
+                .as_ref()
+                .is_some_and(|tftp| tftp.handles_port(dst_port))
+        {
+            let replies = if let Some(ref mut tftp) = self.tftp {
+                tftp.handle_packet(
+                    src_mac,
+                    src_ip,
+                    src_port,
+                    dst_port,
+                    udp_data,
+                    Instant::now(),
+                )
+            } else {
+                Vec::new()
+            };
+            for r in replies {
+                self.send_udp(
+                    r.dst_mac,
+                    self.config.gateway_ip,
+                    r.src_port,
+                    r.dst_ip,
+                    r.dst_port,
+                    &r.payload,
+                );
+            }
+            return;
+        }
+
+        // 4. Built-in Portmap / MOUNT / read-only NFS v2/v3 server on gateway:111/2049/2050.
+        if dst_ip == self.config.gateway_ip && crate::net::nfs::handles_port(dst_port) {
+            if let Some(ref nfs) = self.nfs {
+                nfs.submit(NfsRequest {
+                    src_mac,
+                    src_ip,
+                    src_port,
+                    dst_port,
+                    payload: udp_data.to_vec(),
+                });
+            }
+            return;
+        }
+
+        // 5. Do not relay loopback/broadcast/multicast/gateway-local UDP onto host sockets.
         if dst_ip == self.config.gateway_ip
             || dst_ip == [255, 255, 255, 255]
             || (dst_ip[0] & 0xF0) == 0xE0
@@ -480,91 +692,156 @@ impl NatRouter {
         }
     }
 
-    fn handle_dhcp(&mut self, src_mac: [u8; 6], data: &[u8]) {
-        // Minimal RFC 2131 DHCPv4 server (DISCOVER -> OFFER, REQUEST -> ACK, RELEASE).
-        if data.len() < 240 || data[0] != 1 || data[236..240] != DHCP_MAGIC_COOKIE {
+    fn handle_bootp_or_dhcp(&mut self, src_mac: [u8; 6], data: &[u8]) {
+        // Supports RFC 951 pure BOOTP (Open Firmware `obp-tftp`, BSD `ofwboot`) and RFC 2131 DHCPv4.
+        if data.len() < 236 || data[0] != 1 || data[1] != 1 || data[2] != 6 {
             return;
         }
         let xid = &data[4..8];
+        let secs = &data[8..10];
         let flags = u16::from_be_bytes([data[10], data[11]]);
+        let ciaddr: [u8; 4] = data[12..16].try_into().unwrap_or([0; 4]);
         let chaddr: [u8; 6] = data[28..34].try_into().unwrap_or(src_mac);
 
         let mut msg_type = None;
-        let mut idx = 240usize;
-        while idx < data.len() {
-            let opt = data[idx];
-            if opt == 255 {
-                break;
+        if data.len() >= 240 && data[236..240] == DHCP_MAGIC_COOKIE {
+            let mut idx = 240usize;
+            while idx < data.len() {
+                let opt = data[idx];
+                if opt == 255 {
+                    break;
+                }
+                if opt == 0 {
+                    idx += 1;
+                    continue;
+                }
+                if idx + 1 >= data.len() {
+                    break;
+                }
+                let len = usize::from(data[idx + 1]);
+                if idx + 2 + len > data.len() {
+                    break;
+                }
+                if opt == 53 && len >= 1 {
+                    msg_type = Some(data[idx + 2]);
+                }
+                idx += 2 + len;
             }
-            if opt == 0 {
-                idx += 1;
-                continue;
-            }
-            if idx + 1 >= data.len() {
-                break;
-            }
-            let len = usize::from(data[idx + 1]);
-            if idx + 2 + len > data.len() {
-                break;
-            }
-            if opt == 53 && len >= 1 {
-                msg_type = Some(data[idx + 2]);
-            }
-            idx += 2 + len;
         }
 
-        let Some(mtype) = msg_type else {
-            return;
-        };
-        if mtype == 7 {
-            // DHCPRELEASE
-            self.dhcp_leases.remove(&chaddr);
+        if let Some(mtype) = msg_type {
+            if mtype == 7 {
+                // DHCPRELEASE
+                self.dhcp_leases.remove(&chaddr);
+                return;
+            }
+            let reply_type = match mtype {
+                1 => 2u8, // DHCPDISCOVER -> DHCPOFFER
+                3 => 5u8, // DHCPREQUEST  -> DHCPACK
+                _ => return,
+            };
+
+            let Some(assigned_ip) = self.allocate_dhcp_ip(chaddr) else {
+                return;
+            };
+            self.arp_table.insert(assigned_ip, chaddr);
+
+            let mut resp = vec![0u8; 240];
+            resp[0] = 2; // BOOTREPLY
+            resp[1] = 1; // Ethernet
+            resp[2] = 6; // HLEN
+            resp[4..8].copy_from_slice(xid);
+            resp[10..12].copy_from_slice(&flags.to_be_bytes());
+            resp[16..20].copy_from_slice(&assigned_ip); // yiaddr
+            resp[20..24].copy_from_slice(&self.config.gateway_ip); // siaddr
+            resp[28..34].copy_from_slice(&chaddr);
+            write_bootp_cstr(&mut resp[44..108], b"rustyppc");
+            if let Some(ref boot_file) = self.config.netboot.boot_file {
+                let trimmed = boot_file.trim();
+                if !trimmed.is_empty() {
+                    write_bootp_cstr(&mut resp[108..236], trimmed.as_bytes());
+                }
+            }
+            resp[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+
+            push_bootp_opt(&mut resp, 53, &[reply_type]);
+            push_bootp_opt(&mut resp, 54, &self.config.gateway_ip); // Server Identifier
+            push_bootp_opt(&mut resp, 51, &DHCP_LEASE_SECS.to_be_bytes()); // Lease Time
+            push_bootp_opt(&mut resp, 1, &self.config.subnet_mask()); // Subnet Mask
+            push_bootp_opt(&mut resp, 3, &self.config.gateway_ip); // Router
+            push_bootp_opt(&mut resp, 6, &self.config.gateway_ip); // DNS Server
+            if self.config.netboot.nfs_root.is_some() {
+                let export = self.config.netboot.effective_nfs_export_path();
+                push_bootp_opt(&mut resp, 17, export.as_bytes()); // Root Path
+            }
+            resp.push(255); // End
+            if resp.len() < 300 {
+                resp.resize(300, 0);
+            }
+
+            let broadcast = (flags & 0x8000) != 0 || mtype == 1;
+            let (dst_mac, dst_ip) = if broadcast {
+                ([0xFF; 6], [255, 255, 255, 255])
+            } else {
+                (chaddr, assigned_ip)
+            };
+            self.send_udp(dst_mac, self.config.gateway_ip, 67, dst_ip, 68, &resp);
             return;
         }
-        let reply_type = match mtype {
-            1 => 2u8, // DHCPDISCOVER -> DHCPOFFER
-            3 => 5u8, // DHCPREQUEST  -> DHCPACK
-            _ => return,
-        };
 
+        // Pure RFC 951 BOOTP request (no DHCP Option 53).
         let Some(assigned_ip) = self.allocate_dhcp_ip(chaddr) else {
             return;
         };
         self.arp_table.insert(assigned_ip, chaddr);
 
-        let mut resp = vec![0u8; 300];
+        let mut resp = vec![0u8; 240];
         resp[0] = 2; // BOOTREPLY
         resp[1] = 1; // Ethernet
         resp[2] = 6; // HLEN
         resp[4..8].copy_from_slice(xid);
+        resp[8..10].copy_from_slice(secs);
         resp[10..12].copy_from_slice(&flags.to_be_bytes());
+        resp[12..16].copy_from_slice(&ciaddr);
         resp[16..20].copy_from_slice(&assigned_ip); // yiaddr
         resp[20..24].copy_from_slice(&self.config.gateway_ip); // siaddr
         resp[28..34].copy_from_slice(&chaddr);
-        resp[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        write_bootp_cstr(&mut resp[44..108], b"rustyppc");
 
-        let mut p = 240;
-        let mut push_opt = |code: u8, val: &[u8]| {
-            if p + 2 + val.len() < resp.len() {
-                resp[p] = code;
-                resp[p + 1] = val.len() as u8;
-                resp[p + 2..p + 2 + val.len()].copy_from_slice(val);
-                p += 2 + val.len();
+        // Preserve client-supplied boot filename when present; fall back to configured default.
+        let req_file = &data[108..236];
+        let req_file_len = req_file
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(req_file.len());
+        if req_file_len > 0 {
+            write_bootp_cstr(&mut resp[108..236], &req_file[..req_file_len]);
+        } else if let Some(ref boot_file) = self.config.netboot.boot_file {
+            let trimmed = boot_file.trim();
+            if !trimmed.is_empty() {
+                write_bootp_cstr(&mut resp[108..236], trimmed.as_bytes());
             }
-        };
-        push_opt(53, &[reply_type]);
-        push_opt(54, &self.config.gateway_ip); // Server Identifier
-        push_opt(51, &DHCP_LEASE_SECS.to_be_bytes()); // Lease Time
-        push_opt(1, &self.config.subnet_mask()); // Subnet Mask
-        push_opt(3, &self.config.gateway_ip); // Router
-        push_opt(6, &self.config.gateway_ip); // DNS Server
-        resp[p] = 255; // End
-        p += 1;
-        resp.truncate(p.max(300));
+        }
 
-        let broadcast = (flags & 0x8000) != 0 || mtype == 1;
-        let (dst_mac, dst_ip) = if broadcast {
+        // RFC 1048 vendor extensions (omit DHCP-only options 51/53/54 for legacy firmware).
+        resp[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+        push_bootp_opt(&mut resp, 1, &self.config.subnet_mask()); // Subnet Mask
+        push_bootp_opt(&mut resp, 3, &self.config.gateway_ip); // Router
+        push_bootp_opt(&mut resp, 6, &self.config.gateway_ip); // DNS Server
+        push_bootp_opt(&mut resp, 12, b"macppc"); // Host Name
+        if self.config.netboot.nfs_root.is_some() {
+            let export = self.config.netboot.effective_nfs_export_path();
+            push_bootp_opt(&mut resp, 17, export.as_bytes()); // Root Path
+        }
+        resp.push(255); // End
+        if resp.len() < 300 {
+            resp.resize(300, 0);
+        }
+
+        let (dst_mac, dst_ip) = if (flags & 0x8000) != 0 {
             ([0xFF; 6], [255, 255, 255, 255])
+        } else if ciaddr != [0, 0, 0, 0] {
+            (chaddr, ciaddr)
         } else {
             (chaddr, assigned_ip)
         };
@@ -845,13 +1122,35 @@ impl NatRouter {
             .retain(|_, s| now.duration_since(s.last_active) < UDP_IDLE_TIMEOUT);
     }
 
+    fn tick_tftp(&mut self) {
+        let replies = if let Some(ref mut tftp) = self.tftp {
+            if tftp.has_active_sessions() {
+                tftp.tick(Instant::now())
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        for r in replies {
+            self.send_udp(
+                r.dst_mac,
+                self.config.gateway_ip,
+                r.src_port,
+                r.dst_ip,
+                r.dst_port,
+                &r.payload,
+            );
+        }
+    }
+
     fn poll_smoltcp(&mut self) {
         let now = self.smol_now();
         let _ = self.iface.poll(now, &mut self.dev, &mut self.sockets);
     }
 
     fn send_udp(
-        &self,
+        &mut self,
         dst_mac: [u8; 6],
         src_ip: [u8; 4],
         src_port: u16,
@@ -876,33 +1175,78 @@ impl NatRouter {
     }
 
     fn send_ipv4(
-        &self,
+        &mut self,
         dst_mac: [u8; 6],
         src_ip: [u8; 4],
         dst_ip: [u8; 4],
         proto: IpProtocol,
         payload: &[u8],
     ) {
-        let ip_repr = Ipv4Repr {
-            src_addr: Ipv4Address::from_octets(src_ip),
-            dst_addr: Ipv4Address::from_octets(dst_ip),
-            next_header: proto,
-            payload_len: payload.len(),
-            hop_limit: 64,
-        };
-        let total = 14 + ip_repr.buffer_len() + payload.len();
-        let mut frame = vec![0u8; total];
-        let mut eth = EthernetFrame::new_unchecked(&mut frame);
-        EthernetRepr {
-            src_addr: EthernetAddress(self.config.gateway_mac),
-            dst_addr: EthernetAddress(dst_mac),
-            ethertype: EthernetProtocol::Ipv4,
+        if payload.len() <= MAX_IPV4_FRAG_PAYLOAD {
+            let ip_repr = Ipv4Repr {
+                src_addr: Ipv4Address::from_octets(src_ip),
+                dst_addr: Ipv4Address::from_octets(dst_ip),
+                next_header: proto,
+                payload_len: payload.len(),
+                hop_limit: 64,
+            };
+            let total = 14 + ip_repr.buffer_len() + payload.len();
+            let mut frame = vec![0u8; total];
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            EthernetRepr {
+                src_addr: EthernetAddress(self.config.gateway_mac),
+                dst_addr: EthernetAddress(dst_mac),
+                ethertype: EthernetProtocol::Ipv4,
+            }
+            .emit(&mut eth);
+            let mut ip_pkt = Ipv4Packet::new_unchecked(eth.payload_mut());
+            ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::default());
+            ip_pkt.payload_mut()[..payload.len()].copy_from_slice(payload);
+            self.switch.deliver_from_uplink(&frame);
+            return;
         }
-        .emit(&mut eth);
-        let mut ip_pkt = Ipv4Packet::new_unchecked(eth.payload_mut());
-        ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::default());
-        ip_pkt.payload_mut()[..payload.len()].copy_from_slice(payload);
-        self.switch.deliver_from_uplink(&frame);
+
+        // RFC 791 IPv4 fragmentation for large UDP payloads (such as 4–8 KiB NFS READ replies).
+        let ident = self.next_ip_id;
+        self.next_ip_id = self.next_ip_id.wrapping_add(1).max(1);
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + MAX_IPV4_FRAG_PAYLOAD).min(payload.len());
+            let chunk = &payload[offset..end];
+            let more_frags = end < payload.len();
+
+            let ip_repr = Ipv4Repr {
+                src_addr: Ipv4Address::from_octets(src_ip),
+                dst_addr: Ipv4Address::from_octets(dst_ip),
+                next_header: proto,
+                payload_len: chunk.len(),
+                hop_limit: 64,
+            };
+            let total = 14 + ip_repr.buffer_len() + chunk.len();
+            let mut frame = vec![0u8; total];
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            EthernetRepr {
+                src_addr: EthernetAddress(self.config.gateway_mac),
+                dst_addr: EthernetAddress(dst_mac),
+                ethertype: EthernetProtocol::Ipv4,
+            }
+            .emit(&mut eth);
+
+            let ip_slice = eth.payload_mut();
+            let mut ip_pkt = Ipv4Packet::new_unchecked(&mut *ip_slice);
+            ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::ignored());
+            ip_pkt.payload_mut()[..chunk.len()].copy_from_slice(chunk);
+
+            // Patch IPv4 Identification (bytes 4..6) and Flags + Fragment Offset (bytes 6..8).
+            let flags_frag =
+                (if more_frags { 0x2000u16 } else { 0 }) | (((offset / 8) as u16) & 0x1FFF);
+            ip_slice[4..6].copy_from_slice(&ident.to_be_bytes());
+            ip_slice[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+            Ipv4Packet::new_unchecked(ip_slice).fill_checksum();
+
+            self.switch.deliver_from_uplink(&frame);
+            offset = end;
+        }
     }
 
     fn next_wait(&self) -> Duration {
@@ -914,21 +1258,47 @@ impl NatRouter {
     }
 }
 
-fn run_nat_worker(switch: VirtualSwitch, config: NatConfig, rx: Receiver<NatCmd>) {
-    let mut router = NatRouter::new(switch, config);
+fn run_nat_worker(
+    switch: VirtualSwitch,
+    config: NatConfig,
+    rx: Receiver<NatCmd>,
+    wake_tx: Sender<NatCmd>,
+) {
+    let mut router = NatRouter::new(switch, config, wake_tx);
+    let dispatch_cmd = |router: &mut NatRouter, cmd: NatCmd| -> bool {
+        match cmd {
+            NatCmd::GuestFrame(frame) => {
+                router.handle_guest_frame(frame);
+                true
+            }
+            NatCmd::GatewayUdpReply(reply) => {
+                router.send_udp(
+                    reply.dst_mac,
+                    router.config.gateway_ip,
+                    reply.src_port,
+                    reply.dst_ip,
+                    reply.dst_port,
+                    &reply.payload,
+                );
+                true
+            }
+            NatCmd::Shutdown => false,
+        }
+    };
+
     loop {
         let wait = router.next_wait();
         match rx.recv_timeout(wait) {
-            Ok(NatCmd::GuestFrame(frame)) => {
-                router.handle_guest_frame(frame);
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        NatCmd::GuestFrame(f) => router.handle_guest_frame(f),
-                        NatCmd::Shutdown => return,
+            Ok(cmd) => {
+                if !dispatch_cmd(&mut router, cmd) {
+                    return;
+                }
+                while let Ok(next) = rx.try_recv() {
+                    if !dispatch_cmd(&mut router, next) {
+                        return;
                     }
                 }
             }
-            Ok(NatCmd::Shutdown) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -938,7 +1308,27 @@ fn run_nat_worker(switch: VirtualSwitch, config: NatConfig, rx: Receiver<NatCmd>
         router.pump_tcp_sessions();
         router.poll_smoltcp();
         router.pump_udp_sessions();
+        router.tick_tftp();
     }
+}
+
+fn push_bootp_opt(resp: &mut Vec<u8>, code: u8, val: &[u8]) {
+    if val.len() > usize::from(u8::MAX) {
+        return;
+    }
+    resp.push(code);
+    resp.push(val.len() as u8);
+    resp.extend_from_slice(val);
+}
+
+fn write_bootp_cstr(field: &mut [u8], value: &[u8]) {
+    if field.is_empty() {
+        return;
+    }
+    let max_len = field.len() - 1;
+    let n = value.len().min(max_len);
+    field[..n].copy_from_slice(&value[..n]);
+    field[n] = 0;
 }
 
 /// Resolves an RFC 1035 DNS query for IPv4 `A` records via the host OS resolver, falling back
@@ -1322,5 +1712,466 @@ mod tests {
         // Detach uplink cleanly before joining echo server thread.
         sw.set_uplink(None);
         let _ = server_thread.join();
+    }
+
+    fn build_udp_eth_frame(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_repr = UdpRepr { src_port, dst_port };
+        let mut udp_buf = vec![0u8; udp_repr.header_len() + payload.len()];
+        udp_repr.emit(
+            &mut UdpPacket::new_unchecked(&mut udp_buf),
+            &IpAddress::Ipv4(Ipv4Address::from_octets(src_ip)),
+            &IpAddress::Ipv4(Ipv4Address::from_octets(dst_ip)),
+            payload.len(),
+            |b| b.copy_from_slice(payload),
+            &ChecksumCapabilities::default(),
+        );
+        let ip_repr = Ipv4Repr {
+            src_addr: Ipv4Address::from_octets(src_ip),
+            dst_addr: Ipv4Address::from_octets(dst_ip),
+            next_header: IpProtocol::Udp,
+            payload_len: udp_buf.len(),
+            hop_limit: 64,
+        };
+        let mut frame = vec![0u8; 14 + ip_repr.buffer_len() + udp_buf.len()];
+        let mut eth = EthernetFrame::new_unchecked(&mut frame);
+        EthernetRepr {
+            src_addr: EthernetAddress(src_mac),
+            dst_addr: EthernetAddress(dst_mac),
+            ethertype: EthernetProtocol::Ipv4,
+        }
+        .emit(&mut eth);
+        let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+        ip_repr.emit(&mut ip, &ChecksumCapabilities::default());
+        ip.payload_mut()[..udp_buf.len()].copy_from_slice(&udp_buf);
+        frame
+    }
+
+    #[test]
+    fn nat_uplink_serves_pure_bootp_and_tftp_netboot_flow() {
+        let tftp_dir =
+            std::env::temp_dir().join(format!("rustyppc-nat-netboot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tftp_dir);
+        std::fs::create_dir_all(&tftp_dir).unwrap();
+        let expected_file: Vec<u8> = (0..700u32).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+        std::fs::write(tftp_dir.join("ofwboot.xcf"), &expected_file).unwrap();
+
+        let cfg = NatConfig {
+            netboot: NetbootConfig {
+                tftp_root: Some(tftp_dir.clone()),
+                boot_file: Some("ofwboot.xcf".to_owned()),
+                nfs_root: None,
+                nfs_export_path: None,
+            },
+            ..NatConfig::default()
+        };
+        let sw = VirtualSwitch::new(
+            SwitchId("netboot-test".to_owned()),
+            SwitchConfig::nat("Netboot NAT", cfg.clone()),
+        );
+        let mut port = sw.attach_port("ofw");
+        let guest_mac = [0x00, 0x05, 0x02, 0x44, 0x55, 0x66];
+
+        // 1. Pure RFC 951 BOOTP request (no Option 53, zero vendor area, flags = 0 unicast).
+        let mut bootp = vec![0u8; 300];
+        bootp[0] = 1; // BOOTREQUEST
+        bootp[1] = 1; // Ethernet
+        bootp[2] = 6; // HLEN
+        bootp[4..8].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        bootp[28..34].copy_from_slice(&guest_mac);
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            [0xFF; 6],
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            68,
+            67,
+            &bootp,
+        ));
+
+        let reply_frame = wait_for_frame(&mut port, Duration::from_secs(2)).expect("BOOTREPLY");
+        let eth = EthernetFrame::new_checked(&reply_frame).unwrap();
+        assert_eq!(eth.dst_addr().0, guest_mac);
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        let p = udp.payload();
+        assert_eq!(p[0], 2); // BOOTREPLY
+        assert_eq!(&p[4..8], &[0xCA, 0xFE, 0xBA, 0xBE]);
+        assert_eq!(&p[16..20], &[10, 0, 2, 10]); // yiaddr
+        assert_eq!(&p[20..24], &cfg.gateway_ip); // siaddr
+        assert_eq!(&p[44..52], b"rustyppc"); // sname
+        assert_eq!(&p[108..119], b"ofwboot.xcf"); // default boot_file
+        assert_eq!(&p[236..240], &DHCP_MAGIC_COOKIE);
+        // Verify Option 53 (DHCP message type) is NOT emitted for pure BOOTP.
+        let mut idx = 240;
+        while idx < p.len() && p[idx] != 255 {
+            assert_ne!(
+                p[idx], 53,
+                "pure BOOTP reply must not include DHCP Option 53"
+            );
+            let len = usize::from(p[idx + 1]);
+            idx += 2 + len;
+        }
+
+        // 2. Pure BOOTP request with explicit client filename preserves it.
+        bootp[108..118].copy_from_slice(b"custom.xcf");
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            [0xFF; 6],
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            68,
+            67,
+            &bootp,
+        ));
+        let reply2 = wait_for_frame(&mut port, Duration::from_secs(2)).expect("BOOTREPLY 2");
+        let eth2 = EthernetFrame::new_checked(&reply2).unwrap();
+        let ip2 = Ipv4Packet::new_checked(eth2.payload()).unwrap();
+        let udp2 = UdpPacket::new_checked(ip2.payload()).unwrap();
+        assert_eq!(&udp2.payload()[108..118], b"custom.xcf");
+
+        // 3. Plain RFC 1350 TFTP download of `ofwboot.xcf` (700 bytes -> 512 + 188).
+        let mut rrq = vec![0, 1];
+        rrq.extend_from_slice(b"ofwboot.xcf\0octet\0");
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            cfg.gateway_mac,
+            [10, 0, 2, 10],
+            cfg.gateway_ip,
+            4001,
+            69,
+            &rrq,
+        ));
+
+        let d1_frame = wait_for_frame(&mut port, Duration::from_secs(2)).expect("TFTP DATA #1");
+        let d1_eth = EthernetFrame::new_checked(&d1_frame).unwrap();
+        let d1_ip = Ipv4Packet::new_checked(d1_eth.payload()).unwrap();
+        let d1_udp = UdpPacket::new_checked(d1_ip.payload()).unwrap();
+        let server_tid = d1_udp.src_port();
+        assert_ne!(server_tid, 69);
+        assert_eq!(&d1_udp.payload()[0..4], &[0, 3, 0, 1]);
+        let mut received = d1_udp.payload()[4..].to_vec();
+
+        // Send ACK #1 to server TID -> receive final DATA #2.
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            cfg.gateway_mac,
+            [10, 0, 2, 10],
+            cfg.gateway_ip,
+            4001,
+            server_tid,
+            &[0, 4, 0, 1],
+        ));
+        let d2_frame = wait_for_frame(&mut port, Duration::from_secs(2)).expect("TFTP DATA #2");
+        let d2_eth = EthernetFrame::new_checked(&d2_frame).unwrap();
+        let d2_ip = Ipv4Packet::new_checked(d2_eth.payload()).unwrap();
+        let d2_udp = UdpPacket::new_checked(d2_ip.payload()).unwrap();
+        assert_eq!(d2_udp.src_port(), server_tid);
+        assert_eq!(&d2_udp.payload()[0..4], &[0, 3, 0, 2]);
+        received.extend_from_slice(&d2_udp.payload()[4..]);
+        assert_eq!(received, expected_file);
+
+        // Final ACK #2 closes the session.
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            cfg.gateway_mac,
+            [10, 0, 2, 10],
+            cfg.gateway_ip,
+            4001,
+            server_tid,
+            &[0, 4, 0, 2],
+        ));
+
+        sw.set_uplink(None);
+        let _ = std::fs::remove_dir_all(&tftp_dir);
+    }
+
+    fn recv_reassembled_udp(
+        port: &mut dyn NetBackend,
+        timeout: Duration,
+    ) -> (u16, u16, Vec<u8>, usize) {
+        let mut fragments: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut total_len: Option<usize> = None;
+        let mut count = 0usize;
+        let deadline = Instant::now() + timeout;
+
+        while Instant::now() < deadline {
+            let Some(frame) = wait_for_frame(port, Duration::from_millis(200)) else {
+                continue;
+            };
+            assert!(
+                frame.len() <= 1514,
+                "Ethernet frame exceeded MTU: {}",
+                frame.len()
+            );
+            let eth = EthernetFrame::new_checked(&frame).unwrap();
+            if eth.ethertype() != EthernetProtocol::Ipv4 {
+                continue;
+            }
+            let ip_raw = eth.payload();
+            let ip = Ipv4Packet::new_checked(ip_raw).unwrap();
+            assert!(ip.verify_checksum());
+            let flags_frag = u16::from_be_bytes([ip_raw[6], ip_raw[7]]);
+            let more_frags = (flags_frag & 0x2000) != 0;
+            let offset = usize::from(flags_frag & 0x1FFF) * 8;
+            let chunk = ip.payload().to_vec();
+            count += 1;
+            if !more_frags {
+                total_len = Some(offset + chunk.len());
+            }
+            fragments.insert(offset, chunk);
+
+            if let Some(total) = total_len {
+                let mut cursor = 0usize;
+                for (&off, ch) in &fragments {
+                    if off > cursor {
+                        break;
+                    }
+                    cursor = cursor.max(off + ch.len());
+                }
+                if cursor >= total {
+                    let mut assembled = vec![0u8; total];
+                    for (off, ch) in fragments {
+                        assembled[off..off + ch.len()].copy_from_slice(&ch);
+                    }
+                    let udp = UdpPacket::new_checked(&assembled).unwrap();
+                    return (
+                        udp.src_port(),
+                        udp.dst_port(),
+                        udp.payload().to_vec(),
+                        count,
+                    );
+                }
+            }
+        }
+        panic!("timed out waiting for reassembled UDP datagram");
+    }
+
+    #[test]
+    fn nat_uplink_serves_bootp_root_path_and_fragmented_nfs_v2_read() {
+        use crate::net::nfs::xdr::{XdrReader, XdrWriter};
+
+        let nfs_dir = std::env::temp_dir().join(format!("rustyppc-nat-nfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&nfs_dir);
+        std::fs::create_dir_all(&nfs_dir).unwrap();
+        let expected_kernel: Vec<u8> = (0..6000u32).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+        std::fs::write(nfs_dir.join("netbsd"), &expected_kernel).unwrap();
+
+        let cfg = NatConfig {
+            netboot: NetbootConfig {
+                tftp_root: None,
+                boot_file: Some("ofwboot.xcf".to_owned()),
+                nfs_root: Some(nfs_dir.clone()),
+                nfs_export_path: Some("/export".to_owned()),
+            },
+            ..NatConfig::default()
+        };
+        let sw = VirtualSwitch::new(
+            SwitchId("nfs-test".to_owned()),
+            SwitchConfig::nat("NFS NAT", cfg.clone()),
+        );
+        let mut port = sw.attach_port("ofw");
+        let guest_mac = [0x00, 0x05, 0x02, 0x77, 0x88, 0x99];
+
+        // 1. Pure BOOTP reply advertises Option 17 (`root-path` = "/export").
+        let mut bootp = vec![0u8; 300];
+        bootp[0] = 1;
+        bootp[1] = 1;
+        bootp[2] = 6;
+        bootp[4..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        bootp[28..34].copy_from_slice(&guest_mac);
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            [0xFF; 6],
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            68,
+            67,
+            &bootp,
+        ));
+        let (_, _, bootp_rep, frags) = recv_reassembled_udp(&mut port, Duration::from_secs(2));
+        assert_eq!(frags, 1);
+        let mut root_path_opt = None;
+        let mut idx = 240;
+        while idx < bootp_rep.len() && bootp_rep[idx] != 255 {
+            let code = bootp_rep[idx];
+            let len = usize::from(bootp_rep[idx + 1]);
+            if code == 17 {
+                root_path_opt = Some(
+                    std::str::from_utf8(&bootp_rep[idx + 2..idx + 2 + len])
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+            idx += 2 + len;
+        }
+        assert_eq!(root_path_opt.as_deref(), Some("/export"));
+
+        let build_rpc = |xid: u32, prog: u32, vers: u32, proc: u32, body: &[u8]| {
+            let mut w = XdrWriter::with_capacity(64 + body.len());
+            w.write_u32(xid);
+            w.write_u32(0); // CALL
+            w.write_u32(2); // RPC v2
+            w.write_u32(prog);
+            w.write_u32(vers);
+            w.write_u32(proc);
+            w.write_u32(0);
+            w.write_u32(0);
+            w.write_u32(0);
+            w.write_u32(0);
+            let mut out = w.into_vec();
+            out.extend_from_slice(body);
+            out
+        };
+
+        // 2. Fragmented RX test: send Portmap GETPORT for MOUNT v1 split across 2 IPv4 fragments.
+        let mut gp = XdrWriter::with_capacity(16);
+        gp.write_u32(100_005); // MOUNT
+        gp.write_u32(1); // v1
+        gp.write_u32(17); // UDP
+        gp.write_u32(0);
+        let gp_rpc = build_rpc(1, 100_000, 2, 3, &gp.into_vec());
+        let udp_repr = UdpRepr {
+            src_port: 900,
+            dst_port: 111,
+        };
+        let mut udp_buf = vec![0u8; udp_repr.header_len() + gp_rpc.len()];
+        udp_repr.emit(
+            &mut UdpPacket::new_unchecked(&mut udp_buf),
+            &IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 10)),
+            &IpAddress::Ipv4(Ipv4Address::from_octets(cfg.gateway_ip)),
+            gp_rpc.len(),
+            |b| b.copy_from_slice(&gp_rpc),
+            &ChecksumCapabilities::default(),
+        );
+        // Split UDP datagram at 24-byte (8-byte aligned) boundary.
+        for (frag_idx, (off, chunk, mf)) in [
+            (0usize, &udp_buf[..24], true),
+            (24usize, &udp_buf[24..], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = frag_idx;
+            let ip_repr = Ipv4Repr {
+                src_addr: Ipv4Address::new(10, 0, 2, 10),
+                dst_addr: Ipv4Address::from_octets(cfg.gateway_ip),
+                next_header: IpProtocol::Udp,
+                payload_len: chunk.len(),
+                hop_limit: 64,
+            };
+            let mut frame = vec![0u8; 14 + ip_repr.buffer_len() + chunk.len()];
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            EthernetRepr {
+                src_addr: EthernetAddress(guest_mac),
+                dst_addr: EthernetAddress(cfg.gateway_mac),
+                ethertype: EthernetProtocol::Ipv4,
+            }
+            .emit(&mut eth);
+            let ip_slice = eth.payload_mut();
+            let mut ip_pkt = Ipv4Packet::new_unchecked(&mut *ip_slice);
+            ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::ignored());
+            ip_pkt.payload_mut()[..chunk.len()].copy_from_slice(chunk);
+            ip_slice[4..6].copy_from_slice(&0x7777u16.to_be_bytes());
+            let ff = (if mf { 0x2000u16 } else { 0 }) | ((off / 8) as u16);
+            ip_slice[6..8].copy_from_slice(&ff.to_be_bytes());
+            Ipv4Packet::new_unchecked(ip_slice).fill_checksum();
+            port.send_frame(&frame);
+        }
+
+        let (sport, dport, gp_rep, _) = recv_reassembled_udp(&mut port, Duration::from_secs(2));
+        assert_eq!((sport, dport), (111, 900));
+        let mut r = XdrReader::new(&gp_rep);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_u32().unwrap(), 1); // REPLY
+        assert_eq!(r.read_u32().unwrap(), 0); // ACCEPTED
+        r.skip_auth().unwrap();
+        assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
+        let mount_port = r.read_u32().unwrap() as u16;
+        assert_eq!(mount_port, 2050);
+
+        // 3. MOUNT v1 MNT "/export"
+        let mut mnt = XdrWriter::with_capacity(32);
+        mnt.write_string("/export");
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            cfg.gateway_mac,
+            [10, 0, 2, 10],
+            cfg.gateway_ip,
+            901,
+            mount_port,
+            &build_rpc(2, 100_005, 1, 1, &mnt.into_vec()),
+        ));
+        let (_, _, mnt_rep, _) = recv_reassembled_udp(&mut port, Duration::from_secs(2));
+        let mut r = XdrReader::new(&mnt_rep);
+        for _ in 0..5 {
+            let _ = r.read_u32().unwrap();
+        }
+        assert_eq!(r.read_u32().unwrap(), 0); // SUCCESS
+        assert_eq!(r.read_u32().unwrap(), 0); // MNT OK
+        let root_fh = r.read_fixed_opaque(32).unwrap().to_vec();
+
+        // 4. NFSv2 LOOKUP "netbsd"
+        let mut lu = XdrWriter::with_capacity(64);
+        lu.write_fixed_opaque(&root_fh);
+        lu.write_string("netbsd");
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            cfg.gateway_mac,
+            [10, 0, 2, 10],
+            cfg.gateway_ip,
+            902,
+            2049,
+            &build_rpc(3, 100_003, 2, 4, &lu.into_vec()),
+        ));
+        let (_, _, lu_rep, _) = recv_reassembled_udp(&mut port, Duration::from_secs(2));
+        let mut r = XdrReader::new(&lu_rep);
+        for _ in 0..5 {
+            let _ = r.read_u32().unwrap();
+        }
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), 0);
+        let file_fh = r.read_fixed_opaque(32).unwrap().to_vec();
+
+        // 5. NFSv2 READ 6000 bytes -> exercises multi-fragment IPv4 TX!
+        let mut rd = XdrWriter::with_capacity(64);
+        rd.write_fixed_opaque(&file_fh);
+        rd.write_u32(0);
+        rd.write_u32(8192);
+        rd.write_u32(0);
+        port.send_frame(&build_udp_eth_frame(
+            guest_mac,
+            cfg.gateway_mac,
+            [10, 0, 2, 10],
+            cfg.gateway_ip,
+            903,
+            2049,
+            &build_rpc(4, 100_003, 2, 6, &rd.into_vec()),
+        ));
+        let (sport, dport, rd_rep, frag_count) =
+            recv_reassembled_udp(&mut port, Duration::from_secs(2));
+        assert_eq!((sport, dport), (2049, 903));
+        assert!(
+            frag_count >= 5,
+            "6000-byte NFS READ must fragment across >=5 Ethernet frames, got {frag_count}"
+        );
+        let mut r = XdrReader::new(&rd_rep);
+        for _ in 0..5 {
+            let _ = r.read_u32().unwrap();
+        }
+        assert_eq!(r.read_u32().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), 0);
+        let _fattr = r.read_fixed_opaque(68).unwrap();
+        assert_eq!(r.read_opaque().unwrap(), expected_kernel.as_slice());
+
+        sw.set_uplink(None);
+        let _ = std::fs::remove_dir_all(&nfs_dir);
     }
 }
