@@ -714,8 +714,14 @@ impl BMac {
 
     /// Drains any newly arrived frames from the attached [`NetBackend`] into the RX FIFO.
     ///
+    /// Leaves frames queued in the backend while `RXCFG.MAC_ENABLE` is cleared so polled drivers
+    /// that disable RX between packet reads do not lose low-latency replies from virtual switches.
+    ///
     /// Returns `true` if at least one accepted frame is queued for `DBDMA` delivery.
     pub fn poll_backend(&mut self, now: VirtTime) -> bool {
+        if (self.rx_cfg & bits::RXCFG_MAC_ENABLE) == 0 {
+            return !self.rx_fifo.is_empty();
+        }
         while let Some(frame) = self.backend.try_recv_frame() {
             self.enqueue_inbound_frame(&frame, false, now);
         }

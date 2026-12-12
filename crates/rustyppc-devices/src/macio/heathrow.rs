@@ -978,12 +978,18 @@ impl PciDevice for Heathrow {
                 }
                 Ok(())
             }
-            offset::BMAC_START..=offset::BMAC_END => self.bmac.lock().unwrap().write_reg(
-                offset - offset::BMAC_START,
-                size,
-                value,
-                self.now,
-            ),
+            offset::BMAC_START..=offset::BMAC_END => {
+                self.bmac.lock().unwrap().write_reg(
+                    offset - offset::BMAC_START,
+                    size,
+                    value,
+                    self.now,
+                )?;
+                if self.bmac.lock().unwrap().poll_backend(self.now) {
+                    self.step_dbdma_channel(dbdma_channel::BMAC_RX);
+                }
+                Ok(())
+            }
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
                 self.write_escc(ch, is_data, value);
@@ -2317,5 +2323,91 @@ mod tests {
             .read_bar(0, ch8 + dma_reg::CHANNEL_STATUS, AccessSize::U32)
             .unwrap() as u16;
         assert_eq!(st_stopped & (dma_status::ACTIVE | dma_status::FLUSH), 0);
+    }
+
+    #[test]
+    fn bmac_rx_preserves_backend_frame_while_mac_disabled_and_delivers_on_enable() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use crate::net::NetBackend;
+        use crate::net::bmac::{bits as bmac_bits, reg as bmac_reg};
+
+        struct FakeNet(Arc<Mutex<VecDeque<Vec<u8>>>>);
+        impl NetBackend for FakeNet {
+            fn send_frame(&mut self, _frame: &[u8]) {}
+            fn try_recv_frame(&mut self) -> Option<Vec<u8>> {
+                self.0.lock().unwrap().pop_front()
+            }
+            fn link_up(&self) -> bool {
+                true
+            }
+        }
+
+        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let ram = Arc::new(TestRam::new(0x4000, 0));
+        let irq = Arc::new(HeathrowIrq::new());
+        let mut cfg = HeathrowConfig::minimal(irq);
+        cfg.dma = Some(ram.clone());
+        cfg.net_backend = Box::new(FakeNet(Arc::clone(&inbox)));
+        let mut heathrow = Heathrow::new(cfg);
+
+        // Configure BMAC RX with MAC disabled (simulating polled driver between reads).
+        heathrow
+            .write_bar(
+                0,
+                offset::BMAC_START + bmac_reg::RXCFG,
+                AccessSize::U16,
+                u64::from(bmac_bits::RXCFG_PROMISC),
+            )
+            .unwrap();
+
+        // Reply frame arrives while RXCFG_MAC_ENABLE == 0 and driver polls BMAC_STATUS / ticks.
+        let mut frame = vec![0xFFu8; 64];
+        frame[12] = 0x08;
+        frame[13] = 0x00;
+        frame[14] = 0x5A;
+        inbox.lock().unwrap().push_back(frame);
+        let _ = heathrow
+            .read_bar(0, offset::BMAC_START + bmac_reg::STATUS, AccessSize::U32)
+            .unwrap();
+        heathrow.tick(VirtTime::from_nanos(2_000));
+        assert_eq!(inbox.lock().unwrap().len(), 1);
+
+        // Driver arms DBDMA Ch 3 first, then sets RXCFG_MAC_ENABLE = 1.
+        let mut rx_d0 = [0u8; 16];
+        rx_d0[0..2].copy_from_slice(&256u16.to_le_bytes());
+        rx_d0[2..4].copy_from_slice(&(u16::from(cmd::INPUT_LAST) << 12).to_le_bytes());
+        rx_d0[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut stop_desc = [0u8; 16];
+        stop_desc[2..4].copy_from_slice(&(u16::from(cmd::STOP) << 12).to_le_bytes());
+        ram.write_bytes(PhysAddr::from_u32(0x0100), &rx_d0).unwrap();
+        ram.write_bytes(PhysAddr::from_u32(0x0110), &stop_desc)
+            .unwrap();
+        let ch3 = offset::DBDMA_START + (dbdma_channel::BMAC_RX as u64) * 0x100;
+        heathrow
+            .write_bar(0, ch3 + dma_reg::COMMAND_PTR_LO, AccessSize::U32, 0x0100)
+            .unwrap();
+        let run = (u64::from(dma_status::RUN) << 16) | u64::from(dma_status::RUN);
+        heathrow
+            .write_bar(0, ch3 + dma_reg::CHANNEL_CONTROL, AccessSize::U32, run)
+            .unwrap();
+        assert_eq!(inbox.lock().unwrap().len(), 1);
+
+        heathrow
+            .write_bar(
+                0,
+                offset::BMAC_START + bmac_reg::RXCFG,
+                AccessSize::U16,
+                u64::from(bmac_bits::RXCFG_MAC_ENABLE | bmac_bits::RXCFG_PROMISC),
+            )
+            .unwrap();
+
+        // Enabling RXCFG_MAC_ENABLE must immediately pull and DMA-deliver the queued frame.
+        let mut dst = [0u8; 3];
+        ram.read_bytes(PhysAddr::from_u32(0x100C), &mut dst)
+            .unwrap();
+        assert_eq!(dst, [0x08, 0x00, 0x5A]);
+        assert!(inbox.lock().unwrap().is_empty());
     }
 }
