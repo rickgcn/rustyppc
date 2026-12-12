@@ -162,6 +162,15 @@ pub trait JitBus: MemoryBus {
     fn jit_mmio_touched(&self) -> bool {
         false
     }
+
+    /// Returns `(base_cpu_cycles, tb_div)` describing how the board derives `Timebase` ticks from
+    /// CPU cycles (`tb_tick = cpu_cycles / tb_div`) at entry to [`crate::engine::Ppc32Jit::step_block`].
+    ///
+    /// Returning `None` indicates `Timebase` does not advance intra-block (read `state.tb` directly).
+    #[inline]
+    fn jit_timebase_clock(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Host-side environment borrowed by `extern "C"` slow-path trampolines during one block call.
@@ -236,6 +245,12 @@ pub struct JitContext {
     /// Cache-line granule mask (`!(profile.cache_line_size - 1)`) for `stwcx.` matching.
     pub granule_mask: u32,
     pub last_chain_slot: *mut ChainSlot,
+    /// Board CPU cycle counter at entry to `step_block` (`0` when `tb_div == 0`).
+    pub tb_base_cycles: u64,
+    /// Board CPU-cycles-per-Timebase-tick divisor (`0` = read `state.tb` directly).
+    pub tb_div: u64,
+    /// Constant `state.tb.wrapping_sub(tb_base_cycles / tb_div)` at entry to `step_block`.
+    pub tb_offset: u64,
     pub env: *mut c_void,
     pub helper_load: HelperLoadFn,
     pub helper_store: HelperStoreFn,

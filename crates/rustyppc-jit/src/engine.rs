@@ -130,6 +130,14 @@ impl Ppc32Jit {
             return Self::step_interpreter_one(core, bus, irq);
         }
 
+        let (tb_base_cycles, tb_div, tb_offset) = match bus.jit_timebase_clock() {
+            Some((base_cycles, div)) if div > 0 => {
+                let base_tick = base_cycles / div;
+                (base_cycles, div, core.state().tb.wrapping_sub(base_tick))
+            }
+            _ => (0, 0, 0),
+        };
+
         let mut total_steps = 0u32;
         let mut budget_rem = budget;
         let mut last_status = StepStatus::Idle;
@@ -350,6 +358,9 @@ impl Ppc32Jit {
                     reservation_pa: init_res_pa,
                     granule_mask,
                     last_chain_slot: core::ptr::null_mut(),
+                    tb_base_cycles,
+                    tb_div,
+                    tb_offset,
                     env: (&mut env as *mut JitEnv<'_, B>).cast::<c_void>(),
                     helper_load: helper_load::<B>,
                     helper_store: helper_store::<B>,

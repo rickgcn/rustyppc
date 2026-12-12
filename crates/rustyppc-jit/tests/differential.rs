@@ -10,7 +10,7 @@ use rustyppc_cpu::cpu::StepStatus;
 use rustyppc_cpu::ppc::Ppc32Cpu;
 use rustyppc_cpu::ppc::exception::msr;
 use rustyppc_cpu::ppc::mpc750;
-use rustyppc_jit::context::JitBus;
+use rustyppc_jit::context::{GuestMemoryView, JitBus};
 use rustyppc_jit::engine::Ppc32Jit;
 
 struct NoIrq;
@@ -47,6 +47,7 @@ struct TestBus {
     mmio_writes: u32,
     mmio_last_val: u32,
     mmio_touched: bool,
+    tb_clock: Option<(u64, u64)>,
 }
 
 impl TestBus {
@@ -57,6 +58,7 @@ impl TestBus {
             mmio_writes: 0,
             mmio_last_val: 0xDEAD_BEEF,
             mmio_touched: false,
+            tb_clock: None,
         }
     }
 
@@ -181,6 +183,10 @@ impl MemoryBus for TestBus {
 impl JitBus for TestBus {
     fn jit_mmio_touched(&self) -> bool {
         self.mmio_touched
+    }
+
+    fn jit_timebase_clock(&self) -> Option<(u64, u64)> {
+        self.tb_clock
     }
 }
 
@@ -847,4 +853,104 @@ fn diff_lwarx_stwcx_and_dcbz_fast_paths() {
     assert_eq!(cpu.state().gpr[14], 0);
     assert_eq!(cpu.state().gpr[15], 0x1234);
     assert_eq!(cpu.state().gpr[16], 0);
+}
+
+#[test]
+fn diff_mftb_and_mftbu_delay_spin_loop_with_dynamic_board_clock() {
+    let tbr_op = |rd: u32, tbr: u32| -> u32 {
+        let enc = enc_spr(tbr);
+        (31 << 26) | (rd << 21) | (enc << 11) | (371 << 1)
+    };
+
+    // Modeled directly on NetBSD/macppc's `delay()` 64-bit Timebase spin loop (including
+    // a 32-bit TBL -> TBU carry crossing `0x0000_0001_FFFF_FFFE -> 0x0000_0002_0000_0006`).
+    let prog = [
+        // 0x1000: target TBU in r3 = 2, target TBL in r4 = 6, iteration counter in r5 = 0
+        d_form(14, 3, 0, 2), // li r3, 2
+        d_form(14, 4, 0, 6), // li r4, 6
+        d_form(14, 5, 0, 0), // li r5, 0
+        // 0x100C: loop:
+        tbr_op(9, 269),                    // mftbu r9
+        x_form(31, 0, 9, 3, 32, false),    // cmplw r9, r3
+        bc_form(12, 0, -8, false, false),  // blt loop (0x100C)
+        bc_form(12, 1, 16, false, false),  // bgt done (0x1028)
+        tbr_op(9, 268),                    // mftb r9
+        d_form(14, 5, 5, 1),               // addi r5, r5, 1
+        x_form(31, 0, 9, 4, 32, false),    // cmplw r9, r4
+        bc_form(12, 0, -28, false, false), // blt loop (0x100C)
+        // 0x1028: done: read final TBU/TBL into r6/r7
+        tbr_op(6, 269),          // mftbu r6
+        tbr_op(7, 268),          // mftb r7
+        b_form(0, false, false), // b .
+    ];
+
+    for tb_div in [14u64, 16u64] {
+        let initial_cycles = 1003u64;
+        let initial_tb = 0x0000_0001_FFFF_FFFEu64;
+
+        let mut ref_cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        ref_cpu.state_mut().pc = 0x1000;
+        ref_cpu.state_mut().msr = 0;
+        ref_cpu.state_mut().tb = initial_tb;
+        let mut ref_bus = TestBus::new(0x4000);
+        ref_bus.write_program(0x1000, &prog);
+        let mut ref_cycles = initial_cycles;
+        let mut ref_last_tick = initial_cycles / tb_div;
+
+        let mut jit_cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        jit_cpu.state_mut().pc = 0x1000;
+        jit_cpu.state_mut().msr = 0;
+        jit_cpu.state_mut().tb = initial_tb;
+        let mut jit_bus = TestBus::new(0x4000);
+        jit_bus.write_program(0x1000, &prog);
+        let mut jit_cycles = initial_cycles;
+        let mut jit_last_tick = initial_cycles / tb_div;
+        let mut jit = Ppc32Jit::with_compile_threshold(0x4000, 1).unwrap();
+
+        // Run 300 total steps in 200-step JIT batches (single batch spans the entire delay loop
+        // with direct block chaining and zero exits on mftb/mftbu).
+        for _ in 0..300 {
+            let _ = ref_cpu.step(&mut ref_bus, &NoIrq);
+            ref_cycles += 1;
+            let tick = ref_cycles / tb_div;
+            if tick > ref_last_tick {
+                ref_cpu.tick_timebase(tick - ref_last_tick);
+                ref_last_tick = tick;
+            }
+        }
+
+        let mut jit_done = 0u32;
+        while jit_done < 300 {
+            let budget = (300 - jit_done).min(200);
+            jit_bus.tb_clock = Some((jit_cycles, tb_div));
+            let atomic_ram: Vec<core::sync::atomic::AtomicU8> = jit_bus
+                .ram
+                .iter()
+                .map(|&b| core::sync::atomic::AtomicU8::new(b))
+                .collect();
+            let view = GuestMemoryView {
+                ram: &atomic_ram,
+                rom: &[],
+                rom_phys_base: 0,
+            };
+            let out = jit.step_block(&mut jit_cpu, &mut jit_bus, &NoIrq, budget, view);
+            for (dst, src) in jit_bus.ram.iter_mut().zip(atomic_ram.iter()) {
+                *dst = src.load(core::sync::atomic::Ordering::Relaxed);
+            }
+            jit_cycles += out.cycles_retired;
+            let tick = jit_cycles / tb_div;
+            if tick > jit_last_tick {
+                jit_cpu.tick_timebase(tick - jit_last_tick);
+                jit_last_tick = tick;
+            }
+            jit_done += out.steps_retired;
+        }
+
+        assert_eq!(jit_cpu.state(), ref_cpu.state(), "tb_div={tb_div}");
+        assert_eq!(jit_cpu.state().pc, 0x1034);
+        assert_eq!(jit_cpu.state().gpr[6], 2);
+        assert!(jit_cpu.state().gpr[7] >= 6);
+        assert!(jit_cpu.state().gpr[5] > 0);
+        assert!(jit.chain_patch_count() >= 1);
+    }
 }
