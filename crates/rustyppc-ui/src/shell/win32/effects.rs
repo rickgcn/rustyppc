@@ -23,7 +23,7 @@ use windows::core::{PCWSTR, w};
 use crate::shell::win32::dialogs::{
     run_app_settings_modal, run_new_disk_modal, run_settings_modal, run_wizard_modal,
 };
-use crate::shell::win32::file_dialog::{pick_open_file, pick_save_file};
+use crate::shell::win32::file_dialog::{pick_folder, pick_open_file, pick_save_file};
 use crate::shell::win32::menu::to_wide;
 use crate::shell::win32::snapshots::run_snapshots_modal;
 use crate::shell::win32::theme::WinPalette;
@@ -85,6 +85,15 @@ pub fn execute_effects(
                     filter_name,
                     extensions,
                 );
+                let next = ctrl.apply(AppAction::DialogResult(id, DialogAnswer::Path(picked)));
+                queue.extend(next);
+            }
+            Effect::PickFolder {
+                id,
+                title,
+                initial_dir,
+            } => {
+                let picked = pick_folder(hwnd, &title, initial_dir.as_deref());
                 let next = ctrl.apply(AppAction::DialogResult(id, DialogAnswer::Path(picked)));
                 queue.extend(next);
             }

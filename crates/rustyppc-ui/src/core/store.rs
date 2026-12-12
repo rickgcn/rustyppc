@@ -21,9 +21,13 @@ use rustyppc_machine::catalog::storage::{
 use rustyppc_machine::spec::{CURRENT_SCHEMA_VERSION, CpuEngine, MachineSpec, SlotAttachment};
 use rustyppc_vmm::net::nat::{
     DEFAULT_DHCP_END, DEFAULT_DHCP_START, DEFAULT_GATEWAY_IP, DEFAULT_GATEWAY_MAC,
-    DEFAULT_PREFIX_LEN, NatConfig,
+    DEFAULT_PREFIX_LEN, NatConfig, NetbootConfig,
+};
+use rustyppc_vmm::net::nfs::vfs::{
+    DEFAULT_NFS_EXPORT_PATH, validate_nfs_export_path, validate_nfs_root,
 };
 use rustyppc_vmm::net::switch::{SwitchConfig, SwitchMode};
+use rustyppc_vmm::net::tftp::validate_tftp_root;
 use rustyppc_vmm::rtc::RtcClockMode;
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +176,10 @@ pub struct StoredVirtualSwitch {
     pub dhcp_enabled: bool,
     pub dhcp_start: String,
     pub dhcp_end: String,
+    pub tftp_root: String,
+    pub boot_file: String,
+    pub nfs_root: String,
+    pub nfs_export: String,
 }
 
 impl Default for StoredVirtualSwitch {
@@ -185,6 +193,10 @@ impl Default for StoredVirtualSwitch {
             dhcp_enabled: true,
             dhcp_start: Ipv4Addr::from(DEFAULT_DHCP_START).to_string(),
             dhcp_end: Ipv4Addr::from(DEFAULT_DHCP_END).to_string(),
+            tftp_root: String::new(),
+            boot_file: String::new(),
+            nfs_root: String::new(),
+            nfs_export: DEFAULT_NFS_EXPORT_PATH.to_owned(),
         }
     }
 }
@@ -252,6 +264,38 @@ impl StoredVirtualSwitch {
                     )
                 };
 
+                let tftp_trimmed = self.tftp_root.trim();
+                let tftp_root = if tftp_trimmed.is_empty() {
+                    None
+                } else {
+                    let path = PathBuf::from(tftp_trimmed);
+                    validate_tftp_root(&path).map_err(|e| format!("Switch '{name}': {e}"))?;
+                    Some(path)
+                };
+
+                let boot_trimmed = self.boot_file.trim();
+                if boot_trimmed.len() > 127 {
+                    return Err(format!(
+                        "Switch '{name}': boot filename must be 127 bytes or fewer."
+                    ));
+                }
+                let boot_file = if boot_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(boot_trimmed.to_owned())
+                };
+
+                let nfs_trimmed = self.nfs_root.trim();
+                let (nfs_root, nfs_export_path) = if nfs_trimmed.is_empty() {
+                    (None, None)
+                } else {
+                    let path = PathBuf::from(nfs_trimmed);
+                    validate_nfs_root(&path).map_err(|e| format!("Switch '{name}': {e}"))?;
+                    let export = validate_nfs_export_path(&self.nfs_export)
+                        .map_err(|e| format!("Switch '{name}': {e}"))?;
+                    (Some(path), Some(export))
+                };
+
                 let gateway_mac = if self.id == DEFAULT_NAT_SWITCH_ID {
                     DEFAULT_GATEWAY_MAC
                 } else {
@@ -267,6 +311,12 @@ impl StoredVirtualSwitch {
                         dhcp_enabled: self.dhcp_enabled,
                         dhcp_range_start: dhcp_start,
                         dhcp_range_end: dhcp_end,
+                        netboot: NetbootConfig {
+                            tftp_root,
+                            boot_file,
+                            nfs_root,
+                            nfs_export_path,
+                        },
                     }),
                 })
             }
@@ -297,6 +347,10 @@ pub fn default_virtual_switches() -> Vec<StoredVirtualSwitch> {
             dhcp_enabled: false,
             dhcp_start: "10.0.3.10".to_owned(),
             dhcp_end: "10.0.3.200".to_owned(),
+            tftp_root: String::new(),
+            boot_file: String::new(),
+            nfs_root: String::new(),
+            nfs_export: DEFAULT_NFS_EXPORT_PATH.to_owned(),
         },
     ]
 }
@@ -1792,6 +1846,25 @@ mod tests {
 
         let mut sw = StoredVirtualSwitch::default();
         assert!(sw.to_switch_config().is_ok());
+        sw.tftp_root = std::env::temp_dir().display().to_string();
+        sw.boot_file = "ofwboot.xcf".to_owned();
+        assert!(sw.to_switch_config().is_ok());
+        sw.boot_file = "a".repeat(128);
+        assert!(sw.to_switch_config().is_err());
+        sw.boot_file = "ofwboot.xcf".to_owned();
+        sw.tftp_root = std::env::temp_dir()
+            .join("rustyppc-definitely-missing-tftp-dir")
+            .display()
+            .to_string();
+        assert!(sw.to_switch_config().is_err());
+        sw.tftp_root.clear();
+        sw.nfs_root = std::env::temp_dir().display().to_string();
+        sw.nfs_export = "/export".to_owned();
+        assert!(sw.to_switch_config().is_ok());
+        sw.nfs_export = "/../bad".to_owned();
+        assert!(sw.to_switch_config().is_err());
+        sw.nfs_export = "/export".to_owned();
+        sw.nfs_root.clear();
         sw.dhcp_start = "10.0.2.1".to_owned(); // overlaps gateway
         assert!(sw.to_switch_config().is_err());
         sw.dhcp_start = "10.0.3.10".to_owned(); // outside /24

@@ -78,6 +78,10 @@ pub enum FieldId {
     AppSwitchDhcpEnabled,
     AppSwitchDhcpStart,
     AppSwitchDhcpEnd,
+    AppSwitchTftpRoot,
+    AppSwitchBootFile,
+    AppSwitchNfsRoot,
+    AppSwitchNfsExport,
     AppSwitchStatus,
     EthSwitch,
     EthConnected,
@@ -709,7 +713,7 @@ pub fn build_app_settings_sections(
                     });
                     cfg_fields.push(FormField {
                         id: FieldId::AppSwitchDhcpEnabled,
-                        label: "Enable built-in DHCPv4 server",
+                        label: "Enable built-in BOOTP / DHCPv4 server",
                         help: "",
                         enabled: Enabled::Yes,
                         kind: FieldKind::Checkbox {
@@ -745,6 +749,113 @@ pub fn build_app_settings_sections(
                     title: "Switch Configuration",
                     fields: cfg_fields,
                 });
+
+                if sw.mode == StoredSwitchMode::Nat {
+                    let tftp_trimmed = sw.tftp_root.trim();
+                    let tftp_status = if tftp_trimmed.is_empty() {
+                        None
+                    } else if Path::new(tftp_trimmed).is_dir() {
+                        Some(FieldStatus {
+                            tone: StatusTone::Ok,
+                            text: format!("TFTP active on {}:69", sw.gateway_ip.trim()),
+                        })
+                    } else {
+                        Some(FieldStatus {
+                            tone: StatusTone::Error,
+                            text: "Directory does not exist.".to_owned(),
+                        })
+                    };
+                    let boot_file_enabled = if sw.dhcp_enabled {
+                        Enabled::Yes
+                    } else {
+                        Enabled::No(
+                            "Enable the BOOTP / DHCPv4 server above to advertise a default boot file.",
+                        )
+                    };
+                    let nfs_trimmed = sw.nfs_root.trim();
+                    let nfs_export_display = if sw.nfs_export.trim().is_empty() {
+                        "/export"
+                    } else {
+                        sw.nfs_export.trim()
+                    };
+                    let nfs_status = if nfs_trimmed.is_empty() {
+                        None
+                    } else if Path::new(nfs_trimmed).is_dir() {
+                        Some(FieldStatus {
+                            tone: StatusTone::Ok,
+                            text: format!(
+                                "Read-only NFS v2/v3 active on {}:{}",
+                                sw.gateway_ip.trim(),
+                                nfs_export_display
+                            ),
+                        })
+                    } else {
+                        Some(FieldStatus {
+                            tone: StatusTone::Error,
+                            text: "Directory does not exist.".to_owned(),
+                        })
+                    };
+                    let nfs_export_enabled = if nfs_trimmed.is_empty() {
+                        Enabled::No(
+                            "Select an NFS root directory above to configure its export path.",
+                        )
+                    } else {
+                        Enabled::Yes
+                    };
+                    sections.push(FormSection {
+                        title: "Netboot Services (BOOTP / TFTP / NFS)",
+                        fields: vec![
+                            FormField {
+                                id: FieldId::AppSwitchTftpRoot,
+                                label: "TFTP Root Directory",
+                                help: "",
+                                enabled: Enabled::Yes,
+                                kind: FieldKind::PathPicker {
+                                    value: sw.tftp_root.clone(),
+                                    placeholder: "Disabled (leave empty to turn off TFTP)",
+                                    browse_label: "Browse...",
+                                    secondary_action: None,
+                                    status: tftp_status,
+                                },
+                            },
+                            FormField {
+                                id: FieldId::AppSwitchBootFile,
+                                label: "Default Boot Filename",
+                                help: "",
+                                enabled: boot_file_enabled,
+                                kind: FieldKind::Text {
+                                    value: sw.boot_file.clone(),
+                                    placeholder: "ofwboot.xcf",
+                                    multiline: false,
+                                },
+                            },
+                            FormField {
+                                id: FieldId::AppSwitchNfsRoot,
+                                label: "NFS Root Directory (Read-Only)",
+                                help: "",
+                                enabled: Enabled::Yes,
+                                kind: FieldKind::PathPicker {
+                                    value: sw.nfs_root.clone(),
+                                    placeholder: "Disabled (leave empty to turn off NFS)",
+                                    browse_label: "Browse...",
+                                    secondary_action: None,
+                                    status: nfs_status,
+                                },
+                            },
+                            FormField {
+                                id: FieldId::AppSwitchNfsExport,
+                                label: "NFS Export Path (Option 17)",
+                                help: "",
+                                enabled: nfs_export_enabled,
+                                kind: FieldKind::Text {
+                                    value: sw.nfs_export.clone(),
+                                    placeholder: "/export",
+                                    multiline: false,
+                                },
+                            },
+                        ],
+                    });
+                }
             }
 
             if let Some(info) = live_switch_info {

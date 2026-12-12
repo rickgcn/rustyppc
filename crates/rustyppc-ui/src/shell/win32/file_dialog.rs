@@ -6,9 +6,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog,
-    FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
+    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::core::PCWSTR;
 
@@ -34,6 +34,35 @@ pub fn pick_open_file(
             extensions,
             FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST,
         );
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        shell_item_path(&item)
+    }
+}
+
+/// Opens a native Windows Folder Picker dialog (`FOS_PICKFOLDERS`) owned by `owner`.
+pub fn pick_folder(owner: HWND, title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    // SAFETY: COM is initialized on the UI thread in `win32::run`.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let base: IFileDialog = dialog.clone().into();
+        let title_w = to_wide(title);
+        let _ = base.SetTitle(PCWSTR(title_w.as_ptr()));
+        if let Ok(opts) = base.GetOptions() {
+            let _ =
+                base.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        if let Some(dir) = initial_dir
+            && dir.is_dir()
+        {
+            let dir_w = to_wide(&dir.display().to_string());
+            if let Ok(folder) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+            {
+                let _ = base.SetFolder(&folder);
+            }
+        }
         dialog.Show(Some(owner)).ok()?;
         let item = dialog.GetResult().ok()?;
         shell_item_path(&item)

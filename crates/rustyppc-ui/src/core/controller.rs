@@ -136,6 +136,8 @@ pub enum DialogId {
         is_floppy: bool,
     },
     StartSwitchPcap(String),
+    PickSwitchTftpRoot,
+    PickSwitchNfsRoot,
 }
 
 /// Result returned by a native shell dialog back into [`AppController::apply`].
@@ -166,6 +168,11 @@ pub enum Effect {
         initial_dir: Option<PathBuf>,
         filter_name: &'static str,
         extensions: &'static [&'static str],
+    },
+    PickFolder {
+        id: DialogId,
+        title: String,
+        initial_dir: Option<PathBuf>,
     },
     SaveFile {
         id: DialogId,
@@ -232,6 +239,7 @@ pub enum AppAction {
     // Global Application Settings sub-window
     AppSettingsSelectCategory(AppSettingsCategory),
     AppSettingsFieldChanged(FieldId, FieldValue),
+    AppSettingsBrowseField(FieldId),
     AppSettingsFieldAction(FieldActionId),
     AppSettingsSave,
     AppSettingsCancel,
@@ -1462,6 +1470,37 @@ impl AppController {
             AppAction::AppSettingsFieldChanged(id, val) => {
                 self.apply_app_settings_field(id, val);
             }
+            AppAction::AppSettingsBrowseField(id) => match id {
+                FieldId::AppSwitchTftpRoot => {
+                    let initial_dir = self
+                        .app_settings
+                        .as_ref()
+                        .and_then(|st| st.prefs.switches.get(st.selected_switch_idx))
+                        .map(|sw| sw.tftp_root.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from);
+                    effects.push(Effect::PickFolder {
+                        id: DialogId::PickSwitchTftpRoot,
+                        title: "Select TFTP Root Directory".to_owned(),
+                        initial_dir,
+                    });
+                }
+                FieldId::AppSwitchNfsRoot => {
+                    let initial_dir = self
+                        .app_settings
+                        .as_ref()
+                        .and_then(|st| st.prefs.switches.get(st.selected_switch_idx))
+                        .map(|sw| sw.nfs_root.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from);
+                    effects.push(Effect::PickFolder {
+                        id: DialogId::PickSwitchNfsRoot,
+                        title: "Select NFS Root Directory".to_owned(),
+                        initial_dir,
+                    });
+                }
+                _ => {}
+            },
             AppAction::AppSettingsFieldAction(act_id) => {
                 self.handle_app_settings_field_action(act_id, &mut effects);
             }
@@ -2110,6 +2149,26 @@ impl AppController {
                     sw.dhcp_end = ip;
                 }
             }
+            (FieldId::AppSwitchTftpRoot, FieldValue::Text(dir)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.tftp_root = dir;
+                }
+            }
+            (FieldId::AppSwitchBootFile, FieldValue::Text(file)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.boot_file = file;
+                }
+            }
+            (FieldId::AppSwitchNfsRoot, FieldValue::Text(dir)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.nfs_root = dir;
+                }
+            }
+            (FieldId::AppSwitchNfsExport, FieldValue::Text(export)) => {
+                if let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx) {
+                    sw.nfs_export = export;
+                }
+            }
             _ => {}
         }
     }
@@ -2141,6 +2200,10 @@ impl AppController {
                     dhcp_enabled: true,
                     dhcp_start: format!("10.0.{octet}.10"),
                     dhcp_end: format!("10.0.{octet}.200"),
+                    tftp_root: String::new(),
+                    boot_file: String::new(),
+                    nfs_root: String::new(),
+                    nfs_export: "/export".to_owned(),
                 });
                 st.selected_switch_idx = st.prefs.switches.len() - 1;
             }
@@ -2820,6 +2883,20 @@ impl AppController {
             (DialogId::PickSerialLogSettings, DialogAnswer::Path(Some(path))) => {
                 if let Some(ref mut st) = self.settings {
                     st.profile.devices.serial_a.log_path = path.display().to_string();
+                }
+            }
+            (DialogId::PickSwitchTftpRoot, DialogAnswer::Path(Some(path))) => {
+                if let Some(ref mut st) = self.app_settings
+                    && let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx)
+                {
+                    sw.tftp_root = path.display().to_string();
+                }
+            }
+            (DialogId::PickSwitchNfsRoot, DialogAnswer::Path(Some(path))) => {
+                if let Some(ref mut st) = self.app_settings
+                    && let Some(sw) = st.prefs.switches.get_mut(st.selected_switch_idx)
+                {
+                    sw.nfs_root = path.display().to_string();
                 }
             }
             (DialogId::SaveScreenshot(slug), DialogAnswer::Path(Some(path))) => {

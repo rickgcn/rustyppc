@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::shell::win32::effects::{reveal_path, show_alert};
-use crate::shell::win32::file_dialog::{pick_open_file, pick_save_file};
+use crate::shell::win32::file_dialog::{pick_folder, pick_open_file, pick_save_file};
 use crate::shell::win32::form_view::{
     EditPool, FormFrame, FormHitTarget, ctrl_id_to_field, render_form_sections, show_popup_choices,
 };
@@ -203,6 +203,17 @@ impl ModalState {
                         filter_name,
                         extensions,
                     );
+                    let next = self
+                        .ctrl_mut()
+                        .apply(AppAction::DialogResult(id, DialogAnswer::Path(picked)));
+                    queue.extend(next);
+                }
+                Effect::PickFolder {
+                    id,
+                    title,
+                    initial_dir,
+                } => {
+                    let picked = pick_folder(self.hwnd, &title, initial_dir.as_deref());
                     let next = self
                         .ctrl_mut()
                         .apply(AppAction::DialogResult(id, DialogAnswer::Path(picked)));
@@ -953,7 +964,7 @@ impl ModalState {
                 FormHitTarget::Browse(id) => {
                     let act = match self.mode {
                         DialogMode::Wizard => AppAction::WizardBrowseRom,
-                        DialogMode::AppSettings => return,
+                        DialogMode::AppSettings => AppAction::AppSettingsBrowseField(id),
                         DialogMode::Settings => AppAction::SettingsBrowseField(id),
                         DialogMode::NewDisk => AppAction::NewDiskBrowsePath,
                     };

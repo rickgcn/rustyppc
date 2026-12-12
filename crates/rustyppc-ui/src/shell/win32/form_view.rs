@@ -130,6 +130,10 @@ pub const fn field_to_ctrl_id(id: FieldId) -> u32 {
             FieldId::CpuClockMhz => 100,
             FieldId::CpuEngine => 101,
             FieldId::RtcClock => 102,
+            FieldId::AppSwitchTftpRoot => 103,
+            FieldId::AppSwitchBootFile => 104,
+            FieldId::AppSwitchNfsRoot => 105,
+            FieldId::AppSwitchNfsExport => 106,
             FieldId::StorageDevice(slot) => 32 + (slot as u32) * 4,
             FieldId::StorageImage(slot) => 33 + (slot as u32) * 4,
             FieldId::StorageReadOnly(slot) => 34 + (slot as u32) * 4,
@@ -180,6 +184,10 @@ pub const fn ctrl_id_to_field(ctrl_id: u32) -> Option<FieldId> {
         Some(100) => Some(FieldId::CpuClockMhz),
         Some(101) => Some(FieldId::CpuEngine),
         Some(102) => Some(FieldId::RtcClock),
+        Some(103) => Some(FieldId::AppSwitchTftpRoot),
+        Some(104) => Some(FieldId::AppSwitchBootFile),
+        Some(105) => Some(FieldId::AppSwitchNfsRoot),
+        Some(106) => Some(FieldId::AppSwitchNfsExport),
         Some(n) if n >= 32 && n < 96 => {
             let slot = ((n - 32) / 4) as u8;
             match (n - 32) % 4 {
