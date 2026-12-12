@@ -15,10 +15,13 @@
 //! - **Synchronous, `SDLC`, `HDLC`, and `LocalTalk` modes**: `CRC` generators/checkers (`WR0`
 //!   bits 7:6), `SDLC` status/byte-count FIFO (`RR6`/`RR7` via `WR15[2]`), `WR7'` auto-flag /
 //!   auto-EOM / auto-`RTS` bits, and `WR10` sync, loop, `FM`, and `NRZI` encoding.
-//! - **Transmit FIFO and baud-rate pacing**: The `ESCC` 4-byte transmit FIFO (`WR7'[5]`), baud
-//!   rate generator timing (`WR12`/`WR13` are stored and read back without throttling transfers),
-//!   and `DPLL` (`WR14` bits 7:5) are bypassed; [`Z8530::write_data`] forwards bytes synchronously
-//!   to [`SerialBackend`] while `RR0[2]` (`Tx Buffer Empty`) and `RR1[0]` (`All Sent`) stay set.
+//! - **Transmit FIFO and programmable baud-rate generator**: The `ESCC` 4-byte transmit FIFO
+//!   (`WR7'[5]`), `WR12`/`WR13` baud-rate divider timing (stored and read back without computing
+//!   variable bit rates), and `DPLL` (`WR14` bits 7:5) are bypassed; [`Z8530::write_data`]
+//!   forwards bytes synchronously to [`SerialBackend`] while `RR0[2]` (`Tx Buffer Empty`) and
+//!   `RR1[0]` (`All Sent`) stay set. Host-to-guest receive bytes are paced at a nominal 38,400 bps
+//!   character interval when virtual time advances so firmware polled `read-ahead` queues do not
+//!   overflow on multi-line pastes.
 //! - **Modem control and external/status edge tracking**: `DCD` (`RR0[3]`) and `CTS` (`RR0[5]`)
 //!   remain asserted; `Sync/Hunt`, `Break/Abort`, `WR15` external-status interrupt latching, and
 //!   `WR5` `DTR`/`RTS` output pins are not modeled.
@@ -42,6 +45,12 @@ use rustyppc_debug::trace::{NullTrace, TraceKind, TraceLevel, TraceSink, TraceSu
 use crate::serial::{NullSerial, SerialBackend};
 
 const RX_FIFO_CAPACITY: usize = 8;
+
+/// Nominal 38,400 bps 8N1 character arrival interval (`10 bits / 38,400 bps ≈ 260.4 µs`).
+///
+/// Prevents instantaneous host paste bursts from overrunning small firmware software `read-ahead`
+/// rings (such as Open Firmware's 15-byte SCC queue) while keeping single-keystroke latency zero.
+const RX_BYTE_INTERVAL_NS: u64 = 260_417;
 
 // WR1 bits (`Z8530UM §5.2.2`)
 const WR1_EXT_INT_EN: u8 = 1 << 0;
@@ -93,6 +102,7 @@ struct ChannelState {
     rx_ip: bool,
     tx_ip: bool,
     ext_ip: bool,
+    next_rx_ready: VirtTime,
     backend: Box<dyn SerialBackend>,
 }
 
@@ -107,6 +117,7 @@ impl ChannelState {
             rx_ip: false,
             tx_ip: false,
             ext_ip: false,
+            next_rx_ready: VirtTime::ZERO,
             backend,
         };
         ch.reset();
@@ -122,18 +133,42 @@ impl ChannelState {
         self.rx_ip = false;
         self.tx_ip = false;
         self.ext_ip = false;
+        self.next_rx_ready = VirtTime::ZERO;
     }
 
     fn extended_read_enabled(&self) -> bool {
         (self.wr7p & WR7P_EXTENDED_READ) != 0
     }
 
-    fn pull_backend_rx(&mut self) {
-        while self.rx_fifo.len() < RX_FIFO_CAPACITY {
-            let Some(byte) = self.backend.read_rx() else {
-                break;
-            };
+    fn pull_backend_rx(&mut self, now: VirtTime) {
+        if now == VirtTime::ZERO {
+            while self.rx_fifo.len() < RX_FIFO_CAPACITY {
+                let Some(byte) = self.backend.read_rx() else {
+                    break;
+                };
+                self.push_rx_byte(byte);
+            }
+            return;
+        }
+        if self.rx_fifo.len() < RX_FIFO_CAPACITY
+            && now >= self.next_rx_ready
+            && let Some(byte) = self.backend.read_rx()
+        {
             self.push_rx_byte(byte);
+            self.next_rx_ready =
+                VirtTime::from_nanos(now.as_nanos().saturating_add(RX_BYTE_INTERVAL_NS));
+        }
+    }
+
+    fn next_rx_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        if now != VirtTime::ZERO
+            && self.rx_fifo.len() < RX_FIFO_CAPACITY
+            && self.backend.has_rx()
+            && now < self.next_rx_ready
+        {
+            Some(self.next_rx_ready)
+        } else {
+            None
         }
     }
 
@@ -150,10 +185,10 @@ impl ChannelState {
         }
     }
 
-    fn read_data(&mut self) -> u8 {
-        self.pull_backend_rx();
+    fn read_data(&mut self, now: VirtTime) -> u8 {
+        self.pull_backend_rx(now);
         let byte = self.rx_fifo.pop_front().unwrap_or(0);
-        self.pull_backend_rx();
+        self.pull_backend_rx(now);
         if self.rx_fifo.is_empty() {
             self.rx_ip = false;
         }
@@ -173,8 +208,8 @@ impl ChannelState {
         }
     }
 
-    fn rr0(&mut self) -> u8 {
-        self.pull_backend_rx();
+    fn rr0(&mut self, now: VirtTime) -> u8 {
+        self.pull_backend_rx(now);
         let mut status = RR0_TX_EMPTY | RR0_DCD | RR0_CTS | RR0_TX_UNDERRUN;
         // In synchronous / SDLC modes (`WR4[3:2] == 0b00`, non-external sync), an idle receiver
         // stays in Hunt mode (`RR0[4] = 1`, `Z8530UM §5.3.1`) so LocalTalk carrier-sense sees an
@@ -182,7 +217,7 @@ impl ChannelState {
         if (self.wr[4] & 0x0C) == 0 && (self.wr[4] & 0x30) != 0x30 {
             status |= RR0_SYNC_HUNT;
         }
-        if !self.rx_fifo.is_empty() || self.backend.has_rx() {
+        if !self.rx_fifo.is_empty() {
             status |= RR0_RX_AVAIL;
         }
         status
@@ -234,6 +269,7 @@ impl ChannelState {
         self.rx_ip = reader.read_bool()?;
         self.tx_ip = reader.read_bool()?;
         self.ext_ip = reader.read_bool()?;
+        self.next_rx_ready = VirtTime::ZERO;
         Ok(())
     }
 }
@@ -300,19 +336,34 @@ impl Z8530 {
 
     /// Polls both host backends for newly arrived input bytes and updates interrupt lines.
     pub fn poll_rx(&mut self) {
-        self.channels[0].pull_backend_rx();
-        self.channels[1].pull_backend_rx();
+        let now = self.now;
+        self.channels[0].pull_backend_rx(now);
+        self.channels[1].pull_backend_rx(now);
         self.update_irqs();
+    }
+
+    /// Returns the earliest virtual time when the next queued host RX byte will arrive on wire.
+    pub fn next_rx_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        match (
+            self.channels[0].next_rx_deadline(now),
+            self.channels[1].next_rx_deadline(now),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Reads the control/status port for `channel`, auto-resetting `reg_ptr` to `0` (`Z8530UM §5.3`).
     pub fn read_control(&mut self, channel: Channel) -> u8 {
         let idx = channel as usize;
         let reg = self.channels[idx].reg_ptr;
+        let now = self.now;
         self.channels[idx].reg_ptr = 0;
 
         match reg {
-            0 => self.channels[idx].rr0(),
+            0 => self.channels[idx].rr0(now),
             1 => self.channels[idx].rr1(),
             2 => match channel {
                 Channel::A => self.wr2,
@@ -326,7 +377,7 @@ impl Z8530 {
                 if self.channels[idx].extended_read_enabled() {
                     self.channels[idx].wr[4]
                 } else {
-                    self.channels[idx].rr0()
+                    self.channels[idx].rr0(now)
                 }
             }
             5 => {
@@ -339,7 +390,7 @@ impl Z8530 {
             6 => self.wr2,
             7 => self.rr3(),
             8 => {
-                let b = self.channels[idx].read_data();
+                let b = self.channels[idx].read_data(now);
                 self.update_irqs();
                 b
             }
@@ -474,7 +525,7 @@ impl Z8530 {
                     );
                 }
                 if r == 1 {
-                    self.channels[idx].pull_backend_rx();
+                    self.channels[idx].pull_backend_rx(self.now);
                     if !self.channels[idx].rx_fifo.is_empty() && (value & WR1_RX_INT_MODE_MASK) != 0
                     {
                         self.channels[idx].rx_ip = true;
@@ -487,7 +538,7 @@ impl Z8530 {
     }
 
     pub fn read_data(&mut self, channel: Channel) -> u8 {
-        let byte = self.channels[channel as usize].read_data();
+        let byte = self.channels[channel as usize].read_data(self.now);
         self.update_irqs();
         if self
             .trace
@@ -741,5 +792,47 @@ mod tests {
         scc.write_control(Channel::B, 0x04);
         scc.write_control(Channel::B, 0x30);
         assert_eq!(scc.read_control(Channel::B) & RR0_SYNC_HUNT, 0);
+    }
+
+    #[test]
+    fn rx_burst_is_paced_at_character_interval_when_virtual_time_advances() {
+        let host_a = Arc::new(Mutex::new(TestBuffer::default()));
+        let mut scc = Z8530::new(
+            Box::new(SharedBuffer(Arc::clone(&host_a))),
+            Box::new(NullSerial),
+            None,
+            line::SCC_A,
+            line::SCC_B,
+        );
+
+        let payload = b"hex\r: $D find-device ;\runselect-dev";
+        host_a.lock().unwrap().rx.extend(payload);
+
+        let mut now_ns = 1_000_000_000u64;
+        let mut received = Vec::new();
+        scc.set_now(VirtTime::from_nanos(now_ns));
+
+        // First byte arrives immediately with zero interactive latency.
+        assert_ne!(scc.read_control(Channel::A) & RR0_RX_AVAIL, 0);
+        received.push(scc.read_data(Channel::A));
+
+        // Immediately afterwards (same timestamp), the next byte is not yet ready on the wire.
+        assert_eq!(scc.read_control(Channel::A) & RR0_RX_AVAIL, 0);
+        assert_eq!(
+            scc.next_rx_deadline(VirtTime::from_nanos(now_ns)),
+            Some(VirtTime::from_nanos(now_ns + RX_BYTE_INTERVAL_NS))
+        );
+
+        // Advance time step-by-step and verify every byte arrives intact in order.
+        while received.len() < payload.len() {
+            now_ns += RX_BYTE_INTERVAL_NS;
+            scc.set_now(VirtTime::from_nanos(now_ns));
+            assert_ne!(scc.read_control(Channel::A) & RR0_RX_AVAIL, 0);
+            received.push(scc.read_data(Channel::A));
+        }
+
+        assert_eq!(received.as_slice(), payload);
+        assert_eq!(scc.read_control(Channel::A) & RR0_RX_AVAIL, 0);
+        assert_eq!(scc.next_rx_deadline(VirtTime::from_nanos(now_ns)), None);
     }
 }

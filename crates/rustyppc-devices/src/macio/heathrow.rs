@@ -750,12 +750,20 @@ impl PciDevice for Heathrow {
             offset::ESCC_LEGACY_START..=offset::ESCC_LEGACY_END => {
                 self.scc.poll_rx();
                 let (ch, is_data) = decode_escc_legacy(offset - offset::ESCC_LEGACY_START);
-                Ok(self.read_escc(ch, is_data))
+                let val = self.read_escc(ch, is_data);
+                if self.scc.next_rx_deadline(self.now).is_some() {
+                    self.deadline_dirty = true;
+                }
+                Ok(val)
             }
             offset::ESCC_START..=offset::ESCC_END => {
                 self.scc.poll_rx();
                 let (ch, is_data) = decode_escc_macrisc(offset - offset::ESCC_START);
-                Ok(self.read_escc(ch, is_data))
+                let val = self.read_escc(ch, is_data);
+                if self.scc.next_rx_deadline(self.now).is_some() {
+                    self.deadline_dirty = true;
+                }
+                Ok(val)
             }
             offset::VIA1_START..=offset::VIA1_END => {
                 self.via_cuda.tick(self.now);
@@ -1148,6 +1156,7 @@ impl PciDevice for Heathrow {
     fn next_deadline(&self, now: VirtTime) -> Option<VirtTime> {
         let candidates = [
             self.via_cuda.next_deadline(now),
+            self.scc.next_rx_deadline(now),
             self.mesh_dma_deadline,
             self.swim3.lock().unwrap().next_deadline(now),
             self.swim3_dma_deadline,
