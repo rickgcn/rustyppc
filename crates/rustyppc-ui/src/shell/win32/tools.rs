@@ -8,12 +8,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustyppc_debug::trace::{TraceChannel, TraceDelta, TraceFilter, TraceLevel, TraceSubsystem};
 use rustyppc_ui::core::controller::{AppAction, AppController, RightPaneView};
 use rustyppc_ui::core::dock::DockPanelId;
+use rustyppc_ui::core::runtime::SerialConsoleHandle;
 use rustyppc_ui::core::store::{SerialBackendKind, WindowGeometry};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -25,28 +25,30 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
-    GWLP_WNDPROC, GetClientRect, GetParent, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsZoomed, LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PASTE,
-    WM_PRINTCLIENT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_HSCROLL, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, IDC_ARROW,
+    IDC_HAND, IsIconic, IsWindow, IsZoomed, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_HSCROLL, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::shell::win32::effects::{copy_to_clipboard, read_clipboard_text};
+use crate::shell::win32::effects::copy_to_clipboard;
 use crate::shell::win32::form_view::show_popup_choices;
 use crate::shell::win32::gfx::{D2dCanvas, RectF, TextAlign, TextStyle};
 use crate::shell::win32::menu::to_wide;
+use crate::shell::win32::terminal::{
+    create_vt_terminal, set_vt_terminal_dpi, sync_vt_terminal, vt_terminal_selected_text,
+};
 use crate::shell::win32::theme::{
     Rgb, WinPalette, apply_control_dark_scrollbar, apply_titlebar_dark_mode,
 };
@@ -67,7 +69,6 @@ const TRACE_STRIP_H: f32 = 62.0;
 const PAD: f32 = 12.0;
 
 const EM_SETSEL: u32 = 0x00B1;
-const EM_SETRECT: u32 = 0x00B3;
 const EM_SCROLLCARET: u32 = 0x00B7;
 const EM_REPLACESEL: u32 = 0x00C2;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
@@ -196,30 +197,18 @@ impl TraceStreamTracker {
     }
 }
 
-/// Subclass payload stored in `GWLP_USERDATA` on the main window's docked Serial Console `EDIT`.
-struct DockedSerialEditData {
-    owner: HWND,
-    queue: ToolActionQueue,
-    orig_proc: isize,
-    can_send: AtomicBool,
-}
-
-/// Manages both docked child `EDIT` hosts inside the main window and floating modeless OS windows.
+/// Manages docked tool child windows inside the main window and floating modeless OS windows.
 pub struct ToolWindows {
     owner: HWND,
     queue: ToolActionQueue,
-    // Docked child EDIT controls parented to `owner`.
-    docked_serial_edit: HWND,
-    docked_serial_data: *mut DockedSerialEditData,
+    // Docked child controls parented to `owner`.
+    docked_serial_term: HWND,
     docked_trace_edit: HWND,
     docked_mono_font: HFONT,
     docked_serial_px: Option<(i32, i32, i32, i32)>,
     docked_trace_px: Option<(i32, i32, i32, i32)>,
     docked_serial_visible: bool,
     docked_trace_visible: bool,
-    docked_serial_slug: String,
-    docked_serial_seq: u64,
-    docked_serial_text: String,
     docked_trace_tracker: TraceStreamTracker,
     last_dark_scrollbar: Option<bool>,
     // Floating modeless OS windows.
@@ -230,56 +219,38 @@ pub struct ToolWindows {
 }
 
 impl ToolWindows {
-    pub fn new(owner: HWND, queue: ToolActionQueue, dpi: f32, is_dark: bool) -> Self {
+    pub fn new(owner: HWND, queue: ToolActionQueue, dpi: f32, palette: WinPalette) -> Self {
         register_tool_classes();
-        // SAFETY: Creates hidden multiline read-only child `EDIT` hosts on `owner` UI thread.
-        let (docked_serial_edit, docked_serial_data, docked_trace_edit, docked_mono_font) = unsafe {
-            let serial_edit = create_readonly_multiline_edit(owner, false, false);
-            let orig_proc = SetWindowLongPtrW(
-                serial_edit,
-                GWLP_WNDPROC,
-                docked_serial_edit_proc as *const () as isize,
-            );
-            let data = Box::into_raw(Box::new(DockedSerialEditData {
-                owner,
-                queue: Rc::clone(&queue),
-                orig_proc,
-                can_send: AtomicBool::new(false),
-            }));
-            SetWindowLongPtrW(serial_edit, GWLP_USERDATA, data as isize);
-
+        let docked_serial_term =
+            create_vt_terminal(owner, owner, Rc::clone(&queue), palette, false);
+        // SAFETY: Creates hidden multiline read-only child `EDIT` host for Debug Trace on UI thread.
+        let (docked_trace_edit, docked_mono_font) = unsafe {
             let trace_edit = create_readonly_multiline_edit(owner, true, false);
             let font = create_mono_font(dpi, 12.5);
-            for edit in [serial_edit, trace_edit] {
-                if !edit.0.is_null() {
-                    let _ = SendMessageW(
-                        edit,
-                        WM_SETFONT,
-                        Some(WPARAM(font.0 as usize)),
-                        Some(LPARAM(1)),
-                    );
-                    apply_control_dark_scrollbar(edit, is_dark);
-                }
+            if !trace_edit.0.is_null() {
+                let _ = SendMessageW(
+                    trace_edit,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                apply_control_dark_scrollbar(trace_edit, palette.is_dark);
             }
-            (serial_edit, data, trace_edit, font)
+            (trace_edit, font)
         };
 
         Self {
             owner,
             queue,
-            docked_serial_edit,
-            docked_serial_data,
+            docked_serial_term,
             docked_trace_edit,
             docked_mono_font,
             docked_serial_px: None,
             docked_trace_px: None,
             docked_serial_visible: false,
             docked_trace_visible: false,
-            docked_serial_slug: String::new(),
-            docked_serial_seq: u64::MAX,
-            docked_serial_text: String::new(),
             docked_trace_tracker: TraceStreamTracker::new(),
-            last_dark_scrollbar: Some(is_dark),
+            last_dark_scrollbar: Some(palette.is_dark),
             serial_hwnd: None,
             trace_hwnd: None,
             opening_serial: false,
@@ -288,6 +259,7 @@ impl ToolWindows {
     }
 
     pub fn on_dpi_changed(&mut self, dpi: f32) {
+        set_vt_terminal_dpi(self.docked_serial_term, dpi);
         if !self.docked_mono_font.0.is_null() {
             // SAFETY: Releases prior GDI font owned by `ToolWindows`.
             unsafe {
@@ -295,24 +267,27 @@ impl ToolWindows {
             }
         }
         self.docked_mono_font = create_mono_font(dpi, 12.5);
-        for edit in [self.docked_serial_edit, self.docked_trace_edit] {
-            if !edit.0.is_null() {
-                // SAFETY: Applies updated DPI-scaled monospace font to docked `EDIT` hosts.
-                unsafe {
-                    let _ = SendMessageW(
-                        edit,
-                        WM_SETFONT,
-                        Some(WPARAM(self.docked_mono_font.0 as usize)),
-                        Some(LPARAM(1)),
-                    );
-                }
+        if !self.docked_trace_edit.0.is_null() {
+            // SAFETY: Applies updated DPI-scaled monospace font to docked trace `EDIT`.
+            unsafe {
+                let _ = SendMessageW(
+                    self.docked_trace_edit,
+                    WM_SETFONT,
+                    Some(WPARAM(self.docked_mono_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
             }
         }
         self.docked_serial_px = None;
         self.docked_trace_px = None;
     }
 
-    /// Repositions and shows/hides the main window's docked `EDIT` controls to match solved layout.
+    /// Returns selected text in the docked Serial Console, if any.
+    pub fn docked_serial_selected_text(&self) -> Option<String> {
+        vt_terminal_selected_text(self.docked_serial_term)
+    }
+
+    /// Repositions and shows/hides the main window's docked tool controls to match solved layout.
     pub fn sync_docked_rects(
         &mut self,
         serial_rect: Option<RectF>,
@@ -331,21 +306,19 @@ impl ToolWindows {
             trace_rect
         };
 
-        sync_child_edit_rect(
-            self.docked_serial_edit,
+        sync_child_rect(
+            self.docked_serial_term,
             eff_serial,
             dpi_scale,
             &mut self.docked_serial_px,
             &mut self.docked_serial_visible,
-            true,
         );
-        sync_child_edit_rect(
+        sync_child_rect(
             self.docked_trace_edit,
             eff_trace,
             dpi_scale,
             &mut self.docked_trace_px,
             &mut self.docked_trace_visible,
-            false,
         );
     }
 
@@ -431,16 +404,14 @@ impl ToolWindows {
     pub fn sync(&mut self, ctrl: &AppController, palette: WinPalette) {
         self.prune_closed();
 
-        // Update dark scrollbars on docked controls whenever theme changes.
+        // Update dark scrollbar on docked trace control whenever theme changes.
         if self.last_dark_scrollbar != Some(palette.is_dark) {
             self.last_dark_scrollbar = Some(palette.is_dark);
-            for edit in [self.docked_serial_edit, self.docked_trace_edit] {
-                if !edit.0.is_null() {
-                    apply_control_dark_scrollbar(edit, palette.is_dark);
-                    // SAFETY: Forces docked `EDIT` repaint after theme switch.
-                    unsafe {
-                        let _ = InvalidateRect(Some(edit), None, true);
-                    }
+            if !self.docked_trace_edit.0.is_null() {
+                apply_control_dark_scrollbar(self.docked_trace_edit, palette.is_dark);
+                // SAFETY: Forces docked trace `EDIT` repaint after theme switch.
+                unsafe {
+                    let _ = InvalidateRect(Some(self.docked_trace_edit), None, true);
                 }
             }
         }
@@ -448,26 +419,16 @@ impl ToolWindows {
         let in_display =
             !ctrl.is_fullscreen() && matches!(ctrl.right_pane(), RightPaneView::Display(_));
 
-        // 1. Sync docked Serial Console content & input readiness.
+        // 1. Sync docked Serial Console VT100 terminal.
         let serial_snap = SerialSnapshot::from_controller(ctrl);
-        if !self.docked_serial_data.is_null() {
-            // SAFETY: Single-threaded UI update to owned `DockedSerialEditData`.
-            unsafe {
-                (*self.docked_serial_data)
-                    .can_send
-                    .store(serial_snap.can_send, Ordering::Release);
-            }
-        }
-        if !self.docked_serial_edit.0.is_null()
-            && (self.docked_serial_slug != serial_snap.slug
-                || self.docked_serial_seq != serial_snap.tx_seq
-                || self.docked_serial_text != serial_snap.text)
-        {
-            self.docked_serial_slug = serial_snap.slug.clone();
-            self.docked_serial_seq = serial_snap.tx_seq;
-            self.docked_serial_text = serial_snap.text.clone();
-            set_edit_text_crlf(self.docked_serial_edit, &self.docked_serial_text, true);
-        }
+        sync_vt_terminal(
+            self.docked_serial_term,
+            &serial_snap.slug,
+            serial_snap.handle.clone(),
+            serial_snap.can_send,
+            &serial_snap.placeholder,
+            palette,
+        );
 
         // 2. Sync docked Debug Trace incremental live stream.
         if !self.docked_trace_edit.0.is_null() {
@@ -508,27 +469,10 @@ impl ToolWindows {
         }
     }
 
-    /// Destroys all floating windows and cleans up docked subclass payloads before main close.
+    /// Destroys all floating tool windows before main window close.
     pub fn destroy_all(&mut self) {
         self.close_serial();
         self.close_trace();
-        if !self.docked_serial_data.is_null() {
-            // SAFETY: Restores original `EDIT` proc and reclaims `DockedSerialEditData`.
-            unsafe {
-                let data = Box::from_raw(self.docked_serial_data);
-                self.docked_serial_data = std::ptr::null_mut();
-                if IsWindow(Some(self.docked_serial_edit)).as_bool() {
-                    if data.orig_proc != 0 {
-                        let _ = SetWindowLongPtrW(
-                            self.docked_serial_edit,
-                            GWLP_WNDPROC,
-                            data.orig_proc,
-                        );
-                    }
-                    SetWindowLongPtrW(self.docked_serial_edit, GWLP_USERDATA, 0);
-                }
-            }
-        }
     }
 
     fn prune_closed(&mut self) {
@@ -585,15 +529,14 @@ impl Drop for ToolWindows {
     }
 }
 
-fn sync_child_edit_rect(
-    edit: HWND,
+fn sync_child_rect(
+    child: HWND,
     rect: Option<RectF>,
     dpi_scale: f32,
     cached_px: &mut Option<(i32, i32, i32, i32)>,
     visible: &mut bool,
-    reset_wrap_rect: bool,
 ) {
-    if edit.0.is_null() {
+    if child.0.is_null() {
         return;
     }
     match rect {
@@ -606,124 +549,28 @@ fn sync_child_edit_rect(
             );
             if *cached_px != Some(px) {
                 *cached_px = Some(px);
-                // SAFETY: Repositions child `EDIT` inside its dock zone body rect.
+                // SAFETY: Repositions child tool control inside its dock zone body rect.
                 unsafe {
-                    let _ = MoveWindow(edit, px.0, px.1, px.2, px.3, true);
-                    if reset_wrap_rect {
-                        let _ = SendMessageW(edit, EM_SETRECT, Some(WPARAM(0)), Some(LPARAM(0)));
-                    }
+                    let _ = MoveWindow(child, px.0, px.1, px.2, px.3, true);
                 }
             }
             if !*visible {
                 *visible = true;
-                // SAFETY: Shows docked `EDIT` control when its tab is active in Display view.
+                // SAFETY: Shows docked tool control when its tab is active in Display view.
                 unsafe {
-                    let _ = ShowWindow(edit, SW_SHOW);
+                    let _ = ShowWindow(child, SW_SHOW);
                 }
             }
         }
         _ => {
             if *visible {
                 *visible = false;
-                // SAFETY: Hides docked `EDIT` control cleanly on Summary/Welcome/Fullscreen/drag.
+                // SAFETY: Hides docked tool control cleanly on Summary/Welcome/Fullscreen/drag.
                 unsafe {
-                    let _ = ShowWindow(edit, SW_HIDE);
+                    let _ = ShowWindow(child, SW_HIDE);
                 }
             }
         }
-    }
-}
-
-/// Subclass procedure turning the main window's docked Serial Console `EDIT` into a live terminal.
-unsafe extern "system" fn docked_serial_edit_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: Retrieves `DockedSerialEditData` stored in `GWLP_USERDATA` of this child `EDIT`.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DockedSerialEditData };
-    if ptr.is_null() {
-        // SAFETY: Fallback when subclass data has already been detached.
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    // SAFETY: Valid single-threaded UI pointer alive until `ToolWindows::destroy_all`.
-    let data = unsafe { &*ptr };
-    let can_send = data.can_send.load(Ordering::Acquire);
-    if let Some(res) =
-        handle_serial_edit_input(hwnd, msg, wparam, can_send, data.owner, &data.queue)
-    {
-        return res;
-    }
-    call_orig_wnd_proc(data.orig_proc, hwnd, msg, wparam, lparam)
-}
-
-fn handle_serial_edit_input(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    can_send: bool,
-    owner: HWND,
-    queue: &ToolActionQueue,
-) -> Option<LRESULT> {
-    match msg {
-        WM_KEYDOWN => {
-            let vk = (wparam.0 & 0xFFFF) as u16;
-            // SAFETY: Queries modifier keys on the UI thread.
-            let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) & (1 << 15)) != 0 };
-            let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) & (1 << 15)) != 0 };
-            if ctrl_down && shift_down && vk == b'C' as u16 {
-                // SAFETY: Copies current selection from the terminal `EDIT`.
-                unsafe {
-                    let _ = SendMessageW(hwnd, WM_COPY, None, None);
-                }
-                return Some(LRESULT(0));
-            }
-            if ctrl_down && vk == b'V' as u16 {
-                if can_send {
-                    send_clipboard_to_serial(hwnd, owner, queue);
-                }
-                return Some(LRESULT(0));
-            }
-            if can_send {
-                let seq: Option<&[u8]> = match vk {
-                    x if x == VK_UP.0 => Some(b"\x1b[A"),
-                    x if x == VK_DOWN.0 => Some(b"\x1b[B"),
-                    x if x == VK_RIGHT.0 => Some(b"\x1b[C"),
-                    x if x == VK_LEFT.0 => Some(b"\x1b[D"),
-                    x if x == VK_DELETE.0 => Some(b"\x7f"),
-                    x if x == VK_ESCAPE.0 => Some(b"\x1b"),
-                    _ => None,
-                };
-                if let Some(bytes) = seq {
-                    post_tool_action(owner, queue, AppAction::SerialSendBytes(bytes.to_vec()));
-                    return Some(LRESULT(0));
-                }
-            }
-            None
-        }
-        WM_CHAR => {
-            let ch = (wparam.0 & 0xFFFF) as u32;
-            // Skip Ctrl+V (handled in WM_KEYDOWN) and suppress default read-only EDIT beep.
-            if ch != 0x16
-                && can_send
-                && (ch == 0x0D
-                    || ch == 0x08
-                    || ch == 0x09
-                    || (0x01..=0x1A).contains(&ch)
-                    || (0x20..=0x7E).contains(&ch))
-            {
-                post_tool_action(owner, queue, AppAction::SerialSendBytes(vec![ch as u8]));
-            }
-            Some(LRESULT(0))
-        }
-        WM_PASTE => {
-            if can_send {
-                send_clipboard_to_serial(hwnd, owner, queue);
-            }
-            Some(LRESULT(0))
-        }
-        _ => None,
     }
 }
 
@@ -799,10 +646,11 @@ struct SerialSnapshot {
     slug: String,
     title: String,
     status_text: String,
+    placeholder: String,
     connected: bool,
     can_send: bool,
-    tx_seq: u64,
-    text: String,
+    has_output: bool,
+    handle: Option<SerialConsoleHandle>,
 }
 
 impl SerialSnapshot {
@@ -812,16 +660,17 @@ impl SerialSnapshot {
                 slug: String::new(),
                 title: "Serial Console".to_owned(),
                 status_text: "No Machine Selected".to_owned(),
+                placeholder: "No machine selected.".to_owned(),
                 connected: false,
                 can_send: false,
-                tx_seq: 0,
-                text: String::new(),
+                has_output: false,
+                handle: None,
             };
         };
 
         let title = format!("Serial Console — {}", profile.vm.name);
         let live = ctrl.selected_live();
-        let (status_text, connected, can_send, tx_seq, text) =
+        let (status_text, placeholder, connected, can_send, has_output, handle) =
             match profile.devices.serial_a.backend {
                 SerialBackendKind::Console => {
                     if let Some(vm) = live
@@ -829,18 +678,20 @@ impl SerialSnapshot {
                     {
                         (
                             "SCC Channel A · Connected".to_owned(),
+                            String::new(),
                             true,
                             true,
-                            handle.tx_seq(),
-                            vm.serial_text_cache.clone(),
+                            !vm.serial_text_cache.is_empty(),
+                            Some(handle.clone()),
                         )
                     } else {
                         (
                             "SCC Channel A · Powered Off".to_owned(),
+                            "Power on this machine to connect to SCC Channel A.".to_owned(),
                             false,
                             false,
-                            0,
-                            String::new(),
+                            false,
+                            None,
                         )
                     }
                 }
@@ -849,24 +700,30 @@ impl SerialSnapshot {
                         "SCC Channel A · TCP 127.0.0.1:{}",
                         profile.devices.serial_a.tcp_port
                     ),
+                    format!(
+                        "SCC Channel A is routed to TCP 127.0.0.1:{}.",
+                        profile.devices.serial_a.tcp_port
+                    ),
                     false,
                     false,
-                    0,
-                    String::new(),
+                    false,
+                    None,
                 ),
                 SerialBackendKind::File => (
                     "SCC Channel A · File Log".to_owned(),
+                    "SCC Channel A is writing to a log file.".to_owned(),
                     false,
                     false,
-                    0,
-                    String::new(),
+                    false,
+                    None,
                 ),
                 SerialBackendKind::None => (
                     "SCC Channel A · Disabled".to_owned(),
+                    "SCC Channel A is disabled in Machine Settings.".to_owned(),
                     false,
                     false,
-                    0,
-                    String::new(),
+                    false,
+                    None,
                 ),
             };
 
@@ -874,10 +731,11 @@ impl SerialSnapshot {
             slug: profile.slug.clone(),
             title,
             status_text,
+            placeholder,
             connected,
             can_send,
-            tx_seq,
-            text,
+            has_output,
+            handle,
         }
     }
 }
@@ -908,17 +766,13 @@ struct SerialWindowState {
     queue: ToolActionQueue,
     palette: WinPalette,
     canvas: D2dCanvas,
-    edit: HWND,
-    orig_edit_proc: isize,
-    mono_font: HFONT,
-    edit_bg_brush: HBRUSH,
+    term: HWND,
     title: String,
-    slug: String,
     status_text: String,
     connected: bool,
     can_send: bool,
-    last_seq: u64,
-    raw_text: String,
+    has_output: bool,
+    handle: Option<SerialConsoleHandle>,
     hits: Vec<SerialHit>,
     hovered: Option<SerialTarget>,
     pressed: Option<SerialTarget>,
@@ -951,52 +805,14 @@ impl SerialWindowState {
         }
     }
 
-    fn rebuild_theme_and_font(&mut self, dpi: f32) {
-        if !self.mono_font.0.is_null() {
-            // SAFETY: Releases prior GDI font.
-            unsafe {
-                let _ = DeleteObject(self.mono_font.into());
-            }
-        }
-        self.mono_font = create_mono_font(dpi, 13.0);
-        // SAFETY: Applies monospace ClearType font to child terminal `EDIT`.
-        unsafe {
-            let _ = SendMessageW(
-                self.edit,
-                WM_SETFONT,
-                Some(WPARAM(self.mono_font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-        }
-        self.rebuild_brush();
-    }
-
-    fn rebuild_brush(&mut self) {
-        if !self.edit_bg_brush.0.is_null() {
-            // SAFETY: Releases prior GDI background brush.
-            unsafe {
-                let _ = DeleteObject(self.edit_bg_brush.into());
-            }
-        }
-        // SAFETY: Creates solid brush matching terminal surface.
-        self.edit_bg_brush = unsafe { CreateSolidBrush(self.palette.bg_input.colorref()) };
-        apply_control_dark_scrollbar(self.edit, self.palette.is_dark);
-        // SAFETY: Forces child `EDIT` to repaint with updated colors.
-        unsafe {
-            let _ = InvalidateRect(Some(self.edit), None, true);
-        }
-    }
-
-    fn layout_edit(&self) {
+    fn layout_term(&self) {
         let (w_px, h_px) = self.client_size_px();
         let top_px = (SERIAL_HEADER_H * self.dpi_scale()).round() as i32;
-        let pad_px = (6.0 * self.dpi_scale()).round() as i32;
-        let ew = (w_px as i32 - pad_px * 2).max(1);
-        let eh = (h_px as i32 - top_px - pad_px * 2).max(1);
-        // SAFETY: Repositions child terminal `EDIT` below the header bar and resets its wrap rect.
+        let tw = (w_px as i32).max(1);
+        let th = (h_px as i32 - top_px).max(1);
+        // SAFETY: Repositions Direct2D VT100 terminal child flush below the header bar.
         unsafe {
-            let _ = MoveWindow(self.edit, pad_px, top_px + pad_px, ew, eh, true);
-            let _ = SendMessageW(self.edit, EM_SETRECT, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = MoveWindow(self.term, 0, top_px, tw, th, true);
         }
     }
 
@@ -1008,7 +824,6 @@ impl SerialWindowState {
         {
             self.palette = palette;
             apply_titlebar_dark_mode(self.hwnd, palette.is_dark);
-            self.rebuild_brush();
             dirty = true;
         }
         if self.title != snap.title {
@@ -1022,19 +837,23 @@ impl SerialWindowState {
         if self.status_text != snap.status_text
             || self.connected != snap.connected
             || self.can_send != snap.can_send
+            || self.has_output != snap.has_output
         {
             self.status_text = snap.status_text.clone();
             self.connected = snap.connected;
             self.can_send = snap.can_send;
+            self.has_output = snap.has_output;
             dirty = true;
         }
-        if self.slug != snap.slug || self.last_seq != snap.tx_seq || self.raw_text != snap.text {
-            self.slug = snap.slug.clone();
-            self.last_seq = snap.tx_seq;
-            self.raw_text = snap.text.clone();
-            set_edit_text_crlf(self.edit, &self.raw_text, true);
-            dirty = true;
-        }
+        self.handle = snap.handle.clone();
+        sync_vt_terminal(
+            self.term,
+            &snap.slug,
+            snap.handle.clone(),
+            snap.can_send,
+            &snap.placeholder,
+            palette,
+        );
         if dirty {
             self.invalidate();
         }
@@ -1093,17 +912,12 @@ impl SerialWindowState {
         let dock_rect = RectF::new(w_dip - PAD - 60.0, btn_y, 60.0, 26.0);
         let clear_rect = RectF::new(dock_rect.x - 66.0, btn_y, 60.0, 26.0);
         let copy_rect = RectF::new(clear_rect.x - 66.0, btn_y, 60.0, 26.0);
-        self.draw_header_btn(
-            copy_rect,
-            "Copy",
-            SerialTarget::Copy,
-            !self.raw_text.is_empty(),
-        );
+        self.draw_header_btn(copy_rect, "Copy", SerialTarget::Copy, self.has_output);
         self.draw_header_btn(
             clear_rect,
             "Clear",
             SerialTarget::Clear,
-            self.can_send && !self.raw_text.is_empty(),
+            self.can_send && self.has_output,
         );
         self.draw_header_btn(dock_rect, "Dock", SerialTarget::Dock, true);
 
@@ -1144,20 +958,6 @@ impl SerialWindowState {
             target,
             enabled,
         });
-    }
-}
-
-impl Drop for SerialWindowState {
-    fn drop(&mut self) {
-        // SAFETY: Releases GDI font and brush owned by the Serial Console window.
-        unsafe {
-            if !self.mono_font.0.is_null() {
-                let _ = DeleteObject(self.mono_font.into());
-            }
-            if !self.edit_bg_brush.0.is_null() {
-                let _ = DeleteObject(self.edit_bg_brush.into());
-            }
-        }
     }
 }
 
@@ -1227,26 +1027,26 @@ unsafe extern "system" fn serial_wnd_proc(
             let Ok(canvas) = D2dCanvas::new(hwnd, dpi) else {
                 return LRESULT(-1);
             };
-            let edit = create_readonly_multiline_edit(hwnd, false, true);
-            let orig_edit_proc =
-                SetWindowLongPtrW(edit, GWLP_WNDPROC, serial_edit_proc as *const () as isize);
-            let mut state = Box::new(SerialWindowState {
+            let term = create_vt_terminal(
+                hwnd,
+                payload.owner,
+                Rc::clone(&payload.queue),
+                payload.palette,
+                true,
+            );
+            let state = Box::new(SerialWindowState {
                 hwnd,
                 owner: payload.owner,
                 queue: Rc::clone(&payload.queue),
                 palette: payload.palette,
                 canvas,
-                edit,
-                orig_edit_proc,
-                mono_font: HFONT::default(),
-                edit_bg_brush: HBRUSH::default(),
+                term,
                 title: String::new(),
-                slug: String::new(),
                 status_text: String::new(),
                 connected: false,
                 can_send: false,
-                last_seq: u64::MAX,
-                raw_text: String::new(),
+                has_output: false,
+                handle: None,
                 hits: Vec::new(),
                 hovered: None,
                 pressed: None,
@@ -1254,10 +1054,9 @@ unsafe extern "system" fn serial_wnd_proc(
                 mouse_y: 0.0,
                 tracking_mouse: false,
             });
-            state.rebuild_theme_and_font(dpi);
-            state.layout_edit();
+            state.layout_term();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-            let _ = SetFocus(Some(edit));
+            let _ = SetFocus(Some(term));
         }
         return LRESULT(0);
     }
@@ -1289,14 +1088,14 @@ unsafe extern "system" fn serial_wnd_proc(
             LRESULT(0)
         }
         WM_SIZE => {
-            st.layout_edit();
+            st.layout_term();
             st.invalidate();
             LRESULT(0)
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             st.canvas.set_dpi(new_dpi);
-            st.rebuild_theme_and_font(new_dpi);
+            set_vt_terminal_dpi(st.term, new_dpi);
             // SAFETY: `lparam` points to Windows' suggested DPI-scaled `RECT`.
             unsafe {
                 let rc = &*(lparam.0 as *const RECT);
@@ -1310,18 +1109,9 @@ unsafe extern "system" fn serial_wnd_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            st.layout_edit();
+            st.layout_term();
             st.invalidate();
             LRESULT(0)
-        }
-        WM_CTLCOLORSTATIC => {
-            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-            // SAFETY: Applies Fluent terminal foreground and background to read-only `EDIT`.
-            unsafe {
-                SetTextColor(hdc, st.palette.text_primary.colorref());
-                SetBkColor(hdc, st.palette.bg_input.colorref());
-            }
-            LRESULT(st.edit_bg_brush.0 as isize)
         }
         WM_MOUSEMOVE => {
             if !st.tracking_mouse {
@@ -1386,7 +1176,7 @@ unsafe extern "system" fn serial_wnd_proc(
             } else {
                 // SAFETY: Clicking terminal chrome returns focus to the terminal input area.
                 unsafe {
-                    let _ = SetFocus(Some(st.edit));
+                    let _ = SetFocus(Some(st.term));
                 }
             }
             LRESULT(0)
@@ -1423,7 +1213,16 @@ unsafe extern "system" fn serial_wnd_proc(
                                 },
                             );
                         }
-                        SerialTarget::Copy => copy_to_clipboard(hwnd, &st.raw_text),
+                        SerialTarget::Copy => {
+                            if let Some(sel) = vt_terminal_selected_text(st.term) {
+                                copy_to_clipboard(hwnd, &sel);
+                            } else if let Some(ref handle) = st.handle {
+                                let all = handle.output_text();
+                                if !all.is_empty() {
+                                    copy_to_clipboard(hwnd, &all);
+                                }
+                            }
+                        }
                         SerialTarget::Clear => {
                             post_tool_action(st.owner, &st.queue, AppAction::SerialClear);
                         }
@@ -1432,7 +1231,7 @@ unsafe extern "system" fn serial_wnd_proc(
                 st.invalidate();
                 // SAFETY: Keeps keyboard focus in the interactive terminal after button clicks.
                 unsafe {
-                    let _ = SetFocus(Some(st.edit));
+                    let _ = SetFocus(Some(st.term));
                 }
             }
             LRESULT(0)
@@ -1458,11 +1257,8 @@ unsafe extern "system" fn serial_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            // SAFETY: Restores original `EDIT` proc and reclaims boxed `SerialWindowState`.
+            // SAFETY: Reclaims boxed `SerialWindowState`.
             unsafe {
-                if st.orig_edit_proc != 0 {
-                    let _ = SetWindowLongPtrW(st.edit, GWLP_WNDPROC, st.orig_edit_proc);
-                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
             }
@@ -1472,79 +1268,6 @@ unsafe extern "system" fn serial_wnd_proc(
             // SAFETY: Default window proc.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-    }
-}
-
-/// Subclass procedure for the floating Serial Console read-only `EDIT`.
-unsafe extern "system" fn serial_edit_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: Queries parent `SerialWindowState` on the UI thread.
-    let parent = unsafe { GetParent(hwnd).unwrap_or_default() };
-    let ptr = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) as *const SerialWindowState };
-    if ptr.is_null() {
-        // SAFETY: Fallback when parent state is already torn down.
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    // SAFETY: Shared read-only borrow; `SerialWindowState` lives until `WM_DESTROY`.
-    let st = unsafe { &*ptr };
-    if let Some(res) = handle_serial_edit_input(hwnd, msg, wparam, st.can_send, st.owner, &st.queue)
-    {
-        return res;
-    }
-    call_orig_wnd_proc(st.orig_edit_proc, hwnd, msg, wparam, lparam)
-}
-
-fn send_clipboard_to_serial(hwnd: HWND, owner: HWND, queue: &ToolActionQueue) {
-    let Some(text) = read_clipboard_text(hwnd) else {
-        return;
-    };
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut prev_cr = false;
-    for b in text.bytes() {
-        match b {
-            b'\r' => {
-                bytes.push(b'\r');
-                prev_cr = true;
-            }
-            b'\n' => {
-                if !prev_cr {
-                    bytes.push(b'\r');
-                }
-                prev_cr = false;
-            }
-            0x08 | 0x09 | 0x20..=0x7E => {
-                bytes.push(b);
-                prev_cr = false;
-            }
-            _ => {
-                prev_cr = false;
-            }
-        }
-    }
-    if !bytes.is_empty() {
-        post_tool_action(owner, queue, AppAction::SerialSendBytes(bytes));
-    }
-}
-
-fn call_orig_wnd_proc(
-    orig: isize,
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if orig == 0 {
-        // SAFETY: Default proc fallback.
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    // SAFETY: `orig` was returned by `SetWindowLongPtrW(edit, GWLP_WNDPROC, ...)` for this `EDIT`.
-    unsafe {
-        let proc: WNDPROC = std::mem::transmute(orig);
-        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
     }
 }
 

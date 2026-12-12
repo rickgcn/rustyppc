@@ -9,6 +9,7 @@ mod input;
 mod layout;
 mod menu;
 mod snapshots;
+mod terminal;
 mod theme;
 mod tools;
 
@@ -814,8 +815,7 @@ unsafe extern "system" fn wnd_proc(
             register_raw_mouse(hwnd);
             let edit_bg_brush = CreateSolidBrush(payload.palette.bg_input.colorref());
             let tool_queue: ToolActionQueue = Rc::new(RefCell::new(VecDeque::new()));
-            let tools =
-                ToolWindows::new(hwnd, Rc::clone(&tool_queue), dpi, payload.palette.is_dark);
+            let tools = ToolWindows::new(hwnd, Rc::clone(&tool_queue), dpi, payload.palette);
             let mut state = Box::new(MainWindowState {
                 hwnd,
                 menu: payload.menu,
@@ -1266,7 +1266,9 @@ unsafe extern "system" fn wnd_proc(
                             st.dispatch(AppAction::DockClosePanel(panel));
                         }
                         HitTarget::DockSerialCopy => {
-                            if let Some(live) = st.ctrl.selected_live() {
+                            if let Some(sel) = st.tools.docked_serial_selected_text() {
+                                copy_to_clipboard(hwnd, &sel);
+                            } else if let Some(live) = st.ctrl.selected_live() {
                                 copy_to_clipboard(hwnd, &live.serial_text_cache);
                             }
                         }

@@ -20,8 +20,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+    DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
@@ -110,6 +111,10 @@ struct FontBank {
     body_medium: IDWriteTextFormat,
     caption: IDWriteTextFormat,
     mono_small: IDWriteTextFormat,
+    term_regular: IDWriteTextFormat,
+    term_bold: IDWriteTextFormat,
+    term_italic: IDWriteTextFormat,
+    term_bold_italic: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     icon_small: IDWriteTextFormat,
 }
@@ -135,9 +140,46 @@ impl FontBank {
             body_medium: make_format(dwrite, ui_family, DWRITE_FONT_WEIGHT_MEDIUM, 13.0, false)?,
             caption: make_format(dwrite, ui_family, DWRITE_FONT_WEIGHT_NORMAL, 11.5, false)?,
             mono_small: make_format(dwrite, mono_family, DWRITE_FONT_WEIGHT_NORMAL, 10.5, false)?,
+            term_regular: make_terminal_format(
+                dwrite,
+                mono_family,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                13.0,
+            )?,
+            term_bold: make_terminal_format(
+                dwrite,
+                mono_family,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                13.0,
+            )?,
+            term_italic: make_terminal_format(
+                dwrite,
+                mono_family,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_ITALIC,
+                13.0,
+            )?,
+            term_bold_italic: make_terminal_format(
+                dwrite,
+                mono_family,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_ITALIC,
+                13.0,
+            )?,
             icon: make_format(dwrite, icon_family, DWRITE_FONT_WEIGHT_NORMAL, 14.5, false)?,
             icon_small: make_format(dwrite, icon_family, DWRITE_FONT_WEIGHT_NORMAL, 9.5, false)?,
         })
+    }
+
+    fn terminal_format(&self, bold: bool, italic: bool) -> &IDWriteTextFormat {
+        match (bold, italic) {
+            (false, false) => &self.term_regular,
+            (true, false) => &self.term_bold,
+            (false, true) => &self.term_italic,
+            (true, true) => &self.term_bold_italic,
+        }
     }
 
     fn format(&self, style: TextStyle) -> &IDWriteTextFormat {
@@ -212,6 +254,31 @@ fn make_format(
         };
         let ellipsis = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
         fmt.SetTrimming(&raw const trimming, &ellipsis)?;
+        Ok(fmt)
+    }
+}
+
+fn make_terminal_format(
+    dwrite: &IDWriteFactory,
+    family: windows::core::PCWSTR,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+    size_dip: f32,
+) -> windows::core::Result<IDWriteTextFormat> {
+    // SAFETY: DirectWrite monospace text format with no wrapping or ellipsis trimming for cell grids.
+    unsafe {
+        let fmt = dwrite.CreateTextFormat(
+            family,
+            None,
+            weight,
+            style,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size_dip,
+            w!("en-US"),
+        )?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         Ok(fmt)
     }
 }
@@ -395,6 +462,18 @@ impl D2dCanvas {
         }
     }
 
+    pub fn stroke_rect(&self, rect: RectF, stroke_width: f32, color: D2D1_COLOR_F) {
+        let Some((rt, brush)) = self.set_color(color) else {
+            return;
+        };
+        let inset = stroke_width * 0.5;
+        let d2d = rect.inset(inset, inset).d2d();
+        // SAFETY: Active D2D draw call.
+        unsafe {
+            rt.DrawRectangle(&raw const d2d, brush, stroke_width, None);
+        }
+    }
+
     pub fn fill_rounded_rect(&self, rect: RectF, radius: f32, color: D2D1_COLOR_F) {
         let Some((rt, brush)) = self.set_color(color) else {
             return;
@@ -492,6 +571,50 @@ impl D2dCanvas {
         unsafe {
             let _ = fmt.SetTextAlignment(h_align);
             let _ = fmt.SetParagraphAlignment(p_align);
+            rt.DrawText(
+                &wide,
+                fmt,
+                &raw const d2d_rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn measure_terminal_cell(&self) -> (f32, f32) {
+        let fmt = self.fonts.terminal_format(false, false);
+        let sample: Vec<u16> = "MMMMMMMMMM".encode_utf16().collect();
+        // SAFETY: DirectWrite layout measurement for monospace cell advance and line height.
+        unsafe {
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&sample, fmt, 1000.0, 100.0) {
+                let mut metrics = Default::default();
+                if layout.GetMetrics(&raw mut metrics).is_ok() {
+                    let cell_w = (metrics.widthIncludingTrailingWhitespace / 10.0).max(6.0);
+                    let cell_h = (metrics.height + 2.0).ceil().max(14.0);
+                    return (cell_w, cell_h);
+                }
+            }
+        }
+        (7.8, 17.0)
+    }
+
+    pub fn draw_terminal_run(
+        &self,
+        text: &str,
+        rect: RectF,
+        bold: bool,
+        italic: bool,
+        color: D2D1_COLOR_F,
+    ) {
+        let Some((rt, brush)) = self.set_color(color) else {
+            return;
+        };
+        let fmt = self.fonts.terminal_format(bold, italic);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let d2d_rect = rect.d2d();
+        // SAFETY: Valid DirectWrite terminal text format and active D2D render target.
+        unsafe {
             rt.DrawText(
                 &wide,
                 fmt,
