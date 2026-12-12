@@ -335,7 +335,7 @@ impl Default for MiiPhyState {
             shift_out: 0,
             bits_out: 0,
             mdio_in_bit: true,
-            bmcr: 0x0000,
+            bmcr: 0x1000, // DP83840 reset default: Auto-Negotiation Enable (BMCR_AUTOEN)
             anar: 0x0061,
             link_latched_low: false,
         }
@@ -348,8 +348,8 @@ impl MiiPhyState {
     }
 
     fn read_phy_reg(&mut self, phy: u8, reg_idx: u8, link_up: bool) -> u16 {
-        // Respond on PHY address 0 and 1 (covers Gossamer DP83840 / Seeq 80220 probes).
-        if phy > 1 {
+        // Gossamer BMAC attaches a single onboard DP83840 PHY at MII address 0.
+        if phy != 0 {
             return 0xFFFF;
         }
         match reg_idx {
@@ -374,13 +374,16 @@ impl MiiPhyState {
     }
 
     fn write_phy_reg(&mut self, phy: u8, reg_idx: u8, val: u16) {
-        if phy > 1 {
+        if phy != 0 {
             return;
         }
         match reg_idx {
             0 => {
                 if (val & 0x8000) != 0 {
-                    self.bmcr = 0x0000;
+                    // DP83840 reset self-clears BMCR_RESET and restores Auto-Negotiation Enable
+                    // (0x1000); guests like NetBSD `mii_phy_reset` treat BMCR == 0x0000 as still
+                    // resetting and spin until timeout.
+                    self.bmcr = 0x1000 | (val & 0x0400);
                 } else {
                     self.bmcr = val & !0x8200; // Auto-neg restart & reset self-clear
                 }
@@ -428,7 +431,7 @@ impl MiiPhyState {
                                 self.read_phy_reg(self.phy_addr, self.reg_addr, link_up);
                             self.bits_out = 16;
                             self.phase = MiiPhase::TurnaroundRead;
-                            self.mdio_in_bit = false;
+                            self.mdio_in_bit = self.phy_addr != 0;
                         } else if st == 0b01 && op == 0b01 {
                             self.is_read = false;
                             self.bits_in = 0;
@@ -441,8 +444,8 @@ impl MiiPhyState {
                     }
                 }
                 MiiPhase::TurnaroundRead => {
-                    // Drive TA `0` bit then advance to 16-bit data output.
-                    self.mdio_in_bit = false;
+                    // Drive TA `0` bit on present PHY 0; leave high-Z (`1`) on absent PHYs.
+                    self.mdio_in_bit = self.phy_addr != 0;
                     self.phase = MiiPhase::ReadData;
                 }
                 MiiPhase::ReadData => {
@@ -1523,6 +1526,14 @@ mod tests {
         out
     }
 
+    fn mif_write_reg(mac: &mut BMac, phy: u32, reg_idx: u32, val: u16, now: VirtTime) {
+        mif_write_bits(mac, 0xFFFF_FFFF, 32, now);
+        mif_write_bits(mac, 0b0101, 4, now); // ST=01, OP=01 (write)
+        mif_write_bits(mac, (phy << 5) | reg_idx, 10, now);
+        mif_write_bits(mac, 0b10, 2, now); // TA=10
+        mif_write_bits(mac, u32::from(val), 16, now);
+    }
+
     #[test]
     fn bmac_srom_enet_rom_mii_phy_loopback_hash_filter_and_fcs_work() {
         let irq = Arc::new(HeathrowIrq::new());
@@ -1560,6 +1571,13 @@ mod tests {
         assert_eq!(mif_read_reg(&mut mac, 0, 2, now), 0x2000);
         assert_eq!(mif_read_reg(&mut mac, 0, 3, now), 0x5C01);
         assert_ne!(mif_read_reg(&mut mac, 0, 1, now) & 0x0004, 0);
+        // Absent PHY addresses (1..=31) must read back high-Z 0xFFFF so OS MII probes
+        // do not attach phantom duplicate PHYs.
+        assert_eq!(mif_read_reg(&mut mac, 1, 1, now), 0xFFFF);
+        assert_eq!(mif_read_reg(&mut mac, 1, 2, now), 0xFFFF);
+        // BMCR reset must self-clear bit 15 and restore non-zero BMCR_AUTOEN (0x1000).
+        mif_write_reg(&mut mac, 0, 0, 0x8000, now);
+        assert_eq!(mif_read_reg(&mut mac, 0, 0, now), 0x1000);
 
         // 3. Configure MAC for normal TX/RX + CRC_NO_STRIP + hash filter + interrupts enabled.
         mac.write_reg(
