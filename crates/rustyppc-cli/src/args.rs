@@ -128,6 +128,22 @@ pub struct RunArgs {
     #[arg(long)]
     pub pcap: Option<PathBuf>,
 
+    /// Optional host directory served over TFTP (UDP 69, requires `--net nat`).
+    #[arg(long = "tftp-root")]
+    pub tftp_root: Option<PathBuf>,
+
+    /// Optional default boot filename advertised via BOOTP/DHCP (requires `--net nat`).
+    #[arg(long = "boot-file")]
+    pub boot_file: Option<String>,
+
+    /// Optional host directory exported read-only over NFS v2/v3 (UDP 111/2049/2050, requires `--net nat`).
+    #[arg(long = "nfs-root")]
+    pub nfs_root: Option<PathBuf>,
+
+    /// Optional NFS export path advertised in MOUNT and BOOTP/DHCP Option 17 (default `/export`).
+    #[arg(long = "nfs-export")]
+    pub nfs_export: Option<String>,
+
     /// Optional GDB Remote Serial Protocol TCP listen address (for example `127.0.0.1:1234`).
     #[arg(long)]
     pub gdb: Option<SocketAddr>,
@@ -414,6 +430,14 @@ mod tests {
             "00:05:02:12:34:56",
             "--pcap",
             "capture.pcap",
+            "--tftp-root",
+            "tftpboot",
+            "--boot-file",
+            "ofwboot.xcf",
+            "--nfs-root",
+            "nfsroot",
+            "--nfs-export",
+            "/export/netbsd",
             "--gdb",
             "127.0.0.1:1234",
             "--wait-gdb",
@@ -453,6 +477,10 @@ mod tests {
                     Some(MacAddrArg([0x00, 0x05, 0x02, 0x12, 0x34, 0x56]))
                 );
                 assert_eq!(args.pcap, Some(PathBuf::from("capture.pcap")));
+                assert_eq!(args.tftp_root, Some(PathBuf::from("tftpboot")));
+                assert_eq!(args.boot_file.as_deref(), Some("ofwboot.xcf"));
+                assert_eq!(args.nfs_root, Some(PathBuf::from("nfsroot")));
+                assert_eq!(args.nfs_export.as_deref(), Some("/export/netbsd"));
                 assert!(args.wait_gdb);
                 assert_eq!(args.gdb, Some("127.0.0.1:1234".parse().unwrap()));
             }

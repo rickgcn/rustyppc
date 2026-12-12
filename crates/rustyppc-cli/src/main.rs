@@ -26,8 +26,10 @@ use rustyppc_machine::catalog::storage::{
 use rustyppc_machine::machine::{BuildResources, MachineFactory};
 use rustyppc_machine::spec::{MachineSpec, SlotAttachment};
 use rustyppc_vmm::manager::Vmm;
-use rustyppc_vmm::net::nat::NatConfig;
+use rustyppc_vmm::net::nat::{NatConfig, NetbootConfig};
+use rustyppc_vmm::net::nfs::vfs::{validate_nfs_export_path, validate_nfs_root};
 use rustyppc_vmm::net::switch::SwitchConfig;
+use rustyppc_vmm::net::tftp::validate_tftp_root;
 use rustyppc_vmm::protocol::{IdlePolicy, VmOptions, VmmEvent};
 use rustyppc_vmm::rtc::current_mac_epoch_secs;
 use rustyppc_vmm::storage::create_raw_disk_image;
@@ -254,11 +256,64 @@ fn run_vm(vmm: &mut Vmm, args: RunArgs) -> Result<(), String> {
     if let Some(mac) = args.mac {
         resources = resources.with_net_mac("ethernet0", mac.0);
     }
+    if (args.tftp_root.is_some()
+        || args.boot_file.is_some()
+        || args.nfs_root.is_some()
+        || args.nfs_export.is_some())
+        && args.net != NetSpec::Nat
+    {
+        return Err(
+            "--tftp-root, --boot-file, --nfs-root, and --nfs-export require --net nat".to_owned(),
+        );
+    }
+    if let Some(ref tftp_root) = args.tftp_root {
+        validate_tftp_root(tftp_root)?;
+    }
+    if let Some(ref nfs_root) = args.nfs_root {
+        validate_nfs_root(nfs_root)?;
+    }
+    let validated_nfs_export = match args.nfs_export.as_deref() {
+        Some(raw) => Some(validate_nfs_export_path(raw)?),
+        None => None,
+    };
+
     match args.net {
         NetSpec::None => {}
         NetSpec::Nat | NetSpec::Internal => {
             let sw_cfg = match args.net {
-                NetSpec::Nat => SwitchConfig::nat("CLI NAT", NatConfig::default()),
+                NetSpec::Nat => {
+                    let netboot = NetbootConfig {
+                        tftp_root: args.tftp_root.clone(),
+                        boot_file: args
+                            .boot_file
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        nfs_root: args.nfs_root.clone(),
+                        nfs_export_path: validated_nfs_export.clone(),
+                    };
+                    if let Some(ref dir) = netboot.tftp_root {
+                        eprintln!("[net] TFTP root: '{}'", dir.display());
+                    }
+                    if let Some(ref file) = netboot.boot_file {
+                        eprintln!("[net] BOOTP/DHCP boot file: '{file}'");
+                    }
+                    if let Some(ref dir) = netboot.nfs_root {
+                        eprintln!(
+                            "[net] NFS root (read-only): '{}' exported as '{}'",
+                            dir.display(),
+                            netboot.effective_nfs_export_path()
+                        );
+                    }
+                    SwitchConfig::nat(
+                        "CLI NAT",
+                        NatConfig {
+                            netboot,
+                            ..NatConfig::default()
+                        },
+                    )
+                }
                 NetSpec::Internal => SwitchConfig::internal("CLI Internal"),
                 NetSpec::None => unreachable!(),
             };
