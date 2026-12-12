@@ -734,6 +734,15 @@ impl PciDevice for Heathrow {
                 if self.bmac.lock().unwrap().poll_backend(self.now) {
                     self.step_dbdma_channel(dbdma_channel::BMAC_RX);
                 }
+                if self
+                    .bmac
+                    .lock()
+                    .unwrap()
+                    .next_rx_deadline(self.now)
+                    .is_some()
+                {
+                    self.deadline_dirty = true;
+                }
                 self.bmac
                     .lock()
                     .unwrap()
@@ -1161,6 +1170,7 @@ impl PciDevice for Heathrow {
             self.swim3.lock().unwrap().next_deadline(now),
             self.swim3_dma_deadline,
             self.bmac_tx_dma_deadline,
+            self.bmac.lock().unwrap().next_rx_deadline(now),
             self.ide0.lock().unwrap().next_deadline(now),
             self.ide1.lock().unwrap().next_deadline(now),
             self.ide_dma_deadline[0],

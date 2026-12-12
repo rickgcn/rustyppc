@@ -37,6 +37,11 @@ pub const DEFAULT_MAC_ADDRESS: [u8; 6] = [0x00, 0x05, 0x02, 0x52, 0x50, 0x01];
 /// Virtual-time latency for completing one `BMAC` TX `DBDMA` burst (`10 µs`).
 pub const BMAC_TX_LATENCY_NS: u64 = 10_000;
 
+/// Nominal 10Base-T Ethernet wire time per octet (`10 Mbps` = `800 ns/byte`).
+const BMAC_10BASET_NS_PER_BYTE: u64 = 800;
+/// Ethernet Layer 1/2 framing overhead per frame: 8 B preamble/SFD + 4 B FCS + 12 B IFG.
+const ETHER_WIRE_OVERHEAD_BYTES: usize = 24;
+
 /// Minimum Ethernet frame payload size before FCS (60 bytes; 64 bytes on the wire with 4-byte FCS).
 const ETHER_MIN_WITHOUT_FCS: usize = 60;
 /// Maximum accepted Ethernet frame size excluding FCS (standard 1514 + VLAN headroom).
@@ -556,6 +561,12 @@ pub struct BMac {
     // Packet buffers & telemetry counters
     tx_frame_buf: Vec<u8>,
     rx_fifo: VecDeque<Vec<u8>>,
+    /// Transient lookahead frame pulled from `backend` while pacing 10Base-T wire arrival
+    /// (not serialized; keeps snapshot format unchanged).
+    rx_staged: Option<Vec<u8>>,
+    /// Earliest virtual time at which the next inbound wire frame may enter `rx_fifo`
+    /// (transient; prevents zero-time bursts from overrunning small circular DBDMA RX rings).
+    next_rx_ready: VirtTime,
     io_ops: u64,
 }
 
@@ -614,6 +625,8 @@ impl BMac {
             phy: MiiPhyState::default(),
             tx_frame_buf: Vec::with_capacity(1536),
             rx_fifo: VecDeque::new(),
+            rx_staged: None,
+            next_rx_ready: VirtTime::ZERO,
             io_ops: 0,
         };
         mac.reset();
@@ -671,6 +684,8 @@ impl BMac {
         self.phy.reset();
         self.tx_frame_buf.clear();
         self.rx_fifo.clear();
+        self.rx_staged = None;
+        self.next_rx_ready = VirtTime::ZERO;
         self.sync_irq();
     }
 
@@ -703,6 +718,8 @@ impl BMac {
             backend.set_rx_notify(Arc::clone(notify));
         }
         self.backend = backend;
+        self.rx_staged = None;
+        self.next_rx_ready = VirtTime::ZERO;
     }
 
     /// Total number of Ethernet frames transmitted or received (for host activity LEDs).
@@ -715,18 +732,67 @@ impl BMac {
         !self.rx_fifo.is_empty()
     }
 
-    /// Drains any newly arrived frames from the attached [`NetBackend`] into the RX FIFO.
+    /// Returns the earliest virtual-time deadline at which a paced inbound frame is due.
+    pub fn next_rx_deadline(&self, now: VirtTime) -> Option<VirtTime> {
+        if (self.rx_cfg & bits::RXCFG_MAC_ENABLE) != 0
+            && self.rx_fifo.is_empty()
+            && self.rx_staged.is_some()
+        {
+            Some(if self.next_rx_ready > now {
+                self.next_rx_ready
+            } else {
+                now
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Drains newly arrived frames from the attached [`NetBackend`] into the RX FIFO.
     ///
     /// Leaves frames queued in the backend while `RXCFG.MAC_ENABLE` is cleared so polled drivers
     /// that disable RX between packet reads do not lose low-latency replies from virtual switches.
+    /// When virtual time is advancing (`now != VirtTime::ZERO`), paces inbound frames at nominal
+    /// 10Base-T wire speed (`10 Mbps`) so large host TCP bursts do not wrap small circular guest
+    /// `DBDMA` RX rings (such as NetBSD `if_bm`'s 16-entry ring) before the CPU handles `IRQ 33`.
     ///
     /// Returns `true` if at least one accepted frame is queued for `DBDMA` delivery.
     pub fn poll_backend(&mut self, now: VirtTime) -> bool {
         if (self.rx_cfg & bits::RXCFG_MAC_ENABLE) == 0 {
             return !self.rx_fifo.is_empty();
         }
-        while let Some(frame) = self.backend.try_recv_frame() {
-            self.enqueue_inbound_frame(&frame, false, now);
+        if now == VirtTime::ZERO {
+            if let Some(frame) = self.rx_staged.take() {
+                self.enqueue_inbound_frame(&frame, false, now);
+            }
+            while let Some(frame) = self.backend.try_recv_frame() {
+                self.enqueue_inbound_frame(&frame, false, now);
+            }
+            return !self.rx_fifo.is_empty();
+        }
+
+        if !self.rx_fifo.is_empty() {
+            return true;
+        }
+        if now < self.next_rx_ready {
+            if self.rx_staged.is_none() {
+                self.rx_staged = self.backend.try_recv_frame();
+            }
+            return false;
+        }
+
+        while let Some(frame) = self
+            .rx_staged
+            .take()
+            .or_else(|| self.backend.try_recv_frame())
+        {
+            if self.enqueue_inbound_frame(&frame, false, now) {
+                self.next_rx_ready = now.saturating_add(wire_frame_duration_ns(frame.len()));
+                if self.rx_staged.is_none() {
+                    self.rx_staged = self.backend.try_recv_frame();
+                }
+                break;
+            }
         }
         !self.rx_fifo.is_empty()
     }
@@ -924,6 +990,8 @@ impl BMac {
             reg::RSEED => self.rseed = v16,
             reg::RXRST => {
                 self.rx_fifo.clear();
+                self.rx_staged = None;
+                self.next_rx_ready = VirtTime::ZERO;
                 self.rx_pntr = 0;
                 if self
                     .trace
@@ -1020,13 +1088,13 @@ impl BMac {
         dst == own
     }
 
-    fn enqueue_inbound_frame(&mut self, raw_l2: &[u8], from_loopback: bool, now: VirtTime) {
+    fn enqueue_inbound_frame(&mut self, raw_l2: &[u8], from_loopback: bool, now: VirtTime) -> bool {
         if !self.accept_frame(raw_l2, from_loopback) {
-            return;
+            return false;
         }
         if self.rx_fifo.len() >= MAX_RX_FIFO_FRAMES {
             self.raise_status(bits::STATUS_RX_OVERFLOW);
-            return;
+            return true;
         }
 
         let payload_len = raw_l2.len().min(ETHER_MAX_WITHOUT_FCS);
@@ -1066,6 +1134,7 @@ impl BMac {
                 )),
             );
         }
+        true
     }
 
     fn finish_tx_frame(&mut self, now: VirtTime) {
@@ -1107,7 +1176,7 @@ impl BMac {
         }
 
         if self.is_loopback() {
-            self.enqueue_inbound_frame(&frame, true, now);
+            let _ = self.enqueue_inbound_frame(&frame, true, now);
         } else if (self.tx_cfg & bits::TXCFG_MAC_ENABLE) != 0
             && (self.xifc & bits::XIFC_TX_OUTPUT_ENABLE) != 0
             && self.backend.link_up()
@@ -1162,6 +1231,14 @@ impl DbdmaTarget for BMacRxTarget<'_> {
         let Some(frame) = self.mac.rx_fifo.pop_front() else {
             return DbdmaStreamResult::Stalled;
         };
+        if self.now != VirtTime::ZERO {
+            let min_next = self
+                .now
+                .saturating_add(wire_frame_duration_ns(frame.len().saturating_sub(2)));
+            if self.mac.next_rx_ready < min_next {
+                self.mac.next_rx_ready = min_next;
+            }
+        }
         let n = frame.len().min(buf.len());
         buf[..n].copy_from_slice(&frame[..n]);
         DbdmaStreamResult::Progress {
@@ -1346,10 +1423,24 @@ impl Snapshotable for BMac {
             }
             self.rx_fifo.push_back(frame);
         }
+        self.rx_staged = None;
+        self.next_rx_ready = VirtTime::ZERO;
         self.io_ops = reader.read_u64()?;
         self.sync_irq();
         Ok(())
     }
+}
+
+/// Returns the nominal 10Base-T (`10 Mbps`) wire transmission time in nanoseconds for one frame.
+const fn wire_frame_duration_ns(raw_len: usize) -> u64 {
+    let clamped = if raw_len < ETHER_MIN_WITHOUT_FCS {
+        ETHER_MIN_WITHOUT_FCS
+    } else if raw_len > ETHER_MAX_WITHOUT_FCS {
+        ETHER_MAX_WITHOUT_FCS
+    } else {
+        raw_len
+    };
+    ((clamped + ETHER_WIRE_OVERHEAD_BYTES) as u64) * BMAC_10BASET_NS_PER_BYTE
 }
 
 /// Computes the reflected IEEE 802.3 Ethernet CRC32 (uninverted, matching `ether_crc_le` for hash).
@@ -1699,5 +1790,89 @@ mod tests {
         mac.replace_backend(Box::new(NullNet));
         let xcvr_down = mac.read_reg(reg::XCVRIF, AccessSize::U16, now).unwrap() as u16;
         assert_ne!(xcvr_down & bits::XCVRIF_LINK_STATUS, 0);
+    }
+
+    #[test]
+    fn bmac_rx_burst_is_paced_at_10baset_wire_rate() {
+        let irq = Arc::new(HeathrowIrq::new());
+        let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let mac_addr = [0x00, 0x05, 0x02, 0x11, 0x22, 0x33];
+        let mut mac = BMac::new(BMacConfig {
+            irq: Arc::clone(&irq) as Arc<dyn IrqSink>,
+            irq_line: line::BMAC,
+            mac_address: mac_addr,
+            backend: Box::new(MockNet {
+                tx: Arc::new(Mutex::new(Vec::new())),
+                rx: Arc::clone(&rx_queue),
+                link: true,
+            }),
+            trace: Arc::new(NullTrace),
+        });
+        let t0 = VirtTime::from_nanos(1_000_000);
+        mac.write_reg(
+            reg::RXCFG,
+            AccessSize::U16,
+            u64::from(bits::RXCFG_MAC_ENABLE),
+            t0,
+        )
+        .unwrap();
+
+        let make_frame = |tag: u8| {
+            let mut f = vec![tag; 1514];
+            f[0..6].copy_from_slice(&mac_addr);
+            f[6..12].copy_from_slice(&[0x02, 0x52, 0x50, 0x00, 0x00, 0x01]);
+            f[12..14].copy_from_slice(&[0x08, 0x00]);
+            f
+        };
+        {
+            let mut q = rx_queue.lock().unwrap();
+            q.push_back(make_frame(0xA1));
+            q.push_back(make_frame(0xB2));
+            q.push_back(make_frame(0xC3));
+        }
+
+        // First frame arrives immediately with zero latency; second frame is staged for pacing.
+        assert!(mac.poll_backend(t0));
+        let mut buf = [0u8; 2048];
+        assert!(matches!(
+            mac.rx_dma_target(t0).dma_read(0, &mut buf, true),
+            DbdmaStreamResult::Progress { .. }
+        ));
+        assert_eq!(buf[14], 0xA1);
+
+        // Immediately retrying at the same timestamp must stall so DBDMA cannot overrun the ring.
+        assert_eq!(
+            mac.rx_dma_target(t0).dma_read(0, &mut buf, true),
+            DbdmaStreamResult::Stalled
+        );
+        let d1 = mac
+            .next_rx_deadline(t0)
+            .expect("second frame must schedule wire-rate deadline");
+        assert_eq!(d1, t0.saturating_add(wire_frame_duration_ns(1514)));
+
+        // Halfway through wire time, still stalled.
+        let t_mid = VirtTime::from_nanos(t0.as_nanos() + 500_000);
+        assert!(!mac.poll_backend(t_mid));
+
+        // At deadline d1, second frame is delivered and third frame is scheduled.
+        assert!(mac.poll_backend(d1));
+        assert!(matches!(
+            mac.rx_dma_target(d1).dma_read(0, &mut buf, true),
+            DbdmaStreamResult::Progress { .. }
+        ));
+        assert_eq!(buf[14], 0xB2);
+        let d2 = mac
+            .next_rx_deadline(d1)
+            .expect("third frame must schedule wire-rate deadline");
+        assert_eq!(d2, d1.saturating_add(wire_frame_duration_ns(1514)));
+
+        // At deadline d2, third frame is delivered and no further deadline remains.
+        assert!(mac.poll_backend(d2));
+        assert!(matches!(
+            mac.rx_dma_target(d2).dma_read(0, &mut buf, true),
+            DbdmaStreamResult::Progress { .. }
+        ));
+        assert_eq!(buf[14], 0xC3);
+        assert_eq!(mac.next_rx_deadline(d2), None);
     }
 }
