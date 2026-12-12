@@ -7,6 +7,7 @@
 //! AppleTalk/EtherTalk multicast) and optionally bridge through a pluggable [`switch::SwitchUplink`].
 
 pub mod nat;
+pub mod nfs;
 pub mod pcap;
 pub mod switch;
 pub mod tftp;
