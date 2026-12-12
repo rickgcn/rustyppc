@@ -827,6 +827,17 @@ impl JitBus for GossamerBus<'_> {
     fn jit_mmio_touched(&self) -> bool {
         self.mmio_touched
     }
+
+    #[inline]
+    fn jit_timebase_clock(&self) -> Option<(u64, u64)> {
+        let tb_div = match self.clock {
+            GossamerClock::Mhz233 => 14,
+            GossamerClock::Mhz266 => 16,
+            GossamerClock::Mhz300 => 18,
+            GossamerClock::Mhz333 => 20,
+        };
+        Some((self.cpu_cycles, tb_div))
+    }
 }
 
 /// Executable Power Macintosh G3 (Beige) board instance.
