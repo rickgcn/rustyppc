@@ -707,6 +707,7 @@ pub unsafe extern "C" fn helper_fallback<B: JitBus>(
                         | 150
                         | 246
                         | 278
+                        | 470
                         | 533
                         | 535
                         | 567
@@ -716,6 +717,7 @@ pub unsafe extern "C" fn helper_fallback<B: JitBus>(
                         | 663
                         | 695
                         | 725
+                        | 982
                         | 983
                         | 1014
                 )));

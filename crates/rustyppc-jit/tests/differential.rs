@@ -1051,3 +1051,102 @@ fn diff_mfspr_timebase_in_supervisor_and_user_modes() {
         assert!(jit.chain_patch_count() >= 1);
     }
 }
+
+#[test]
+fn diff_cache_ops_icbi_and_mtmsr_fast_paths() {
+    // 1. Supervisor fast-path & slow-path for `dcbst`, `dcbf`, `dcbi`, `icbi`, and `mtmsr`:
+    //    - Tight `bdnz` loop scrubbing 8 cache lines with `dcbst`/`dcbf`/`dcbi`/`icbi` (zero exits).
+    //    - Active `dcbz` line flushed by `dcbst`, another flushed by `dcbf`, another discarded by `dcbi`.
+    //    - `mtmsr` clearing `EE` (`1 -> 0` inline), no-op (`0 -> 0` inline), setting `EE` (`0 -> 1` slow),
+    //      and toggling `FP` (`0 -> 1` slow).
+    let prog = [
+        // 0x1000: scrub 8 cache lines starting at 0x2000 (data page, no compiled code)
+        d_form(14, 3, 0, 0x2000),        // li r3, 0x2000
+        d_form(14, 4, 0, 8),             // li r4, 8
+        x_form(31, 4, 9, 0, 467, false), // mtctr r4
+        // 0x100C: loop (20 bytes):
+        x_form(31, 0, 0, 3, 54, false),    // dcbst r0, r3
+        x_form(31, 0, 0, 3, 86, false),    // dcbf  r0, r3
+        x_form(31, 0, 0, 3, 470, false),   // dcbi  r0, r3
+        x_form(31, 0, 0, 3, 982, false),   // icbi  r0, r3
+        d_form(14, 3, 3, 32),              // addi  r3, r3, 32
+        bc_form(16, 0, -20, false, false), // bdnz  0x100C
+        // 0x1024: active dcbz + dcbst flush / dcbf flush / dcbi discard
+        d_form(14, 5, 0, 0x2400),         // li r5, 0x2400
+        d_form(14, 6, 0, 0x1111),         // li r6, 0x1111
+        d_form(14, 7, 0, 0x2222),         // li r7, 0x2222
+        d_form(36, 7, 5, 0),              // stw r7, 0(r5)   ; sentinel 0x2222 at 0x2400
+        d_form(36, 7, 5, 32),             // stw r7, 32(r5)  ; sentinel 0x2222 at 0x2420
+        d_form(36, 7, 5, 64),             // stw r7, 64(r5)  ; sentinel 0x2222 at 0x2440
+        x_form(31, 0, 0, 5, 1014, false), // dcbz r0, r5     ; buffer 0x2400..0x2420
+        d_form(36, 6, 5, 4),              // stw r6, 4(r5)   ; write inside buffer
+        x_form(31, 0, 0, 5, 54, false),   // dcbst r0, r5    ; slow path flushes 0x2400
+        d_form(14, 8, 5, 32),             // addi r8, r5, 32 ; 0x2420
+        x_form(31, 0, 0, 8, 1014, false), // dcbz r0, r8     ; buffer 0x2420..0x2440
+        d_form(36, 6, 8, 8),              // stw r6, 8(r8)
+        x_form(31, 0, 0, 8, 86, false),   // dcbf r0, r8     ; slow path flushes 0x2420
+        d_form(14, 9, 5, 64),             // addi r9, r5, 64 ; 0x2440
+        x_form(31, 0, 0, 9, 1014, false), // dcbz r0, r9     ; buffer 0x2440..0x2460
+        x_form(31, 0, 0, 9, 470, false),  // dcbi r0, r9     ; slow path discards (keeps 0x2222!)
+        d_form(32, 10, 5, 0),             // lwz r10, 0(r5)  -> 0
+        d_form(32, 11, 5, 4),             // lwz r11, 4(r5)  -> 0x1111
+        d_form(32, 12, 8, 8),             // lwz r12, 8(r8)  -> 0x1111
+        d_form(32, 13, 9, 0),             // lwz r13, 0(r9)  -> 0x2222 (discarded!)
+        // Supervisor `mtmsr` transitions:
+        x_form(31, 14, 0, 0, 83, false),      // mfmsr r14 (EE=1)
+        d_uform(28, 14, 15, !msr::EE as u16), // andi. r15, r14, !EE (clears EE)
+        x_form(31, 15, 0, 0, 146, false),     // mtmsr r15 (EE: 1 -> 0 fast path)
+        x_form(31, 16, 0, 0, 83, false),      // mfmsr r16
+        x_form(31, 15, 0, 0, 146, false),     // mtmsr r15 (EE: 0 -> 0 no-op fast path)
+        x_form(31, 14, 0, 0, 146, false),     // mtmsr r14 (EE: 0 -> 1 slow path)
+        x_form(31, 17, 0, 0, 83, false),      // mfmsr r17
+        d_uform(24, 14, 18, msr::FP as u16),  // ori r18, r14, FP
+        x_form(31, 18, 0, 0, 146, false),     // mtmsr r18 (FP: 0 -> 1 slow path)
+        x_form(31, 19, 0, 0, 83, false),      // mfmsr r19
+        b_form(0, false, false),              // b .
+    ];
+
+    let (cpu, jit) = run_differential(
+        0x4000,
+        |cpu, bus| {
+            bus.write_program(0x1000, &prog);
+            let st = cpu.state_mut();
+            st.pc = 0x1000;
+            st.msr = msr::EE;
+            st.hid0 = 1 << (31 - 17); // HID0[DCE] = 1
+        },
+        120,
+    );
+    assert_eq!(cpu.state().gpr[10], 0);
+    assert_eq!(cpu.state().gpr[11], 0x1111);
+    assert_eq!(cpu.state().gpr[12], 0x1111);
+    assert_eq!(cpu.state().gpr[13], 0x2222);
+    assert_eq!(cpu.state().gpr[16], 0);
+    assert_eq!(cpu.state().gpr[17], msr::EE);
+    assert_eq!(cpu.state().gpr[19], msr::EE | msr::FP);
+    assert_eq!(jit.invalidation_count(), 0);
+    assert!(jit.chain_patch_count() >= 1);
+
+    // 2. User-mode (`MSR[PR]=1`) `dcbi` and `mtmsr` must still trap to Program Privileged (0x700).
+    for priv_insn in [
+        x_form(31, 0, 0, 3, 470, false), // dcbi r0, r3
+        x_form(31, 3, 0, 0, 146, false), // mtmsr r3
+    ] {
+        let user_prog = [priv_insn, b_form(0, false, false)];
+        let handler = [b_form(0, false, false)];
+        let (cpu, _) = run_differential(
+            0x4000,
+            |cpu, bus| {
+                bus.write_program(0x1000, &user_prog);
+                bus.write_program(0x0700, &handler);
+                let st = cpu.state_mut();
+                st.pc = 0x1000;
+                st.msr = msr::PR;
+                st.gpr[3] = 0x2000;
+            },
+            4,
+        );
+        assert_eq!(cpu.state().pc, 0x0700);
+        assert_eq!(cpu.state().srr0, 0x1000);
+    }
+}

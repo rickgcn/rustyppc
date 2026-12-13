@@ -10,6 +10,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
 use cranelift_module::{Linkage, Module};
+use rustyppc_cpu::ppc::exception::msr;
 use rustyppc_cpu::ppc::exec::{XER_CA, XER_OV};
 use rustyppc_cpu::ppc::insn::Insn;
 use rustyppc_cpu::ppc::spr;
@@ -239,7 +240,9 @@ fn is_mem_op(insn: Insn) -> bool {
         31 => matches!(
             insn.xo10(),
             20 | 23
+                | 54
                 | 55
+                | 86
                 | 87
                 | 119
                 | 150
@@ -253,6 +256,7 @@ fn is_mem_op(insn: Insn) -> bool {
                 | 375
                 | 407
                 | 439
+                | 470
                 | 534
                 | 599
                 | 631
@@ -261,6 +265,7 @@ fn is_mem_op(insn: Insn) -> bool {
                 | 759
                 | 790
                 | 918
+                | 982
                 | 1014
         ),
         _ => false,
@@ -322,10 +327,11 @@ fn classify_insn(insn: Insn, flags: u16) -> InsnClass {
                 150 if insn.rc() && dabr_inactive => InsnClass::NativeContinue,
                 // Indexed double-precision FPU loads/stores (`lfdx`/`lfdux`/`stfdx`/`stfdux`)
                 599 | 631 | 727 | 759 if fp_enabled => InsnClass::NativeContinue,
-                // Hot CR/prefetch/barrier ops (`mfcr`, `mtcrf`, `dcbtst`, `dcbt`, `mcrxr`, `sync`, `eieio`)
-                19 | 144 | 246 | 278 | 512 | 598 | 854 => InsnClass::NativeContinue,
-                // Supervisor register reads & no-ops (`mfmsr`, `tlbsync`, `mfsr`, `mfsrin`)
-                83 | 566 | 595 | 659 if supervisor => InsnClass::NativeContinue,
+                // Hot CR/cache/prefetch/barrier ops (`mfcr`, `dcbst`, `dcbf`, `mtcrf`, `dcbtst`,
+                // `dcbt`, `mcrxr`, `sync`, `eieio`, `icbi`)
+                19 | 54 | 86 | 144 | 246 | 278 | 512 | 598 | 854 | 982 => InsnClass::NativeContinue,
+                // Supervisor register/cache ops (`mfmsr`, `mtmsr`, `dcbi`, `tlbsync`, `mfsr`, `mfsrin`)
+                83 | 146 | 470 | 566 | 595 | 659 if supervisor => InsnClass::NativeContinue,
                 // `mftb` (`TBR 268`, TBL) and `mftbu` (`TBR 269`, TBU) are user-level reads
                 371 if matches!(spr::decode_spr_field(insn.spr_encoded()), 268 | 269) => {
                     InsnClass::NativeContinue
@@ -1557,6 +1563,197 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
         self.b.seal_block(cont_block);
     }
 
+    /// Inline fast-path for `dcbst` (`is_store = false`), `dcbf` (`is_store = false`), and
+    /// supervisor `dcbi` (`is_store = true`): pure no-op when `ea` hits the `SoftTlb` (or `DR=0`)
+    /// and does not target a buffered `dcbz` line, else falls back to `helper_fallback`.
+    fn emit_cache_op(&mut self, insn: Insn, idx: u32, is_store: bool) {
+        let ea = self.emit_x_form_ea(insn, false);
+        let trusted = MemFlagsData::new().with_notrap();
+
+        let (pa, tag_ok) = if (self.key.flags & ctx_flags::DR) != 0 {
+            let page_shift = self.b.ins().ushr_imm_s(ea, 12);
+            let idx_val = self.b.ins().band_imm_s(page_shift, TLB_INDEX_MASK as i64);
+            let idx_ptr = self.b.ins().uextend(self.ptr_ty, idx_val);
+            let byte_off = self.b.ins().ishl_imm_s(idx_ptr, 3);
+            let table_off = if is_store {
+                offset_of!(SoftTlb, dtlb_w)
+            } else {
+                offset_of!(SoftTlb, dtlb_r)
+            };
+            let table_base = self.b.ins().iadd_imm_s(self.tlb_ptr, table_off as i64);
+            let entry_ptr = self.b.ins().iadd(table_base, byte_off);
+            let tag = self.b.ins().load(
+                types::I32,
+                trusted,
+                entry_ptr,
+                offset_of!(TlbEntry, tag) as i32,
+            );
+            let pa_wimg = self.b.ins().load(
+                types::I32,
+                trusted,
+                entry_ptr,
+                offset_of!(TlbEntry, pa_and_wimg) as i32,
+            );
+            let tag_bits = TAG_VALID
+                | if (self.key.flags & ctx_flags::PR) != 0 {
+                    TAG_USER
+                } else {
+                    0
+                };
+            let ea_page = self.b.ins().band_imm_s(ea, i64::from(!0x0FFFu32));
+            let expected_tag = self.b.ins().bor_imm_s(ea_page, i64::from(tag_bits));
+            let tok = self.b.ins().icmp(IntCC::Equal, tag, expected_tag);
+            let pa_base = self.b.ins().band_imm_s(pa_wimg, i64::from(!0x0FFFu32));
+            let page_off = self.b.ins().band_imm_s(ea, 0x0FFF);
+            (self.b.ins().bor(pa_base, page_off), Some(tok))
+        } else {
+            (ea, None)
+        };
+
+        let dcbz_pa = self.b.ins().load(
+            types::I32,
+            trusted,
+            self.tlb_ptr,
+            offset_of!(SoftTlb, dcbz_base_pa) as i32,
+        );
+        let pa_line = self.b.ins().band_imm_s(pa, i64::from(!31u32));
+        let not_dcbz = self.b.ins().icmp(IntCC::NotEqual, pa_line, dcbz_pa);
+        let fast_ok = match tag_ok {
+            Some(tok) => self.b.ins().band(tok, not_dcbz),
+            None => not_dcbz,
+        };
+
+        let cont_block = self.b.create_block();
+        let slow_block = self.b.create_block();
+        self.b.ins().brif(fast_ok, cont_block, &[], slow_block, &[]);
+
+        self.b.switch_to_block(slow_block);
+        self.b.seal_block(slow_block);
+        self.emit_fallback_terminate(insn, idx);
+
+        self.b.switch_to_block(cont_block);
+        self.b.seal_block(cont_block);
+    }
+
+    /// Inline fast-path for `icbi rA, rB`: pure no-op when `ea` translates to RAM (via `dtlb_r`
+    /// or `DR=0`) and the target 64-byte line has no compiled JIT code, else falls back to
+    /// `helper_fallback` to invalidate compiled blocks.
+    fn emit_icbi(&mut self, insn: Insn, idx: u32) {
+        let ea = self.emit_x_form_ea(insn, false);
+        let trusted = MemFlagsData::new().with_notrap();
+
+        let (pa, tag_ok) = if (self.key.flags & ctx_flags::DR) != 0 {
+            let page_shift = self.b.ins().ushr_imm_s(ea, 12);
+            let idx_val = self.b.ins().band_imm_s(page_shift, TLB_INDEX_MASK as i64);
+            let idx_ptr = self.b.ins().uextend(self.ptr_ty, idx_val);
+            let byte_off = self.b.ins().ishl_imm_s(idx_ptr, 3);
+            let table_base = self
+                .b
+                .ins()
+                .iadd_imm_s(self.tlb_ptr, offset_of!(SoftTlb, dtlb_r) as i64);
+            let entry_ptr = self.b.ins().iadd(table_base, byte_off);
+            let tag = self.b.ins().load(
+                types::I32,
+                trusted,
+                entry_ptr,
+                offset_of!(TlbEntry, tag) as i32,
+            );
+            let pa_wimg = self.b.ins().load(
+                types::I32,
+                trusted,
+                entry_ptr,
+                offset_of!(TlbEntry, pa_and_wimg) as i32,
+            );
+            let tag_bits = TAG_VALID
+                | if (self.key.flags & ctx_flags::PR) != 0 {
+                    TAG_USER
+                } else {
+                    0
+                };
+            let ea_page = self.b.ins().band_imm_s(ea, i64::from(!0x0FFFu32));
+            let expected_tag = self.b.ins().bor_imm_s(ea_page, i64::from(tag_bits));
+            let tok = self.b.ins().icmp(IntCC::Equal, tag, expected_tag);
+            let pa_base = self.b.ins().band_imm_s(pa_wimg, i64::from(!0x0FFFu32));
+            let page_off = self.b.ins().band_imm_s(ea, 0x0FFF);
+            (self.b.ins().bor(pa_base, page_off), Some(tok))
+        } else {
+            (ea, None)
+        };
+
+        let pa64 = self.b.ins().uextend(types::I64, pa);
+        let in_ram = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, pa64, self.ram_len);
+        let can_check_bm = match tag_ok {
+            Some(tok) => self.b.ins().band(tok, in_ram),
+            None => in_ram,
+        };
+
+        let check_bm_block = self.b.create_block();
+        let cont_block = self.b.create_block();
+        let slow_block = self.b.create_block();
+        self.b
+            .ins()
+            .brif(can_check_bm, check_bm_block, &[], slow_block, &[]);
+
+        self.b.switch_to_block(check_bm_block);
+        self.b.seal_block(check_bm_block);
+        let line64 = self.b.ins().ushr_imm_s(pa64, 6);
+        let word_idx = self.b.ins().ushr_imm_s(line64, 6);
+        let word_off_ptr = if self.ptr_ty == types::I64 {
+            self.b.ins().ishl_imm_s(word_idx, 3)
+        } else {
+            let w32 = self.b.ins().ireduce(self.ptr_ty, word_idx);
+            self.b.ins().ishl_imm_s(w32, 3)
+        };
+        let bm_addr = self.b.ins().iadd(self.code_bm_ptr, word_off_ptr);
+        let bm_word = self.b.ins().load(types::I64, trusted, bm_addr, 0);
+        let bit_pos = self.b.ins().band_imm_s(line64, 63);
+        let one64 = self.b.ins().iconst(types::I64, 1);
+        let bit_mask = self.b.ins().ishl(one64, bit_pos);
+        let is_code = self.b.ins().band(bm_word, bit_mask);
+        let not_code = self.b.ins().icmp_imm_s(IntCC::Equal, is_code, 0);
+        self.b
+            .ins()
+            .brif(not_code, cont_block, &[], slow_block, &[]);
+
+        self.b.switch_to_block(slow_block);
+        self.b.seal_block(slow_block);
+        self.emit_fallback_terminate(insn, idx);
+
+        self.b.switch_to_block(cont_block);
+        self.b.seal_block(cont_block);
+    }
+
+    /// Inline fast-path for supervisor `mtmsr rS`: handles no-op writes and `MSR[EE] 1 -> 0`
+    /// interrupt disables without breaking the basic block; all other changes (including `EE 0 -> 1`
+    /// or `BlockKey` flag transitions) fall back to `helper_fallback`.
+    fn emit_mtmsr(&mut self, insn: Insn, idx: u32) {
+        let rs = self.load_gpr(insn.rs());
+        let new_msr = self.b.ins().band_imm_s(rs, i64::from(msr::WRITABLE_MASK));
+        let old_msr = self.load_u32_field(offset_of!(Ppc32State, msr));
+        let diff = self.b.ins().bxor(old_msr, new_msr);
+        let non_ee_diff = self.b.ins().band_imm_s(diff, i64::from(!msr::EE));
+        let not_old = self.b.ins().bnot(old_msr);
+        let turned_on = self.b.ins().band(not_old, new_msr);
+        let ee_enabling = self.b.ins().band_imm_s(turned_on, i64::from(msr::EE));
+        let needs_slow = self.b.ins().bor(non_ee_diff, ee_enabling);
+        let fast_ok = self.b.ins().icmp_imm_s(IntCC::Equal, needs_slow, 0);
+
+        let fast_block = self.b.create_block();
+        let slow_block = self.b.create_block();
+        self.b.ins().brif(fast_ok, fast_block, &[], slow_block, &[]);
+
+        self.b.switch_to_block(slow_block);
+        self.b.seal_block(slow_block);
+        self.emit_fallback_terminate(insn, idx);
+
+        self.b.switch_to_block(fast_block);
+        self.b.seal_block(fast_block);
+        self.store_u32_field(offset_of!(Ppc32State, msr), new_msr);
+    }
+
     /// Reads the 32-bit lower (`is_upper = false`) or upper (`is_upper = true`) half of the
     /// architectural `Timebase` (`mftb`/`mftbu` and `mfspr 268/269`), tracking intra-block board
     /// cycles when `JitContext::tb_div != 0`.
@@ -2747,6 +2944,11 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
                 self.emit_cmp_cr(insn.crfd(), a, b, false);
                 return false;
             }
+            // dcbst / dcbf
+            54 | 86 => {
+                self.emit_cache_op(insn, idx, false);
+                return false;
+            }
             // andc / andc.
             60 => {
                 let rs = self.load_gpr(insn.rs());
@@ -2803,6 +3005,11 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
                 let ins_bits = self.b.ins().band_imm_s(rs, i64::from(mask));
                 let new_cr = self.b.ins().bor(keep, ins_bits);
                 self.store_cr(new_cr);
+                return false;
+            }
+            // mtmsr rS (supervisor)
+            146 if supervisor => {
+                self.emit_mtmsr(insn, idx);
                 return false;
             }
             // stwcx. rS, rA, rB
@@ -2946,6 +3153,11 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
                     return false;
                 }
             }
+            // dcbi rA, rB (supervisor)
+            470 if supervisor => {
+                self.emit_cache_op(insn, idx, true);
+                return false;
+            }
             // nand / nand.
             476 => {
                 let rs = self.load_gpr(insn.rs());
@@ -3052,6 +3264,11 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
                 if insn.rc() {
                     self.emit_update_cr0(res);
                 }
+                return false;
+            }
+            // icbi rA, rB
+            982 => {
+                self.emit_icbi(insn, idx);
                 return false;
             }
             // dcbz rA, rB
