@@ -14,7 +14,7 @@ use crate::ppc::mmu::{self, AccessKind, TranslateError, Translation, Wimg};
 use crate::ppc::profile::Ppc32Profile;
 use crate::ppc::state::Ppc32State;
 
-pub const TLB_ENTRIES: usize = 512;
+pub const TLB_ENTRIES: usize = 1024;
 pub const TLB_INDEX_MASK: usize = TLB_ENTRIES - 1;
 const PAGE_OFFSET_MASK: u32 = 0x0FFF;
 const PAGE_BASE_MASK: u32 = !PAGE_OFFSET_MASK;
@@ -162,10 +162,23 @@ impl SoftTlb {
         self.dtlb_w[idx].tag = 0;
     }
 
+    /// Invalidates all cached instruction and data entries whose effective address falls within
+    /// 256 MiB segment `sr_idx` (`0..16`), used by `mtsr` and `mtsrin`.
+    pub fn invalidate_segment(&mut self, sr_idx: usize) {
+        let seg_prefix = (sr_idx as u32) << 28;
+        for table in [&mut self.itlb, &mut self.dtlb_r, &mut self.dtlb_w] {
+            for entry in table.iter_mut() {
+                if (entry.tag & 0xF000_0000) == seg_prefix {
+                    entry.tag = 0;
+                }
+            }
+        }
+    }
+
     /// Clears all instruction and data translation entries.
     ///
-    /// Must be called after mutating segment registers (`mtsr`/`mtsrin`), `SDR1`, or any
-    /// `IBAT`/`DBAT` register, as well as on reset and snapshot load.
+    /// Must be called after mutating `SDR1` or any `IBAT`/`DBAT` register, as well as on reset and
+    /// snapshot load.
     pub fn invalidate_all(&mut self) {
         let empty = TlbEntry::default();
         self.itlb.fill(empty);
@@ -836,5 +849,129 @@ mod tests {
             assert_eq!(bus.writes[i as usize], (0x0002_0080 + i * 4, 0));
         }
         assert_eq!(bus.writes[8], (0x0004_0000, 0xDEAD_BEEF));
+    }
+
+    #[test]
+    fn mtsr_and_mtsrin_invalidate_only_target_segment_and_skip_unchanged() {
+        use crate::ppc::{Ppc32Cpu, StepStatus};
+        use rustyppc_core::irq::{CpuId, InterruptController, IrqId};
+        use rustyppc_core::snapshot::{
+            SnapshotReader, SnapshotResult, SnapshotWriter, Snapshotable,
+        };
+
+        struct NoIrq;
+        impl Snapshotable for NoIrq {
+            fn snapshot_id(&self) -> &'static str {
+                "test.no_irq"
+            }
+            fn save_state(&self, _: &mut dyn SnapshotWriter) -> SnapshotResult<()> {
+                Ok(())
+            }
+            fn load_state(&mut self, _: u32, _: &mut dyn SnapshotReader) -> SnapshotResult<()> {
+                Ok(())
+            }
+        }
+        impl InterruptController for NoIrq {
+            fn is_pending_for(&self, _: CpuId) -> bool {
+                false
+            }
+            fn acknowledge(&mut self, _: CpuId) -> Option<IrqId> {
+                None
+            }
+            fn reset(&mut self, _: bool) {}
+        }
+
+        let mut bus = CountingBus::new(0x0006_0000);
+        bus.write_u32(PhysAddr::from_u32(0x0002_0000), 0x1111_0001)
+            .unwrap();
+        bus.write_u32(PhysAddr::from_u32(0x0002_1000), 0x2222_0002)
+            .unwrap();
+        bus.write_u32(PhysAddr::from_u32(0x0002_2000), 0x3333_0003)
+            .unwrap();
+
+        let sdr1 = 0x0001_0000;
+        let ea_seg1 = 0x1000_1000;
+        let ea_seg2 = 0x2000_2000;
+        write_pte(&mut bus, sdr1, 0x10, ea_seg1, 0x0002_0000, 0b0010, 0b10);
+        write_pte(&mut bus, sdr1, 0x11, ea_seg1, 0x0002_2000, 0b0010, 0b10);
+        write_pte(&mut bus, sdr1, 0x20, ea_seg2, 0x0002_1000, 0b0010, 0b10);
+
+        // Program at PA 0x1000 (IR=0, DR=1):
+        //   0: lwz   r4, 0(r1)      ; fill seg1 (VSID 0x10 -> 0x1111_0001)
+        //   4: lwz   r5, 0(r2)      ; fill seg2 (VSID 0x20 -> 0x2222_0002)
+        //   8: mtsr  1, r6          ; unchanged VSID 0x10 -> must NOT invalidate seg1 or seg2
+        //  12: lwz   r8, 0(r1)      ; seg1 hit (0 HTAB walks)
+        //  16: mtsr  1, r7          ; change seg1 to VSID 0x11 -> invalidates ONLY seg1
+        //  20: lwz   r9, 0(r2)      ; seg2 still warm (0 HTAB walks)
+        //  24: lwz   r10, 0(r1)     ; seg1 refills -> 0x3333_0003
+        //  28: mtsrin r6, r1        ; switch seg1 back to VSID 0x10 via mtsrin
+        //  32: lwz   r11, 0(r2)     ; seg2 still warm (0 HTAB walks)
+        //  36: lwz   r12, 0(r1)     ; seg1 refills -> 0x1111_0001
+        let prog: [u32; 10] = [
+            (32 << 26) | (4 << 21) | (1 << 16),
+            (32 << 26) | (5 << 21) | (2 << 16),
+            (31 << 26) | (6 << 21) | (1 << 16) | (210 << 1),
+            (32 << 26) | (8 << 21) | (1 << 16),
+            (31 << 26) | (7 << 21) | (1 << 16) | (210 << 1),
+            (32 << 26) | (9 << 21) | (2 << 16),
+            (32 << 26) | (10 << 21) | (1 << 16),
+            (31 << 26) | (6 << 21) | (1 << 11) | (242 << 1),
+            (32 << 26) | (11 << 21) | (2 << 16),
+            (32 << 26) | (12 << 21) | (1 << 16),
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            bus.write_u32(PhysAddr::from_u32(0x1000 + (i as u32) * 4), w)
+                .unwrap();
+        }
+
+        let mut cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        {
+            let st = cpu.state_mut();
+            st.pc = 0x1000;
+            st.msr = msr::DR;
+            st.sdr1 = sdr1;
+            st.sr[1] = 0x10;
+            st.sr[2] = 0x20;
+            st.gpr[1] = ea_seg1;
+            st.gpr[2] = ea_seg2;
+            st.gpr[6] = 0x10;
+            st.gpr[7] = 0x11;
+        }
+        let irq = NoIrq;
+
+        // Steps 0..=1: initial misses populate seg1 and seg2.
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.state().gpr[4], 0x1111_0001);
+        assert_eq!(cpu.state().gpr[5], 0x2222_0002);
+
+        // Steps 2..=3: unchanged mtsr + seg1 reload -> zero HTAB reads (only 2 instruction fetches + 1 data read).
+        let reads_before = bus.reads;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(bus.reads - reads_before, 3);
+        assert_eq!(cpu.state().gpr[8], 0x1111_0001);
+
+        // Steps 4..=5: mtsr changes seg1, then seg2 load -> seg2 must still hit TLB (0 HTAB reads).
+        let reads_before = bus.reads;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(bus.reads - reads_before, 3);
+        assert_eq!(cpu.state().gpr[9], 0x2222_0002);
+
+        // Step 6: seg1 load refills via new VSID 0x11 -> 0x3333_0003.
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.state().gpr[10], 0x3333_0003);
+
+        // Steps 7..=8: mtsrin changes seg1 back, then seg2 load -> seg2 still warm (0 HTAB reads).
+        let reads_before = bus.reads;
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(bus.reads - reads_before, 3);
+        assert_eq!(cpu.state().gpr[11], 0x2222_0002);
+
+        // Step 9: seg1 load refills via VSID 0x10 -> 0x1111_0001.
+        assert_eq!(cpu.step(&mut bus, &irq), StepStatus::Retired { cycles: 1 });
+        assert_eq!(cpu.state().gpr[12], 0x1111_0001);
     }
 }

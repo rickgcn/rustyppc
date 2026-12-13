@@ -129,8 +129,12 @@ pub(crate) fn exec_opcode_31<B: MemoryBus>(
             if let Some(exc) = check_privileged(state, pc) {
                 return exc;
             }
-            state.sr[insn.sr()] = state.gpr[insn.rs()];
-            tlb.invalidate_all();
+            let sr_idx = insn.sr();
+            let val = state.gpr[insn.rs()];
+            if state.sr[sr_idx] != val {
+                state.sr[sr_idx] = val;
+                tlb.invalidate_segment(sr_idx);
+            }
             next_one()
         }
         // mtsrin rS, rB (supervisor)
@@ -139,8 +143,11 @@ pub(crate) fn exec_opcode_31<B: MemoryBus>(
                 return exc;
             }
             let sr_idx = (state.gpr[insn.rb()] >> 28) as usize;
-            state.sr[sr_idx] = state.gpr[insn.rs()];
-            tlb.invalidate_all();
+            let val = state.gpr[insn.rs()];
+            if state.sr[sr_idx] != val {
+                state.sr[sr_idx] = val;
+                tlb.invalidate_segment(sr_idx);
+            }
             next_one()
         }
         // dcbtst / dcbt (prefetch hints; never fault)
