@@ -215,9 +215,12 @@ impl Ppc32Jit {
                                     || (op == 31
                                         && (matches!(xo, 146 | 210 | 242 | 306 | 371 | 467)
                                             || (xo == 339
-                                                && rustyppc_cpu::ppc::spr::decode_spr_field(
-                                                    (w >> 11) & 0x3FF,
-                                                ) == 22)))
+                                                && matches!(
+                                                    rustyppc_cpu::ppc::spr::decode_spr_field(
+                                                        (w >> 11) & 0x3FF,
+                                                    ),
+                                                    22 | 268 | 269
+                                                ))))
                             });
                             if needs_batch_sync {
                                 if total_steps > 0 {

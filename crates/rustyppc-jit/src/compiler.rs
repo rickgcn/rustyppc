@@ -330,9 +330,9 @@ fn classify_insn(insn: Insn, flags: u16) -> InsnClass {
                 371 if matches!(spr::decode_spr_field(insn.spr_encoded()), 268 | 269) => {
                     InsnClass::NativeContinue
                 }
-                // `mfspr` for user SPRs (`XER`, `LR`, `CTR`) and common supervisor SPRs
+                // `mfspr` for user SPRs (`XER`, `LR`, `CTR`, `TBL_RO`, `TBU_RO`) and common supervisor SPRs
                 339 => match spr::decode_spr_field(insn.spr_encoded()) {
-                    1 | 8 | 9 => InsnClass::NativeContinue,
+                    1 | 8 | 9 | 268 | 269 => InsnClass::NativeContinue,
                     18 | 19 | 25 | 26 | 27 | 272..=275 | 287 if supervisor => {
                         InsnClass::NativeContinue
                     }
@@ -1557,6 +1557,80 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
         self.b.seal_block(cont_block);
     }
 
+    /// Reads the 32-bit lower (`is_upper = false`) or upper (`is_upper = true`) half of the
+    /// architectural `Timebase` (`mftb`/`mftbu` and `mfspr 268/269`), tracking intra-block board
+    /// cycles when `JitContext::tb_div != 0`.
+    fn emit_read_timebase(&mut self, rd: usize, is_upper: bool, idx: u32) {
+        let trusted = MemFlagsData::new().with_notrap();
+        let tb_div = self.b.ins().load(
+            types::I64,
+            trusted,
+            self.ctx_ptr,
+            offset_of!(JitContext, tb_div) as i32,
+        );
+        let has_div = self.b.ins().icmp_imm_s(IntCC::NotEqual, tb_div, 0);
+
+        let dyn_blk = self.b.create_block();
+        let static_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.append_block_param(merge_blk, types::I64);
+        self.b.ins().brif(has_div, dyn_blk, &[], static_blk, &[]);
+
+        // Dynamic board clock: cur_tb = (tb_base_cycles + retired_insns + idx) / tb_div + tb_offset
+        self.b.switch_to_block(dyn_blk);
+        self.b.seal_block(dyn_blk);
+        let base_cycles = self.b.ins().load(
+            types::I64,
+            trusted,
+            self.ctx_ptr,
+            offset_of!(JitContext, tb_base_cycles) as i32,
+        );
+        let retired32 = self.b.ins().load(
+            types::I32,
+            trusted,
+            self.ctx_ptr,
+            offset_of!(JitContext, retired_insns) as i32,
+        );
+        let retired64 = self.b.ins().uextend(types::I64, retired32);
+        let elapsed = if idx == 0 {
+            retired64
+        } else {
+            self.b.ins().iadd_imm_s(retired64, i64::from(idx))
+        };
+        let cur_cycles = self.b.ins().iadd(base_cycles, elapsed);
+        let tb_tick = self.b.ins().udiv(cur_cycles, tb_div);
+        let tb_offset = self.b.ins().load(
+            types::I64,
+            trusted,
+            self.ctx_ptr,
+            offset_of!(JitContext, tb_offset) as i32,
+        );
+        let dyn_tb = self.b.ins().iadd(tb_tick, tb_offset);
+        self.b.ins().jump(merge_blk, &[dyn_tb.into()]);
+
+        // No intra-block board clock (`tb_div == 0`): read `state.tb` directly.
+        self.b.switch_to_block(static_blk);
+        self.b.seal_block(static_blk);
+        let static_tb = self.b.ins().load(
+            types::I64,
+            trusted,
+            self.state_ptr,
+            offset_of!(Ppc32State, tb) as i32,
+        );
+        self.b.ins().jump(merge_blk, &[static_tb.into()]);
+
+        self.b.switch_to_block(merge_blk);
+        self.b.seal_block(merge_blk);
+        let tb_val = self.b.block_params(merge_blk)[0];
+        let half = if is_upper {
+            let hi = self.b.ins().ushr_imm_s(tb_val, 32);
+            self.b.ins().ireduce(types::I32, hi)
+        } else {
+            self.b.ins().ireduce(types::I32, tb_val)
+        };
+        self.store_gpr(rd, half);
+    }
+
     /// Single-page aligned RAM fast-path for `lmw` (`is_load = true`) and `stmw` (`is_load = false`).
     ///
     /// Falls back cleanly to `helper_fallback` on unaligned EAs, page crossings, TLB misses,
@@ -2761,9 +2835,13 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
                 }
                 return false;
             }
-            // mfspr for user SPRs (XER, LR, CTR) and common supervisor SPRs
+            // mfspr for user SPRs (XER, LR, CTR, TBL_RO, TBU_RO) and common supervisor SPRs
             339 => {
                 let spr_num = spr::decode_spr_field(insn.spr_encoded());
+                if matches!(spr_num, 268 | 269) {
+                    self.emit_read_timebase(insn.rd(), spr_num == 269, idx);
+                    return false;
+                }
                 let val_opt = match spr_num {
                     1 => Some(self.load_xer()),
                     8 => Some(self.load_lr()),
@@ -2789,74 +2867,7 @@ impl<'a, 'b> IrEmitter<'a, 'b> {
             371 => {
                 let tbr = spr::decode_spr_field(insn.spr_encoded());
                 if matches!(tbr, 268 | 269) {
-                    let trusted = MemFlagsData::new().with_notrap();
-                    let tb_div = self.b.ins().load(
-                        types::I64,
-                        trusted,
-                        self.ctx_ptr,
-                        offset_of!(JitContext, tb_div) as i32,
-                    );
-                    let has_div = self.b.ins().icmp_imm_s(IntCC::NotEqual, tb_div, 0);
-
-                    let dyn_blk = self.b.create_block();
-                    let static_blk = self.b.create_block();
-                    let merge_blk = self.b.create_block();
-                    self.b.append_block_param(merge_blk, types::I64);
-                    self.b.ins().brif(has_div, dyn_blk, &[], static_blk, &[]);
-
-                    // Dynamic board clock: cur_tb = (tb_base_cycles + retired_insns + idx) / tb_div + tb_offset
-                    self.b.switch_to_block(dyn_blk);
-                    self.b.seal_block(dyn_blk);
-                    let base_cycles = self.b.ins().load(
-                        types::I64,
-                        trusted,
-                        self.ctx_ptr,
-                        offset_of!(JitContext, tb_base_cycles) as i32,
-                    );
-                    let retired32 = self.b.ins().load(
-                        types::I32,
-                        trusted,
-                        self.ctx_ptr,
-                        offset_of!(JitContext, retired_insns) as i32,
-                    );
-                    let retired64 = self.b.ins().uextend(types::I64, retired32);
-                    let elapsed = if idx == 0 {
-                        retired64
-                    } else {
-                        self.b.ins().iadd_imm_s(retired64, i64::from(idx))
-                    };
-                    let cur_cycles = self.b.ins().iadd(base_cycles, elapsed);
-                    let tb_tick = self.b.ins().udiv(cur_cycles, tb_div);
-                    let tb_offset = self.b.ins().load(
-                        types::I64,
-                        trusted,
-                        self.ctx_ptr,
-                        offset_of!(JitContext, tb_offset) as i32,
-                    );
-                    let dyn_tb = self.b.ins().iadd(tb_tick, tb_offset);
-                    self.b.ins().jump(merge_blk, &[dyn_tb.into()]);
-
-                    // No intra-block board clock (`tb_div == 0`): read `state.tb` directly.
-                    self.b.switch_to_block(static_blk);
-                    self.b.seal_block(static_blk);
-                    let static_tb = self.b.ins().load(
-                        types::I64,
-                        trusted,
-                        self.state_ptr,
-                        offset_of!(Ppc32State, tb) as i32,
-                    );
-                    self.b.ins().jump(merge_blk, &[static_tb.into()]);
-
-                    self.b.switch_to_block(merge_blk);
-                    self.b.seal_block(merge_blk);
-                    let tb_val = self.b.block_params(merge_blk)[0];
-                    let half = if tbr == 269 {
-                        let hi = self.b.ins().ushr_imm_s(tb_val, 32);
-                        self.b.ins().ireduce(types::I32, hi)
-                    } else {
-                        self.b.ins().ireduce(types::I32, tb_val)
-                    };
-                    self.store_gpr(insn.rd(), half);
+                    self.emit_read_timebase(insn.rd(), tbr == 269, idx);
                     return false;
                 }
             }

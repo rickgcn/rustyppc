@@ -954,3 +954,100 @@ fn diff_mftb_and_mftbu_delay_spin_loop_with_dynamic_board_clock() {
         assert!(jit.chain_patch_count() >= 1);
     }
 }
+
+#[test]
+fn diff_mfspr_timebase_in_supervisor_and_user_modes() {
+    // Linux 6.x reads Timebase via `mfspr rD, 268` (TBL_RO) / `mfspr rD, 269` (TBU_RO)
+    // in both supervisor (`MSR[PR]=0`) and user (`MSR[PR]=1`) privilege levels.
+    let mfspr_op = |rd: u32, spr_num: u32| -> u32 {
+        let enc = enc_spr(spr_num);
+        (31 << 26) | (rd << 21) | (enc << 11) | (339 << 1)
+    };
+    let prog = [
+        d_form(14, 3, 0, 1), // 0x1000: li r3, 1 (target TBU)
+        d_form(14, 4, 0, 5), // 0x1004: li r4, 5 (target TBL)
+        d_form(14, 5, 0, 0), // 0x1008: li r5, 0 (loop counter)
+        // 0x100C: loop:
+        mfspr_op(9, 269),                  // mfspr r9, 269 (TBU_RO)
+        x_form(31, 0, 9, 3, 32, false),    // cmplw r9, r3
+        bc_form(12, 0, -8, false, false),  // blt loop
+        bc_form(12, 1, 16, false, false),  // bgt done
+        mfspr_op(9, 268),                  // mfspr r9, 268 (TBL_RO)
+        d_form(14, 5, 5, 1),               // addi r5, r5, 1
+        x_form(31, 0, 9, 4, 32, false),    // cmplw r9, r4
+        bc_form(12, 0, -28, false, false), // blt loop
+        // 0x1028: done:
+        mfspr_op(6, 269),        // mfspr r6, 269
+        mfspr_op(7, 268),        // mfspr r7, 268
+        b_form(0, false, false), // b .
+    ];
+
+    for init_msr in [0u32, msr::PR] {
+        let tb_div = 14u64;
+        let initial_cycles = 500u64;
+        let initial_tb = 0x0000_0000_FFFF_FFFEu64;
+
+        let mut ref_cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        ref_cpu.state_mut().pc = 0x1000;
+        ref_cpu.state_mut().msr = init_msr;
+        ref_cpu.state_mut().tb = initial_tb;
+        let mut ref_bus = TestBus::new(0x4000);
+        ref_bus.write_program(0x1000, &prog);
+        let mut ref_cycles = initial_cycles;
+        let mut ref_last_tick = initial_cycles / tb_div;
+
+        let mut jit_cpu = Ppc32Cpu::new(CpuId(0), &mpc750::PROFILE, 0);
+        jit_cpu.state_mut().pc = 0x1000;
+        jit_cpu.state_mut().msr = init_msr;
+        jit_cpu.state_mut().tb = initial_tb;
+        let mut jit_bus = TestBus::new(0x4000);
+        jit_bus.write_program(0x1000, &prog);
+        let mut jit_cycles = initial_cycles;
+        let mut jit_last_tick = initial_cycles / tb_div;
+        let mut jit = Ppc32Jit::with_compile_threshold(0x4000, 1).unwrap();
+
+        for _ in 0..250 {
+            let _ = ref_cpu.step(&mut ref_bus, &NoIrq);
+            ref_cycles += 1;
+            let tick = ref_cycles / tb_div;
+            if tick > ref_last_tick {
+                ref_cpu.tick_timebase(tick - ref_last_tick);
+                ref_last_tick = tick;
+            }
+        }
+
+        let mut jit_done = 0u32;
+        while jit_done < 250 {
+            let budget = (250 - jit_done).min(200);
+            jit_bus.tb_clock = Some((jit_cycles, tb_div));
+            let atomic_ram: Vec<core::sync::atomic::AtomicU8> = jit_bus
+                .ram
+                .iter()
+                .map(|&b| core::sync::atomic::AtomicU8::new(b))
+                .collect();
+            let view = GuestMemoryView {
+                ram: &atomic_ram,
+                rom: &[],
+                rom_phys_base: 0,
+            };
+            let out = jit.step_block(&mut jit_cpu, &mut jit_bus, &NoIrq, budget, view);
+            for (dst, src) in jit_bus.ram.iter_mut().zip(atomic_ram.iter()) {
+                *dst = src.load(core::sync::atomic::Ordering::Relaxed);
+            }
+            jit_cycles += out.cycles_retired;
+            let tick = jit_cycles / tb_div;
+            if tick > jit_last_tick {
+                jit_cpu.tick_timebase(tick - jit_last_tick);
+                jit_last_tick = tick;
+            }
+            jit_done += out.steps_retired;
+        }
+
+        assert_eq!(jit_cpu.state(), ref_cpu.state(), "msr={init_msr:#x}");
+        assert_eq!(jit_cpu.state().pc, 0x1034);
+        assert_eq!(jit_cpu.state().gpr[6], 1);
+        assert!(jit_cpu.state().gpr[7] >= 5);
+        assert!(jit_cpu.state().gpr[5] > 0);
+        assert!(jit.chain_patch_count() >= 1);
+    }
+}
