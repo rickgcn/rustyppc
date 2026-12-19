@@ -1574,7 +1574,7 @@ pub fn build_settings_sections(
                     let slot_enabled = if !hw_enabled.is_enabled() {
                         hw_enabled
                     } else if compat.is_empty() {
-                        Enabled::No("No compatible expansion cards registered.")
+                        Enabled::No("")
                     } else {
                         Enabled::Yes
                     };
